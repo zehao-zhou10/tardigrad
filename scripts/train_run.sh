@@ -19,9 +19,18 @@
 #     scripts/train_status.sh
 #     docker logs -f "$(cat out/last_run.txt)"
 #
-# Resume after a crash or a stop:
+# Stop at any time:
 #
-#     scripts/train_run.sh --resume
+#     docker stop -t 60 <container>
+#
+# SIGTERM is caught inside the container and a checkpoint is written to
+# out/<run>/step-<n>/ before exit. `docker kill` cannot be caught; for that,
+# the periodic --save-interval checkpoint is the fallback.
+#
+# Resume after a crash or a stop (the token/hour budget is the TOTAL run
+# budget, not an additional amount):
+#
+#     scripts/train_run.sh --resume --hours 2
 #
 # Data is expected in the tardigrad-work volume: data/tokenizer/tokenizer.model and
 # data/raw/{train,val}/*.txt. See README "Data" for how to build it.
@@ -36,7 +45,7 @@ HOURS=0
 TOKENS=1000000000
 SEQ=2048
 GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-512}"
-MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-32}"
+MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-16}"
 TOKENIZE_WORKERS="${TARDIGRAD_TOKENIZE_WORKERS:-2}"
 SAVE_INTERVAL="${SAVE_INTERVAL:-0}"
 EVAL_INTERVAL="${EVAL_INTERVAL:-500}"
@@ -59,7 +68,7 @@ Flags:
   --no-free-gpu           do not unload other GPU models first (default: unload)
   --foreground            stay attached instead of detaching
   --tokenize-workers N    litgpt tokenisation workers (default 2)
-  --micro-batch-size N    default 32
+  --micro-batch-size N    default 16
   --global-batch-size N   default 512
   --save-interval N       steps between checkpoints (default auto: ~10% of steps, max 50)
   --eval-interval N       steps between validation runs (default 500)
