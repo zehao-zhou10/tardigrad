@@ -221,10 +221,6 @@ if ! docker run --rm -v "$VOL":/work "$IMAGE" bash -c '
   exit 1
 fi
 
-RESUME_FLAG=()
-if [ "$RESUME" = 1 ]; then
-  RESUME_FLAG=(--resume)
-fi
 SAVE_ARGS=()
 if [ "$SAVE_INTERVAL" -gt 0 ]; then
   SAVE_ARGS=(--save-interval "$SAVE_INTERVAL")
@@ -248,6 +244,7 @@ set +e
 docker run "${TTY[@]}" "${DETACH_FLAG[@]}" \
   --name "$NAME" \
   --stop-timeout 60 \
+  --restart unless-stopped \
   --gpus all \
   --ipc=host \
   --shm-size=16g \
@@ -256,14 +253,13 @@ docker run "${TTY[@]}" "${DETACH_FLAG[@]}" \
   -e TARDIGRAD_TOKENIZE_WORKERS="$TOKENIZE_WORKERS" \
   -e OMP_NUM_THREADS=4 \
   "$IMAGE" \
-  bash scripts/train.sh \
+  bash scripts/train_auto.sh "$OUT_DIR" \
     --max-steps "$STEPS" \
     --micro-batch-size "$MICRO_BATCH_SIZE" \
     --global-batch-size "$GLOBAL_BATCH_SIZE" \
     "${SAVE_ARGS[@]}" \
     --eval-interval "$EVAL_INTERVAL" \
-    --out-dir "$OUT_DIR" \
-    "${RESUME_FLAG[@]}"
+    --out-dir "$OUT_DIR"
 rc=$?
 set -e
 
