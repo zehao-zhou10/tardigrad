@@ -11,8 +11,8 @@ set -euo pipefail
 GGUF=""
 CONTAINER=""
 MODELS_DIR="/models"
-NAME="TardiGrad 100M"
-ALIAS="${TARDIGRAD_ALIAS:-TardiGrad 100M}"
+NAME="TardiGrad-100M"
+ALIAS="${TARDIGRAD_ALIAS:-TardiGrad-100M}"
 
 while [ $# -gt 0 ]; do
   case "$1" in

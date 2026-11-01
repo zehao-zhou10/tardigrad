@@ -50,4 +50,4 @@ python scripts/export_gguf.py out/smoke/final \
   --llama-cpp "$LLAMA_CPP"
 
 echo "== 5. done =="
-echo 'serve it with: scripts/serve_local.sh dist/tardigrad-100m.gguf 8081 "TardiGrad 100M"'
+echo 'serve it with: scripts/serve_local.sh dist/tardigrad-100m.gguf 8081 "TardiGrad-100M"'
