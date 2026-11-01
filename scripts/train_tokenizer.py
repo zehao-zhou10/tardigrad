@@ -12,6 +12,7 @@ about a quarter of the model. Do not grow this without checking the budget.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 from pathlib import Path
 
@@ -31,8 +32,14 @@ def main() -> None:
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
+    files = sorted(glob.glob(args.input))
+    if not files:
+        raise SystemExit(f"no files matched {args.input!r}")
+    print(f"training on {len(files)} file(s)")
+    corpus = ",".join(files)
+
     spm.SentencePieceTrainer.train(
-        input=args.input,
+        input=corpus,
         input_sentence_size=0,
         model_prefix=str(out / "tokenizer"),
         vocab_size=args.vocab_size,

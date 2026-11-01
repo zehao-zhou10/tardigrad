@@ -60,6 +60,8 @@ corpus ──prepare_corpus──> data/raw/{train,val}/*.txt
 
 ## Quickstart
 
+Every step runs inside a GPU container:
+
 ```bash
 # 0. corpus: any .txt / .jsonl / .parquet tree
 scripts/run_gpu.sh python scripts/prepare_corpus.py --input 'data/src/**/*.jsonl'
@@ -71,17 +73,23 @@ scripts/run_gpu.sh python scripts/train_tokenizer.py --input 'data/raw/train/*.t
 scripts/run_gpu.sh bash scripts/train.sh
 
 # 3. export + serve
-scripts/run_gpu.sh python scripts/export_gguf.py out/pretrain/step-150000 \
-  --out dist/wren-f16.gguf --llama-cpp /path/to/llama.cpp
-scripts/deploy_gguf.sh dist/wren-f16.gguf
+scripts/run_gpu.sh python scripts/export_gguf.py out/pretrain/final \
+  --out dist/wren-f16.gguf --llama-cpp .build/llama.cpp
+scripts/serve_local.sh dist/wren-f16.gguf 8081
 ```
 
-Smoke test the wiring without a GPU run (checks the config generator and the
-architecture math):
+Or run the whole chain on a tiny corpus first to prove the plumbing:
 
 ```bash
-scripts/run_gpu.sh python scripts/make_litgpt_config.py
+scripts/run_gpu.sh bash scripts/smoke_test.sh
 ```
+
+## Verified
+
+Run on a 4090: 100,092,672 parameters, 20 training steps, GGUF export with
+correct GQA metadata, served over an OpenAI-compatible `/v1`, completion
+returned. The full set of gotchas that had to be solved is in `AGENTS.md`.
+
 
 ## Serving
 
@@ -90,8 +98,8 @@ The GGUF runs in llama.cpp, which exposes an OpenAI-compatible endpoint at
 Python SDK — will list `wren:100m` in its model picker.
 
 ```bash
-# single model
-llama-server -m dist/wren-f16.gguf --port 8080 --alias wren:100m -c 8192
+# single model, own port
+scripts/serve_local.sh dist/wren-f16.gguf 8081
 ```
 
 For a router with a preset file:

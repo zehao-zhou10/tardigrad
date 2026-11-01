@@ -10,9 +10,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates build-essential \
     && rm -rf /var/lib/apt/lists/*
 
+# Pin torch to the base image build. Without these constraints pip resolves
+# litgpt's dependency tree up to torch 2.15 + CUDA 13, which fails mid-training
+# with a sticky `CUDA error: unknown error` on this driver.
+RUN printf 'torch==2.5.1\ntorchvision==0.20.1\ntorchaudio==2.5.1\ntransformers<5\n' \
+      > /tmp/constraints.txt
+
 # litgpt + litdata are the training stack; sentencepiece trains the tokenizer;
 # transformers + gguf are only needed for the GGUF export step.
 RUN pip install --upgrade pip && \
-    pip install litgpt litdata sentencepiece pyyaml "transformers>=4.45" gguf
+    pip install -c /tmp/constraints.txt \
+      litgpt litdata sentencepiece pyyaml transformers gguf
 
 WORKDIR /work

@@ -68,11 +68,33 @@ bash scripts/smoke_test.sh          # end-to-end, tiny settings
 
 | Component | State |
 |---|---|
-| Model math (100.1M) | verified |
-| Unit tests | written, not yet run |
-| litgpt config generation | untested |
-| Training | untested |
-| GGUF export | untested |
-| Serving | untested |
+| Model math | **verified** — litgpt reports 100,092,672 params |
+| Unit tests | not run (dev container has no torch) |
+| litgpt config generation | **verified** |
+| Training | **verified** — 20 steps, loss 7.36 → 7.13 |
+| GGUF export | **verified** — 200 MB f16, correct GQA metadata |
+| llama.cpp serving | **verified** — returns completions over /v1 |
 
-Do not claim any of these work until they have been run.
+Measured on a 4090: ~55k tokens/s at 100M with a small batch. The published
+budget assumes ~35% MFU, so re-measure before trusting the multi-day estimate.
+
+## Gotchas (each of these cost real time)
+
+- **`run_gpu.sh` cannot bind-mount the repo.** The Docker daemon runs in a
+  different WSL distro and cannot see this container's `/root/projects`; a `-v`
+  mount silently produces an empty directory. The script bridges through a named
+  volume instead. Do not "simplify" it back to `-v "$PWD":/work`.
+- **litgpt owns `--config`.** `setup()` calls `capture_hparams()`, which builds a
+  jsonargparse parser from the call signature and parses `sys.argv`.
+  `save_hyperparameters()` does the same at every checkpoint. Both are stubbed in
+  `scripts/train.py`; that is why the script does not use litgpt's CLI.
+- **litgpt has no `max_steps`.** Run length is `max_tokens` only. `train.py`
+  converts.
+- **Pin torch.** Installing litgpt without constraints pulls torch 2.15 + CUDA 13
+  and fails mid-training with a sticky `CUDA error: unknown error`.
+- **Validation loader drops partial batches.** The val split must produce at
+  least `micro_batch_size` blocks or litgpt crashes with an empty tensor list.
+- **A llama.cpp router with `models_max 1` serves one model.** A second preset
+  queues forever behind the pinned startup model. Serve wren on its own port
+  (`scripts/serve_local.sh`) or raise `models_max`.
+

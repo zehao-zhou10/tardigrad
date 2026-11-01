@@ -75,7 +75,8 @@ def main() -> None:
 
     raw = yaml.safe_load(Path(args.base_config).read_text())
     raw["model_config"] = model_config
-    raw["model_name"] = None
+    # litgpt rejects model_name: null; the key must be absent when model_config is used.
+    raw.pop("model_name", None)
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

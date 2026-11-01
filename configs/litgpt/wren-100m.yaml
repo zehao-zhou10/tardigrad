@@ -1,18 +1,20 @@
-# litgpt pretrain config for wren.
+# wren pretrain config.
 #
-# `model_config` is injected by scripts/make_litgpt_config.py, which derives all
-# dependent fields (head_size, padded_vocab_size, ...) from litgpt's own Config
-# class instead of hand-writing them here.
+# Loaded by scripts/train.py, which builds litgpt objects directly rather than
+# going through litgpt's jsonargparse CLI (that CLI rejects a config that sets
+# model_config without model_name).
+#
+# `model_config` is injected by scripts/make_litgpt_config.py.
 
-model_name:
 model_config: {}
 
 out_dir: checkpoints/litgpt
 precision: bf16-mixed
-initial_checkpoint_dir:
 resume: false
 
-data: TextFiles
+data:
+  train_data_path: data/raw/train
+  val_data_path: data/raw/val
 
 train:
   save_interval: 500
@@ -20,9 +22,7 @@ train:
   global_batch_size: 512      # tokens/step = 512 * 2048 = ~1.05M
   micro_batch_size: 32        # 4090 headroom is large at 100M
   lr_warmup_steps: 500
-  epochs:
   max_tokens: 30000000000     # ~300 tokens/param
-  max_steps:
   max_seq_length: 2048
   tie_embeddings: true
   max_norm: 1.0
@@ -30,7 +30,6 @@ train:
 
 eval:
   interval: 500
-  max_new_tokens:
   max_iters: 100
   initial_validation: false
   final_validation: true
