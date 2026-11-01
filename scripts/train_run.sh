@@ -126,9 +126,9 @@ free_gpu() {
     echo "stopping orphaned tardigrad container(s): $(echo "$stale" | tr '\n' ' ')"
     echo "$stale" | xargs -r docker stop >/dev/null 2>&1 || true
   fi
-  # The tardigrad smoke server is ours and small, but stop it too so the card is
+  # The tardigrad test server is ours and small, but stop it too so the card is
   # genuinely empty before a run.
-  docker ps -q --filter name=tardigrad-smoke-server 2>/dev/null | xargs -r docker stop >/dev/null 2>&1 || true
+  docker ps -q --filter name=tardigrad-test-server 2>/dev/null | xargs -r docker stop >/dev/null 2>&1 || true
 
   stale=$(docker ps -aq --filter ancestor="$IMAGE" 2>/dev/null || true)
   if [ -n "$stale" ]; then
