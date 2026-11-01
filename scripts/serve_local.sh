@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 
 GGUF="${1:?usage: serve_local.sh <file.gguf> [port] [alias]}"
 PORT="${2:-8081}"
-ALIAS="${3:-wren:100m}"
+ALIAS="${3:-wren-100m-base}"
 VOL="${WREN_MODELS_VOLUME:-wren-models}"
 # The plain :server tag is a CPU build; --gpus all would be silently ignored.
 IMAGE="${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}"

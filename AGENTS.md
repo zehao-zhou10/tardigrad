@@ -42,9 +42,13 @@ Run every training/tokenizer/export command through `scripts/run_gpu.sh`.
 ## Commands
 
 ```bash
-scripts/run_gpu.sh python scripts/prepare_corpus.py --input 'data/src/*.jsonl'
+scripts/run_gpu.sh python scripts/fetch_corpus.py --tokens 950000000
+python scripts/gen_synthetic.py --tokens 50000000
+scripts/run_gpu.sh python scripts/prepare_corpus.py --input 'data/src/**/*.jsonl'
 scripts/run_gpu.sh python scripts/train_tokenizer.py --input 'data/raw/train/*.txt'
 scripts/run_gpu.sh bash scripts/train.sh
+scripts/train_run.sh --tokens 1000000000 --name wren-1b   # detached, overnight
+scripts/train_status.sh
 scripts/run_gpu.sh python scripts/export_gguf.py <ckpt> --out dist/wren-f16.gguf --llama-cpp .build/llama.cpp
 bash scripts/smoke_test.sh          # end-to-end, tiny settings
 ```
@@ -97,4 +101,11 @@ budget assumes ~35% MFU, so re-measure before trusting the multi-day estimate.
 - **A llama.cpp router with `models_max 1` serves one model.** A second preset
   queues forever behind the pinned startup model. Serve wren on its own port
   (`scripts/serve_local.sh`) or raise `models_max`.
+- **litgpt's tokenizer spawns `os.cpu_count() - 1` workers.** On a 32-core host
+  that reached ~45 GB RSS and the OOM killer took the container. `train.py` caps
+  it with `WREN_TOKENIZE_WORKERS` (default 2).
+- **Do not launch long runs with `run_gpu.sh` from a tool session.** The Docker
+  client can die (the container keeps running, but the result-copy step never
+  happens). Use `scripts/train_run.sh`, which detaches and starts a watcher that
+  collects `out/`, `dist/`, and the log.
 

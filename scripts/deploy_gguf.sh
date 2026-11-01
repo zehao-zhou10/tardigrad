@@ -12,7 +12,7 @@ GGUF=""
 CONTAINER=""
 MODELS_DIR="/models"
 NAME="wren 100M"
-ALIAS="wren:100m"
+ALIAS="${WREN_ALIAS:-wren-100m-base}"
 
 while [ $# -gt 0 ]; do
   case "$1" in

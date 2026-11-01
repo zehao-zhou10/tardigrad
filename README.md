@@ -51,7 +51,8 @@ SentencePiece rather than a byte-level BPE because litgpt's `Tokenizer` wraps `S
 ## Pipeline
 
 ```
-corpus ──prepare_corpus──> data/raw/{train,val}/*.txt
+fetch_corpus / gen_synthetic ──> data/src/*.jsonl
+       ──prepare_corpus──> data/raw/{train,val}/*.txt
        ──train_tokenizer─> data/tokenizer/tokenizer.model
        ──litgpt pretrain─> out/pretrain/step-XXXXXX/
        ──export_gguf─────> dist/wren-f16.gguf
@@ -63,7 +64,13 @@ corpus ──prepare_corpus──> data/raw/{train,val}/*.txt
 Every step runs inside a GPU container:
 
 ```bash
-# 0. corpus: any .txt / .jsonl / .parquet tree
+# 0a. real corpus: stream a pinned mix from the Hub (~950M tokens)
+scripts/run_gpu.sh python scripts/fetch_corpus.py --tokens 950000000
+
+# 0b. synthetic reasoning text: fictional worlds + procedures (~50M tokens)
+python scripts/gen_synthetic.py --tokens 50000000
+
+# 0c. shard it for litgpt
 scripts/run_gpu.sh python scripts/prepare_corpus.py --input 'data/src/**/*.jsonl'
 
 # 1. tokenizer
@@ -84,6 +91,59 @@ Or run the whole chain on a tiny corpus first to prove the plumbing:
 scripts/run_gpu.sh bash scripts/smoke_test.sh
 ```
 
+### Overnight runs
+
+`train_run.sh` launches a **detached** container, so closing the terminal does
+not kill training. It caps litgpt's tokenisation workers (the default
+`os.cpu_count() - 1` path reached ~45 GB of RSS and was OOM-killed), checkpoints
+every 250 steps, and starts a host-side watcher that copies checkpoints and the
+full log back when the container exits.
+
+```bash
+# ~5-6 h on a 4090 for 1B tokens
+scripts/train_run.sh --tokens 1000000000 --name wren-1b
+
+scripts/train_status.sh          # status, recent loss, checkpoints
+docker logs -f wren-1b           # follow live
+
+# after a crash or `docker stop`
+scripts/train_run.sh --resume --name wren-1b
+```
+
+The run writes `out/pretrain/step-*/` and `out/pretrain/final/`, plus
+`out/<name>.log` and `out/last_exit` when it finishes. `--foreground` keeps the
+old attached behaviour; `--fresh` deletes previous checkpoints and tokenised
+caches.
+
+## Data
+
+There is no corpus in git. `scripts/fetch_corpus.py` names five open sources
+and streams only the budget, so the tail of a 10B-token dataset is never
+downloaded:
+
+| key | source | licence | share |
+|---|---|---|---|
+| `fineweb` | `HuggingFaceFW/fineweb-edu` (`sample-10BT`) | ODC-By | 60% |
+| `cosmopedia` | `HuggingFaceTB/smollm-corpus` (`cosmopedia-v2`) | ODC-By | 18% |
+| `code` | `codeparrot/codeparrot-clean` | per-file | 9% |
+| `wikipedia` | `wikimedia/wikipedia` (`20231101.en`) | CC-BY-SA-3.0 | 8% |
+| `math` | `open-web-math/open-web-math` | ODC-By | 5% |
+
+The mix over-weights textbooks, code, and math relative to a web-only recipe:
+at 100M those carry more reasoning per token. `--mix` overrides it, and
+`manifest.json` records what was actually written.
+
+`scripts/gen_synthetic.py` adds knowledge-free reasoning text: fictional
+countries with people, cities, regions, and employers; multi-hop questions with
+explicit traces; counterfactual variants; refusals; and procedural tasks
+(arithmetic, sorting, reversal, copying, in-context rules) in the same
+`Input:` / `Output:` shape the eval suite uses. Nothing in it is a real fact, so
+it teaches composition rather than recall. It is deterministic for a seed and
+takes a few seconds for 50M tokens.
+
+`prepare_corpus.py` accepts any `.txt` / `.jsonl` / `.parquet` tree, so a
+different mix is a flag change, not a code change.
+
 ## Verified
 
 Run on a 4090: 100,092,672 parameters, 20 training steps, GGUF export with
@@ -95,7 +155,7 @@ returned. The full set of gotchas that had to be solved is in `AGENTS.md`.
 
 The GGUF runs in llama.cpp, which exposes an OpenAI-compatible endpoint at
 `/v1`. Any client that speaks that API — Open WebUI, LibreChat, the `openai`
-Python SDK — will list `wren:100m` in its model picker.
+Python SDK — will list `wren-100m-base` in its model picker.
 
 ```bash
 # single model, own port
@@ -118,9 +178,18 @@ the picker.
 
 ## Training budget
 
-~30B tokens at ~35% MFU on a 4090 is roughly 3.5–4 days, assuming nothing
-breaks. Budget one restart. The binding constraint is the data pipeline, not the
-GPU.
+Measured on the 4090: ~55k tokens/s at 100M with 2048-token sequences, so a
+1B-token run is ~5 hours and the 30B design target is ~6 days.
+
+| tokens | wall clock | what it buys |
+|---|---|---|
+| 1B | ~5 h | coherent text, a real loss curve, an eval signal |
+| 10B | ~2 days | the first serious baseline |
+| 30B | ~6 days | the design target, ~300 tokens/param |
+
+The checked-in overnight run is 1B tokens: 950M fetched from the mix above plus
+50M synthetic. It is an ablation-scale model, not the final one. The binding
+constraint remains the data pipeline, not the GPU.
 
 ## Evaluation
 
@@ -131,7 +200,7 @@ fixed, and scored by a program:
 ```bash
 # reasoning suite against any OpenAI-compatible server
 scripts/eval_model.py --base-url http://127.0.0.1:8081/v1 \
-  --model wren:100m --n 20
+  --model wren-100m-base --n 20
 
 # held-out bits per byte, comparable across tokenizers
 # (llama-perplexity must be on PATH, e.g. from a llama.cpp build)

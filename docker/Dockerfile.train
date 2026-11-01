@@ -22,4 +22,8 @@ RUN pip install --upgrade pip && \
     pip install -c /tmp/constraints.txt \
       litgpt litdata sentencepiece pyyaml transformers gguf
 
+# The corpus fetcher reads parquet shards from the Hub. pyarrow is its only
+# dependency; keep it a separate layer so it does not invalidate training.
+RUN pip install --no-cache-dir pyarrow
+
 WORKDIR /work

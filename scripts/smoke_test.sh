@@ -17,8 +17,17 @@ LLAMA_CPP="${LLAMA_CPP:-.build/llama.cpp}"
 echo "== 1. corpus =="
 # A high val fraction because the smoke corpus is tiny: the validation loader
 # drops partial batches, so it needs at least micro_batch_size blocks.
+INPUT="${INPUT:-data/src/*.jsonl}"
+if ! compgen -G "$INPUT" >/dev/null; then
+  INPUT="data/fixture/*.jsonl"
+fi
+if ! compgen -G "$INPUT" >/dev/null; then
+  echo "no corpus found; generating a synthetic smoke corpus"
+  python scripts/gen_synthetic.py --tokens 400000 --out data/smoke
+  INPUT="data/smoke/*.jsonl"
+fi
 python scripts/prepare_corpus.py \
-  --input 'data/src/*.jsonl' \
+  --input "$INPUT" \
   --out data/raw \
   --val-fraction 0.2
 
@@ -41,4 +50,4 @@ python scripts/export_gguf.py out/smoke/final \
   --llama-cpp "$LLAMA_CPP"
 
 echo "== 5. done =="
-echo "serve it with: scripts/serve_local.sh dist/wren-smoke.gguf 8081"
+echo "serve it with: scripts/serve_local.sh dist/wren-smoke.gguf 8081 wren-100m-smoke"

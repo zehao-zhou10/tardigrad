@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import tempfile
 from pathlib import Path
 
 import sentencepiece as spm
@@ -21,12 +22,37 @@ import sentencepiece as spm
 CONTROL_TOKENS = ["<|user|>", "<|assistant|>", "<|context|>", "<|end|>"]
 
 
+def write_sample(files: list[str], out_path: Path, sample_bytes: int) -> None:
+    """Write a byte-budget sample, taking an even share from every shard.
+
+    SentencePiece reads its whole input into memory. Training on 4 GB when
+    256 MB carries the same 32k vocabulary wastes an hour and risks an OOM, so
+    cap it. The share per file is even, which keeps code, math, and web text in
+    the same proportions as the corpus.
+    """
+    total = sum(Path(path).stat().st_size for path in files)
+    budget = min(sample_bytes, total)
+    per_file = max(1, budget // len(files))
+    written = 0
+    with out_path.open("wb") as out:
+        for path in files:
+            with open(path, "rb") as fh:
+                chunk = fh.read(per_file)
+            # Cut at a line boundary so the last sentence is not a fragment.
+            cut = chunk.rfind(b"\n")
+            if cut > 0:
+                chunk = chunk[: cut + 1]
+            out.write(chunk)
+            written += len(chunk)
+    print(f"tokenizer sample: {written:,} bytes from {len(files)} file(s)")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", default="data/raw/train/*.txt")
     ap.add_argument("--out-dir", default="data/tokenizer")
     ap.add_argument("--vocab-size", type=int, default=32000)
-    ap.add_argument("--sample-bytes", type=int, default=2_000_000_000)
+    ap.add_argument("--sample-bytes", type=int, default=256 * 1024 * 1024)
     args = ap.parse_args()
 
     out = Path(args.out_dir)
@@ -36,7 +62,10 @@ def main() -> None:
     if not files:
         raise SystemExit(f"no files matched {args.input!r}")
     print(f"training on {len(files)} file(s)")
-    corpus = ",".join(files)
+
+    tmp_path = Path(tempfile.gettempdir()) / "wren-tokenizer-sample.txt"
+    write_sample(files, tmp_path, args.sample_bytes)
+    corpus = str(tmp_path)
 
     spm.SentencePieceTrainer.train(
         input=corpus,
@@ -79,6 +108,7 @@ def main() -> None:
     print(f"vocab: {sp.get_piece_size()}")
     print(f"probe ids: {sp.encode(probe, out_type=int)}")
     print(f"roundtrip: {sp.decode(sp.encode(probe, out_type=int))!r}")
+    tmp_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
