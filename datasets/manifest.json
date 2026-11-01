@@ -89,8 +89,59 @@
     }
   },
   "not_committed": {
-    "full corpus": "data/src/fetched (950M tokens) is built by scripts/fetch_corpus.py and stays gitignored",
-    "token shards": "data/raw is built by scripts/prepare_corpus.py and stays gitignored",
+    "full corpus": "data/src/fetched, 950,006,051 tokens, 3.6 GB (gitignored)",
+    "token shards": "data/raw-full, 3.8 GB (gitignored); data/raw is the older fixture-based set still used by the running wren-1h job",
     "weights": "checkpoints and GGUF are gitignored; publish to HF Hub"
+  },
+  "full_set_local": {
+    "corpus_dir": "data/src/fetched",
+    "tokens": 950006051,
+    "bytes": 3630000000,
+    "sources": {
+      "fineweb": {
+        "repo": "HuggingFaceFW/fineweb-edu",
+        "config": "sample-10BT",
+        "licence": "ODC-By",
+        "tokens": 570003315,
+        "docs": 479460,
+        "shards": 9
+      },
+      "cosmopedia": {
+        "repo": "HuggingFaceTB/smollm-corpus",
+        "config": "cosmopedia-v2",
+        "licence": "ODC-By",
+        "tokens": 171000513,
+        "docs": 182713,
+        "shards": 3
+      },
+      "code": {
+        "repo": "codeparrot/codeparrot-clean",
+        "config": null,
+        "licence": "see card",
+        "tokens": 85501701,
+        "docs": 34014,
+        "shards": 2
+      },
+      "wikipedia": {
+        "repo": "wikimedia/wikipedia",
+        "config": "20231101.en",
+        "licence": "CC-BY-SA-3.0",
+        "tokens": 76000112,
+        "docs": 60279,
+        "shards": 2
+      },
+      "math": {
+        "repo": "open-web-math/open-web-math",
+        "config": null,
+        "licence": "ODC-By",
+        "tokens": 47500410,
+        "docs": 25755,
+        "shards": 1
+      }
+    },
+    "build_command": "python scripts/fetch_corpus.py --tokens 950000000 --out data/src/fetched",
+    "shards_command": "python scripts/prepare_corpus.py --input 'data/src/**/*.jsonl' --out data/raw-full --val-fraction 0.02",
+    "built_shards": "data/raw-full (15 train shards, 3.7 GB; 1 val shard, 77 MB)",
+    "gitignored": true
   }
 }
