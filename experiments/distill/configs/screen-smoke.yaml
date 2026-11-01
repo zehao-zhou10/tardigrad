@@ -1,0 +1,58 @@
+# Cheap wiring/smoke screen.  Use this before spending teacher calls on
+# screen.yaml.  It is intentionally too small to judge quality.
+name: screen-smoke
+base_model: HuggingFaceTB/SmolLM2-135M
+
+teacher:
+  base_url: http://172.22.0.1:8080/v1
+  model: "Qwen 3.8 27B UD-Q3_K_XL"
+  api: chat
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 128
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold, counterfactual, none]
+  n: 3
+  shots: 2
+  seed: 1
+  cache_dir: experiments/distill/cache
+
+methods:
+  - name: ground_truth
+    source: answer
+    samples_per_prompt: 1
+    keep: first
+  - name: teacher_sft
+    source: teacher
+    samples_per_prompt: 1
+    keep: first
+  - name: rejection
+    source: teacher
+    samples_per_prompt: 2
+    keep: best
+
+budgets:
+  - name: 100k
+    max_tokens: 100000
+
+seeds: [0]
+
+train:
+  batch_size: 2
+  grad_accum: 2
+  lr: 2.0e-4
+  max_seq_length: 512
+  logging_steps: 5
+  save_steps: 50
+  epochs: 1
+  merge_lora: true
+
+eval:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold, counterfactual, none]
+  n: 3
+  shots: 2
+  seed: 0
+  max_tokens: 16

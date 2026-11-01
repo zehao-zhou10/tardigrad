@@ -1,0 +1,65 @@
+# Multi-fidelity distillation screen.
+#
+# Start with screen-smoke.yaml.  Promote the best methods to larger budgets by
+# editing `budgets` and adding seeds.  The teacher URL is the local
+# OpenAI-compatible llama.cpp/vLLM endpoint; start it before generating data.
+name: screen
+base_model: HuggingFaceTB/SmolLM2-135M
+
+teacher:
+  base_url: http://172.22.0.1:8080/v1
+  model: "Qwen 3.8 27B UD-Q3_K_XL"
+  api: chat
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 256
+
+data:
+  tasks: [copy, reverse, sort, add, rule, multihop, refusal]
+  variants: [gold, counterfactual, shuffled, none]
+  n: 20
+  shots: 3
+  seed: 1
+  cache_dir: experiments/distill/cache
+
+methods:
+  - name: ground_truth
+    source: answer
+    samples_per_prompt: 1
+    keep: first
+
+  - name: teacher_sft
+    source: teacher
+    samples_per_prompt: 1
+    keep: first
+
+  - name: rejection
+    source: teacher
+    samples_per_prompt: 4
+    keep: best
+
+budgets:
+  - name: 1m
+    max_tokens: 1000000
+  - name: 5m
+    max_tokens: 5000000
+
+seeds: [0, 1]
+
+train:
+  batch_size: 4
+  grad_accum: 4
+  lr: 2.0e-4
+  max_seq_length: 1024
+  logging_steps: 10
+  save_steps: 200
+  epochs: 1
+  merge_lora: true
+
+eval:
+  tasks: [copy, reverse, sort, add, rule, multihop, refusal]
+  variants: [gold, counterfactual, shuffled, none]
+  n: 20
+  shots: 3
+  seed: 0
+  max_tokens: 32

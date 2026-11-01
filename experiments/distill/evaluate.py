@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Evaluate a local HF checkpoint or an OpenAI-compatible endpoint.
+
+The suite is the same procedural/context suite used elsewhere in the repo, so
+distillation runs are directly comparable with the base model and the teacher.
+
+Examples
+--------
+Local merged student::
+
+    python -m experiments.distill.evaluate \
+        --model runs/teacher-sft/merged \
+        --out runs/teacher-sft/eval.json
+
+Served model::
+
+    python -m experiments.distill.evaluate \
+        --base-url http://172.22.0.1:8081/v1 \
+        --model "TardiGrad 100M" \
+        --out runs/served/eval.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from tardigrad.eval import (  # noqa: E402
+    DEFAULT_LENGTHS,
+    aggregate,
+    build_suite,
+    context_utilization,
+    counterfactual_shift,
+    evaluate_items,
+    paired_counterfactual,
+    wilson_interval,
+)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default=None, help="HF checkpoint path, or served model id")
+    ap.add_argument("--base-url", default=None, help="OpenAI-compatible endpoint; omit for local HF model")
+    ap.add_argument("--api", choices=["completion", "chat"], default="completion")
+    ap.add_argument("--api-key", default=None)
+    ap.add_argument("--out", type=Path, default=Path("experiments/distill/results/eval.json"))
+    ap.add_argument("--tasks", default="copy,reverse,sort,add,rule,multihop,refusal")
+    ap.add_argument("--variants", default="gold,shuffled,none,counterfactual")
+    ap.add_argument("--lengths", default=None)
+    ap.add_argument("--n", type=int, default=20)
+    ap.add_argument("--shots", type=int, default=3)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-tokens", type=int, default=32)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--timeout", type=float, default=120.0)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--device", default=None)
+    ap.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
+    ap.add_argument("--chat-template", action="store_true", help="wrap local prompts as a user message")
+    ap.add_argument("--trust-remote-code", action="store_true")
+    return ap.parse_args(argv)
+
+
+def parse_csv(value: str | None, default: list[str]) -> list[str]:
+    if not value:
+        return default
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def endpoint_completer(args: argparse.Namespace):
+    base_url = args.base_url.rstrip("/")
+    model = args.model
+    if not model:
+        req = urllib.request.Request(f"{base_url}/models")
+        if args.api_key:
+            req.add_header("Authorization", f"Bearer {args.api_key}")
+        with urllib.request.urlopen(req, timeout=30) as response:
+            payload = json.load(response)
+        entries = payload.get("data") or payload.get("models") or []
+        if not entries:
+            raise SystemExit("endpoint returned no models; pass --model")
+        first = entries[0]
+        model = first if isinstance(first, str) else first.get("id")
+    url = f"{base_url}/{'chat/completions' if args.api == 'chat' else 'completions'}"
+
+    def complete(prompt: str) -> str:
+        if args.api == "chat":
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": args.max_tokens,
+                "temperature": args.temperature,
+            }
+        else:
+            payload = {
+                "model": model,
+                "prompt": prompt,
+                "max_tokens": args.max_tokens,
+                "temperature": args.temperature,
+            }
+        headers = {"Content-Type": "application/json"}
+        if args.api_key:
+            headers["Authorization"] = f"Bearer {args.api_key}"
+        last_error: Exception | None = None
+        for attempt in range(3):
+            req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=args.timeout) as response:
+                    body = json.load(response)
+                choice = body["choices"][0]
+                if args.api == "chat":
+                    return (choice.get("message", {}).get("content") or "").strip()
+                return (choice.get("text") or "").strip()
+            except urllib.error.HTTPError as exc:
+                last_error = RuntimeError(f"HTTP {exc.code}: {exc.read().decode(errors='replace')[:300]}")
+                if exc.code not in (429, 500, 502, 503, 504):
+                    break
+            except (urllib.error.URLError, TimeoutError, KeyError) as exc:
+                last_error = exc
+            time.sleep(0.75 * (2**attempt))
+        raise RuntimeError(str(last_error) if last_error else "request failed")
+
+    return complete
+
+
+def local_completer(args: argparse.Namespace):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if args.dtype == "bf16":
+        dtype = torch.bfloat16
+    elif args.dtype == "fp16":
+        dtype = torch.float16
+    elif args.dtype == "fp32":
+        dtype = torch.float32
+    else:
+        dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else None
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.model, trust_remote_code=args.trust_remote_code, use_fast=True
+    )
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model, torch_dtype=dtype, trust_remote_code=args.trust_remote_code
+    )
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+    model.eval()
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    def complete(prompt: str) -> str:
+        if args.chat_template and getattr(tokenizer, "chat_template", None):
+            text = tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        else:
+            text = prompt
+        encoded = tokenizer(text, return_tensors="pt", truncation=True, max_length=2048).to(device)
+        with torch.inference_mode():
+            output = model.generate(
+                **encoded,
+                max_new_tokens=args.max_tokens,
+                do_sample=args.temperature > 0,
+                temperature=args.temperature if args.temperature > 0 else None,
+                pad_token_id=tokenizer.pad_token_id,
+            )
+        new_tokens = output[0, encoded["input_ids"].shape[1] :]
+        return tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+
+    return complete
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    tasks = parse_csv(args.tasks, ["copy", "reverse", "sort", "add", "rule", "multihop", "refusal"])
+    variants = parse_csv(args.variants, ["gold", "shuffled", "none", "counterfactual"])
+    lengths = [int(x) for x in parse_csv(args.lengths, [])] if args.lengths else None
+    items = build_suite(
+        tasks=tasks,
+        lengths=lengths,
+        variants=variants,
+        n=args.n,
+        shots=args.shots,
+        seed=args.seed,
+    )
+    if args.limit:
+        items = items[: args.limit]
+
+    complete = endpoint_completer(args) if args.base_url else local_completer(args)
+    results = evaluate_items(items, complete)
+    rows = aggregate(results)
+    overall_correct = sum(result.correct for result in results)
+    overall_n = len(results)
+    low, high = wilson_interval(overall_correct, overall_n)
+
+    summary = {
+        "config": {
+            "model": args.model,
+            "base_url": args.base_url,
+            "api": args.api,
+            "tasks": tasks,
+            "variants": variants,
+            "n": args.n,
+            "shots": args.shots,
+            "seed": args.seed,
+            "limit": args.limit,
+            "max_tokens": args.max_tokens,
+            "temperature": args.temperature,
+        },
+        "overall": {
+            "n": overall_n,
+            "correct": overall_correct,
+            "accuracy": overall_correct / overall_n if overall_n else 0.0,
+            "ci_low": low,
+            "ci_high": high,
+        },
+        "rows": rows,
+        "context_utilization": context_utilization(rows),
+        "counterfactual_shift": counterfactual_shift(rows),
+        "paired_counterfactual": paired_counterfactual(results),
+        "errors": sum(bool(result.error) for result in results),
+    }
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(summary, indent=2) + "\n")
+
+    header = f"{'task':<10} {'len':>3} {'variant':<15} {'n':>4} {'acc':>6} {'95% CI':>14} {'refuse':>7}"
+    print(header)
+    print("-" * len(header))
+    for row in rows:
+        ci = f"[{row['ci_low']:.2f}, {row['ci_high']:.2f}]"
+        print(
+            f"{row['task']:<10} {row['difficulty']:>3} {row['variant']:<15} "
+            f"{row['n']:>4} {row['accuracy']:>6.2f} {ci:>14} {row['refusal_rate']:>7.2f}"
+        )
+    print(f"\noverall: {summary['overall']['accuracy']:.3f} "
+          f"[{low:.3f}, {high:.3f}] n={overall_n} errors={summary['errors']}")
+    print(f"wrote {args.out}")
+
+
+if __name__ == "__main__":
+    main()

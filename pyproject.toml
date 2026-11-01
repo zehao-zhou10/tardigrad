@@ -1,18 +1,22 @@
 [project]
 name = "tardigrad"
-version = "0.1.0"
-description = "A ~100M parameter language model trained from scratch for skill, not facts"
+version = "0.2.0"
+description = "Distillation experiments for small open-weight language models"
 requires-python = ">=3.11"
 dependencies = [
     "torch>=2.5",
-    "numpy>=1.26",
     "pyyaml>=6.0",
-    "sentencepiece>=0.2",
 ]
 
 [project.optional-dependencies]
-train = ["litgpt", "litdata"]
-export = ["transformers>=4.45", "gguf"]
+distill = [
+    "transformers>=4.45,<5",
+    "peft>=0.13",
+    "accelerate>=1.0",
+    "safetensors>=0.4",
+    "sentencepiece>=0.2",
+]
+export = ["gguf>=0.10"]
 serve = ["fastapi>=0.115", "uvicorn>=0.32"]
 dev = ["pytest>=8.0"]
 
@@ -25,4 +29,4 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]

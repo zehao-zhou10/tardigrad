@@ -15,4 +15,9 @@ configs/generated/
 *.safetensors
 *.log
 .pytest_cache/
+.cache/
+experiments/distill/data/
+experiments/distill/cache/
+experiments/distill/runs/
+experiments/distill/results/
 .DS_Store

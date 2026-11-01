@@ -1,0 +1,17 @@
+.git
+.gitignore
+.build
+out
+dist
+data
+checkpoints
+experiments/distill/runs
+experiments/distill/cache
+experiments/distill/data
+experiments/distill/results
+**/__pycache__
+.pytest_cache
+.venv
+*.log
+*.gguf
+*.safetensors
