@@ -1,0 +1,27 @@
+[project]
+name = "wren"
+version = "0.1.0"
+description = "A ~100M parameter language model trained from scratch for skill, not facts"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.5",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "sentencepiece>=0.2",
+]
+
+[project.optional-dependencies]
+train = ["litgpt", "litdata"]
+export = ["transformers>=4.45"]
+serve = ["fastapi>=0.115", "uvicorn>=0.32"]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
