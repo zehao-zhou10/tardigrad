@@ -173,13 +173,13 @@ PYUNLOAD
   echo "GPU free: ${used:-0} MiB used"
 }
 
-if [ "$FREE_GPU" = 1 ]; then
-  free_gpu
-fi
-
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   echo "building $IMAGE"
   docker build -f docker/Dockerfile.train -t "$IMAGE" .
+fi
+
+if [ "$FREE_GPU" = 1 ]; then
+  free_gpu
 fi
 
 # repo -> volume (same bridge as run_gpu.sh: the daemon cannot see this tree)

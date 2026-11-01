@@ -1,6 +1,7 @@
 """Checks for the corpus fetcher and the synthetic generator (no network)."""
 
 import importlib.util
+import json
 import random
 import sys
 from pathlib import Path
@@ -19,6 +20,7 @@ def load(name: str, relative: str):
 
 fetch_corpus = load("fetch_corpus", "scripts/fetch_corpus.py")
 gen_synthetic = load("gen_synthetic", "scripts/gen_synthetic.py")
+prepare_corpus = load("prepare_corpus", "scripts/prepare_corpus.py")
 
 
 def test_mix_parsing_normalises():
@@ -78,3 +80,86 @@ def test_procedural_answers_are_correct():
                 expected = sum(int(part) for part in expr.split(" + "))
                 got = int(text.rsplit("Output: ", 1)[1])
                 assert got == expected
+
+
+def test_prepare_corpus_purges_stale_output(tmp_path):
+    """A rerun into the same --out must not leave shards from the old corpus."""
+    src = tmp_path / "src"
+    src.mkdir()
+    for i in range(40):
+        (src / f"doc-{i}.txt").write_text("some filler text long enough. " * 40)
+    out = tmp_path / "raw"
+
+    argv = sys.argv
+    shard_bytes = prepare_corpus.SHARD_BYTES
+    try:
+        sys.argv = [
+            "prepare_corpus", "--input", str(src / "*.txt"),
+            "--out", str(out), "--val-fraction", "0.4",
+        ]
+        prepare_corpus.SHARD_BYTES = 64  # each doc rotates to its own shard
+        prepare_corpus.main()
+        shards = sorted((out / "train").glob("train-*.txt"))
+        assert len(shards) > 1
+
+        prepare_corpus.SHARD_BYTES = 16 * 1024 * 1024  # one shard now
+        prepare_corpus.main()
+    finally:
+        sys.argv = argv
+        prepare_corpus.SHARD_BYTES = shard_bytes
+
+    assert (out / "train" / "train-00000.txt").exists()
+    assert not (out / "train" / "train-00001.txt").exists()
+    assert not (out / "val" / "val-00001.txt").exists()
+    # no litdata cache directories pretending a stale tokenisation is current
+    assert not (out / "train" / "train").exists()
+    assert not (out / "val" / "val").exists()
+
+
+def test_prepare_corpus_purges_litdata_cache(tmp_path):
+    """litgpt skips tokenisation when data/raw/{train,val}/<name> exists."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "doc.txt").write_text("fresh corpus text " * 100)
+    (src / "doc2.txt").write_text("fresher corpus text " * 100)
+    out = tmp_path / "raw"
+    cache_train = out / "train" / "train"
+    cache_val = out / "val" / "val"
+    cache_train.mkdir(parents=True); cache_val.mkdir(parents=True)
+    (out / "train" / "train-00009.txt").write_text("stale shard")
+
+    argv = sys.argv
+    try:
+        sys.argv = [
+            "prepare_corpus", "--input", str(src / "*.txt"),
+            "--out", str(out), "--val-fraction", "0.5",
+        ]
+        prepare_corpus.main()
+    finally:
+        sys.argv = argv
+
+    assert not cache_train.exists()
+    assert not cache_val.exists()
+    assert (out / "train" / "train-00000.txt").read_text().startswith("fresh")
+
+
+def test_gen_synthetic_purges_stale_shards(tmp_path):
+    """A rerun with a smaller budget must not leave old higher-index shards."""
+    argv = sys.argv
+    old_shard_bytes = gen_synthetic.SHARD_BYTES
+    try:
+        sys.argv = ["gen", "--out", str(tmp_path), "--tokens", "120000"]
+        gen_synthetic.SHARD_BYTES = 2000  # force multiple shards cheaply
+        gen_synthetic.main()
+        shards = sorted(tmp_path.glob("synthetic-*.jsonl"))
+        assert len(shards) > 1
+        big = {p.name: p.stat().st_size for p in shards}
+
+        sys.argv = ["gen", "--out", str(tmp_path), "--tokens", "15000"]
+        gen_synthetic.main()
+        after = sorted(tmp_path.glob("synthetic-*.jsonl"))
+        assert len(after) < len(shards)
+        assert all(p.name in big for p in after)  # no stale surplus shards
+    finally:
+        sys.argv = argv
+        gen_synthetic.SHARD_BYTES = old_shard_bytes

@@ -401,7 +401,13 @@ def main() -> None:
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
-    writer = ShardWriter(Path(args.out), "synthetic")
+    out_dir = Path(args.out)
+    # A previous run with a larger budget may have left higher-indexed shards
+    # behind (each rerun only overwrites them from 00000 up); the manifest
+    # would still lie about the token count. Eject every old shard first.
+    for stale in out_dir.glob("synthetic-*.jsonl"):
+        stale.unlink()
+    writer = ShardWriter(out_dir, "synthetic")
     started = time.time()
     worlds = 0
 

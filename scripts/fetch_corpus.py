@@ -245,6 +245,11 @@ def main() -> None:
 
     for key, tokens in sorted(budget.items(), key=lambda item: -item[1]):
         source = SOURCES[key]
+        # A previous fetch into the same tree may have stopped later than
+        # this run's budget; leftover higher-indexed shards would silently
+        # rejoin the corpus through prepare_corpus's glob. Eject them first.
+        for stale in (out / key).glob(f"{key}-*.jsonl"):
+            stale.unlink()
         writer = ShardWriter(out / key, key)
         skipped = False
         print(f"\n== {key}: {source.repo} {source.name or ''}".rstrip())

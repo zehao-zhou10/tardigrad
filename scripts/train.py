@@ -103,8 +103,6 @@ def main() -> None:
     eval_cfg = dict(raw["eval"])
     if args.eval_interval is not None:
         eval_cfg["interval"] = args.eval_interval
-    else:
-        eval_cfg = dict(raw["eval"])
 
     if args.max_steps is not None:
         eval_cfg["final_validation"] = False
