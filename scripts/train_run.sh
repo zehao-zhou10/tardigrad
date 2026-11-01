@@ -238,6 +238,7 @@ DETACH_FLAG=()
 set +e
 docker run "${TTY[@]}" "${DETACH_FLAG[@]}" \
   --name "$NAME" \
+  --stop-timeout 60 \
   --gpus all \
   --ipc=host \
   --shm-size=16g \
