@@ -2,7 +2,7 @@
 # Install a GGUF into a running llama.cpp server container and print the preset
 # block to register it.
 #
-#   scripts/deploy_gguf.sh dist/wren-f16.gguf --container llama --models-dir /models
+#   scripts/deploy_gguf.sh dist/tardigrad-f16.gguf --container llama --models-dir /models
 #
 # Without --container this only prints the preset, for a server running directly
 # on the host or managed some other way.
@@ -11,8 +11,8 @@ set -euo pipefail
 GGUF=""
 CONTAINER=""
 MODELS_DIR="/models"
-NAME="wren 100M"
-ALIAS="${WREN_ALIAS:-wren-100m-base}"
+NAME="TardiGrad 100M"
+ALIAS="${TARDIGRAD_ALIAS:-TardiGrad 100M}"
 
 while [ $# -gt 0 ]; do
   case "$1" in

@@ -111,7 +111,7 @@ class Block(nn.Module):
         return x
 
 
-class Wren(nn.Module):
+class TardiGrad(nn.Module):
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.cfg = cfg

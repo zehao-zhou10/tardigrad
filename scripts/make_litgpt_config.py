@@ -17,7 +17,7 @@ from pathlib import Path
 
 import yaml
 
-# wren-100m: 768 x 12 layers, GQA 12/4, ffn 2048, tied embeddings, 32k vocab.
+# TardiGrad-100m: 768 x 12 layers, GQA 12/4, ffn 2048, tied embeddings, 32k vocab.
 SIZE = dict(
     n_layer=12,
     n_head=12,
@@ -58,15 +58,15 @@ def build(base_name: str):
 
     base = Config.from_name(base_name)
     cfg = dataclasses.replace(
-        base, name="wren-100m", hf_config=HF_CONFIG, **SIZE
+        base, name="tardigrad-100m", hf_config=HF_CONFIG, **SIZE
     )
     return cfg
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base-config", default="configs/litgpt/wren-100m.yaml")
-    ap.add_argument("--out", default="configs/generated/wren-100m.yaml")
+    ap.add_argument("--base-config", default="configs/litgpt/tardigrad-100m.yaml")
+    ap.add_argument("--out", default="configs/generated/tardigrad-100m.yaml")
     ap.add_argument("--registry-model", default="tiny-llama-1.1b")
     args = ap.parse_args()
 

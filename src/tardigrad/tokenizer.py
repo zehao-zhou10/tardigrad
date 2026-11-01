@@ -11,7 +11,7 @@ from pathlib import Path
 import sentencepiece as spm
 
 
-class WrenTokenizer:
+class TardiGradTokenizer:
     def __init__(self, model_file: str | Path) -> None:
         model_file = Path(model_file)
         if model_file.is_dir():

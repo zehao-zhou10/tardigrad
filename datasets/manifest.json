@@ -90,7 +90,7 @@
   },
   "not_committed": {
     "full corpus": "data/src/fetched, 950,006,051 tokens, 3.6 GB (gitignored)",
-    "token shards": "data/raw-full, 3.8 GB (gitignored); data/raw is the older fixture-based set still used by the running wren-1h job",
+    "token shards": "data/raw-full, 3.8 GB (gitignored); data/raw is the older fixture-based set still used by the running tardigrad-1h job",
     "weights": "checkpoints and GGUF are gitignored; publish to HF Hub"
   },
   "full_set_local": {

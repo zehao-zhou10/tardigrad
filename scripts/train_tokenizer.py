@@ -63,7 +63,7 @@ def main() -> None:
         raise SystemExit(f"no files matched {args.input!r}")
     print(f"training on {len(files)} file(s)")
 
-    tmp_path = Path(tempfile.gettempdir()) / "wren-tokenizer-sample.txt"
+    tmp_path = Path(tempfile.gettempdir()) / "tardigrad-tokenizer-sample.txt"
     write_sample(files, tmp_path, args.sample_bytes)
     corpus = str(tmp_path)
 

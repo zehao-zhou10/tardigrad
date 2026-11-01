@@ -6,7 +6,7 @@ Use the same held-out text for every checkpoint and the number means something.
 
     # llama-perplexity must be on PATH (or pass --llama-perplexity)
     python scripts/eval_bpb.py \
-        --gguf dist/wren-f16.gguf \
+        --gguf dist/tardigrad-f16.gguf \
         --text data/raw/val/val-00000.txt \
         --tokenizer data/tokenizer
 
@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from wren.eval import bits_per_byte, parse_perplexity  # noqa: E402
+from tardigrad.eval import bits_per_byte, parse_perplexity  # noqa: E402
 
 
 def bytes_per_token(text: str, tokenizer: Path) -> float:

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 NAME="${1:-$(cat out/last_run.txt 2>/dev/null || true)}"
 if [ -z "$NAME" ]; then
   echo "no run recorded; pass a container name" >&2
-  docker ps --format '{{.Names}}' | grep '^wren-' || true
+  docker ps --format '{{.Names}}' | grep '^tardigrad-' || true
   exit 1
 fi
 
@@ -29,6 +29,6 @@ docker logs --tail 15 "$NAME" 2>&1 || true
 
 echo
 echo "checkpoints in volume:"
-OUT_DIR="${WREN_OUT_DIR:-$(cat out/last_out_dir.txt 2>/dev/null || echo out/pretrain)}"
-docker run --rm -v "${WREN_VOLUME:-wren-work}":/work alpine \
+OUT_DIR="${TARDIGRAD_OUT_DIR:-$(cat out/last_out_dir.txt 2>/dev/null || echo out/pretrain)}"
+docker run --rm -v "${TARDIGRAD_VOLUME:-tardigrad-work}":/work alpine \
   sh -c "ls -d /work/$OUT_DIR/step-* /work/$OUT_DIR/final 2>/dev/null | tail -6" || true

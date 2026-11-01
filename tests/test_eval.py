@@ -2,7 +2,7 @@
 
 import random
 
-from wren.eval import (
+from tardigrad.eval import (
     Result,
     aggregate,
     answer_match,

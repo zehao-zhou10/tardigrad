@@ -1,4 +1,4 @@
-# wren pretrain config.
+# TardiGrad pretrain config.
 #
 # Loaded by scripts/train.py, which builds litgpt objects directly rather than
 # going through litgpt's jsonargparse CLI (that CLI rejects a config that sets

@@ -20,7 +20,7 @@ Examples
 Against a local llama.cpp server:
 
     scripts/eval_model.py --base-url http://127.0.0.1:8081/v1 \
-        --model wren-100m-base --tasks multihop,refusal --n 20
+        --model "TardiGrad 100M" --tasks multihop,refusal --n 20
 
 Against a custom JSONL suite (one object per line):
 
@@ -45,7 +45,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from wren.eval import (  # noqa: E402
+from tardigrad.eval import (  # noqa: E402
     DEFAULT_LENGTHS,
     TASK_INSTRUCTIONS,
     Example,

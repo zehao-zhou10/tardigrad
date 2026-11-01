@@ -46,8 +46,8 @@ bash scripts/train.sh \
 
 echo "== 4. export GGUF =="
 python scripts/export_gguf.py out/smoke/final \
-  --out dist/wren-smoke.gguf \
+  --out dist/tardigrad-smoke.gguf \
   --llama-cpp "$LLAMA_CPP"
 
 echo "== 5. done =="
-echo "serve it with: scripts/serve_local.sh dist/wren-smoke.gguf 8081 wren-100m-smoke"
+echo 'serve it with: scripts/serve_local.sh dist/tardigrad-smoke.gguf 8081 "TardiGrad 100M Smoke"'

@@ -2,7 +2,7 @@
 # Serve a GGUF in a throwaway llama.cpp container, exposing an OpenAI-compatible
 # endpoint. Useful for testing a checkpoint without touching a shared router.
 #
-#   scripts/serve_local.sh dist/wren-f16.gguf 8081
+#   scripts/serve_local.sh dist/tardigrad-f16.gguf 8081
 #
 # The model file is passed through a named volume because the Docker daemon
 # cannot see this container's filesystem (see scripts/run_gpu.sh).
@@ -11,8 +11,8 @@ cd "$(dirname "$0")/.."
 
 GGUF="${1:?usage: serve_local.sh <file.gguf> [port] [alias]}"
 PORT="${2:-8081}"
-ALIAS="${3:-wren-100m-base}"
-VOL="${WREN_MODELS_VOLUME:-wren-models}"
+ALIAS="${3:-TardiGrad 100M}"
+VOL="${TARDIGRAD_MODELS_VOLUME:-tardigrad-models}"
 # The plain :server tag is a CPU build; --gpus all would be silently ignored.
 IMAGE="${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}"
 

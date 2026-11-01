@@ -17,7 +17,7 @@ Deterministic for a given seed. Output is JSONL sharded at 256 MB, with a
 manifest that records the seed and token estimate.
 
 This is a data generator, not a benchmark. It intentionally overlaps in *form*
-with ``src/wren/eval.py`` and not in *content*: different seed, different names,
+with ``src/tardigrad/eval.py`` and not in *content*: different seed, different names,
 different worlds.
 """
 

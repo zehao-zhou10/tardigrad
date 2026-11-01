@@ -49,7 +49,7 @@ def build_hf_config(model_config: dict) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("checkpoint", help="litgpt checkpoint dir (contains lit_model.pth)")
-    ap.add_argument("--out", default="dist/wren-f16.gguf")
+    ap.add_argument("--out", default="dist/tardigrad-f16.gguf")
     ap.add_argument(
         "--llama-cpp",
         default="llama.cpp",

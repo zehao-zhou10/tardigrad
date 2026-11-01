@@ -21,7 +21,7 @@ import yaml
 
 def parse(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cfg", "--config", dest="cfg", default="configs/generated/wren-100m.yaml")
+    ap.add_argument("--cfg", "--config", dest="cfg", default="configs/generated/tardigrad-100m.yaml")
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--micro-batch-size", type=int, default=None)
@@ -45,19 +45,19 @@ def main() -> None:
     # after the first run, so this only matters on a fresh corpus.
     import litgpt.data.text_files as _tf
 
-    _tok = int(os.environ.get("WREN_TOKENIZE_WORKERS", "2"))
+    _tok = int(os.environ.get("TARDIGRAD_TOKENIZE_WORKERS", "2"))
     _tf.os.cpu_count = lambda: _tok + 1
 
     # Ampere matmuls default to full FP32 precision; that is ~8-10x slower
     # on a 4090 than TF32. litgpt does not set this for us.
     torch.set_float32_matmul_precision(
-        os.environ.get("WREN_MATMUL_PRECISION", "high")
+        os.environ.get("TARDIGRAD_MATMUL_PRECISION", "high")
     )
 
     # litgpt always wraps the model in torch.compile. On this single 4090 the
     # Inductor pass is slow and holds ~20 GB of GPU memory; eager mode is the
     # reliable overnight default. (Inductor gave no measurable speedup at 100M.)
-    if os.environ.get("WREN_COMPILE", "0") != "1":
+    if os.environ.get("TARDIGRAD_COMPILE", "0") != "1":
         torch.compile = lambda model, *args, **kwargs: model
     from litgpt import Config
     from litgpt import pretrain as _pretrain
@@ -72,6 +72,40 @@ def main() -> None:
     _pretrain.save_hyperparameters = lambda *a, **k: None
 
     from litgpt.pretrain import setup
+
+    # Save a checkpoint when the container is stopped (docker stop -> SIGTERM)
+    # instead of throwing the current run away. train.sh execs python so the
+    # signal reaches this process rather than the shell.
+    import signal
+
+    _orig_fit = _pretrain.fit
+
+    def _fit_with_interrupt_checkpoint(*a, **kw):
+        try:
+            return _orig_fit(*a, **kw)
+        except KeyboardInterrupt:
+            state = kw.get("state")
+            fabric = kw.get("fabric")
+            out_dir = kw.get("out_dir")
+            if state is not None and fabric is not None and out_dir is not None:
+                step = state.get("step_count", state.get("iter_num", 0))
+                path = Path(out_dir) / f"step-{step:08d}" / "lit_model.pth"
+                try:
+                    _pretrain.save_checkpoint(
+                        fabric, state, kw.get("tokenizer_dir"), path
+                    )
+                    fabric.print(f"saved interrupted checkpoint: {path}")
+                except Exception as exc:
+                    fabric.print(f"could not save interrupted checkpoint: {exc}")
+            raise
+
+    _pretrain.fit = _fit_with_interrupt_checkpoint
+
+    def _on_stop(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
 
     raw = yaml.safe_load(Path(args.cfg).read_text())
 
@@ -92,7 +126,9 @@ def main() -> None:
     if args.max_steps is not None:
         seq = train.get("max_seq_length") or model_config.block_size
         train["max_tokens"] = args.max_steps * train["global_batch_size"] * seq
-        train["save_interval"] = args.save_interval or min(500, max(1, args.max_steps))
+        # Keep the maximum loss from a stop bounded: ~10% of the run, capped.
+        auto_save = max(1, min(50, max(1, args.max_steps) // 10))
+        train["save_interval"] = args.save_interval or auto_save
         train["lr_warmup_steps"] = min(
             train.get("lr_warmup_steps") or 0, max(1, args.max_steps // 5)
         )
@@ -113,7 +149,7 @@ def main() -> None:
         train_data_path=Path(data_cfg["train_data_path"]),
         val_data_path=Path(data_cfg["val_data_path"]) if data_cfg.get("val_data_path") else None,
     )
-    data.num_workers = int(os.environ.get("WREN_DATA_WORKERS", "0"))
+    data.num_workers = int(os.environ.get("TARDIGRAD_DATA_WORKERS", "0"))
 
     setup(
         model_name="",  # unused when model_config is supplied

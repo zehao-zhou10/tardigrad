@@ -8,8 +8,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-IMAGE="${WREN_IMAGE:-wren-train:latest}"
-VOL="${WREN_VOLUME:-wren-work}"
+IMAGE="${TARDIGRAD_IMAGE:-tardigrad-train:latest}"
+VOL="${TARDIGRAD_VOLUME:-tardigrad-work}"
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   docker build -f docker/Dockerfile.train -t "$IMAGE" .

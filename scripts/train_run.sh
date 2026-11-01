@@ -23,22 +23,22 @@
 #
 #     scripts/train_run.sh --resume
 #
-# Data is expected in the wren-work volume: data/tokenizer/tokenizer.model and
+# Data is expected in the tardigrad-work volume: data/tokenizer/tokenizer.model and
 # data/raw/{train,val}/*.txt. See README "Data" for how to build it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-IMAGE="${WREN_IMAGE:-wren-train:latest}"
-VOL="${WREN_VOLUME:-wren-work}"
-NAME="${WREN_RUN_NAME:-wren-$(date +%Y%m%d-%H%M%S)}"
+IMAGE="${TARDIGRAD_IMAGE:-tardigrad-train:latest}"
+VOL="${TARDIGRAD_VOLUME:-tardigrad-work}"
+NAME="${TARDIGRAD_RUN_NAME:-tardigrad-$(date +%Y%m%d-%H%M%S)}"
 
 HOURS=0
 TOKENS=1000000000
 SEQ=2048
 GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-512}"
 MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-32}"
-TOKENIZE_WORKERS="${WREN_TOKENIZE_WORKERS:-2}"
-SAVE_INTERVAL="${SAVE_INTERVAL:-250}"
+TOKENIZE_WORKERS="${TARDIGRAD_TOKENIZE_WORKERS:-2}"
+SAVE_INTERVAL="${SAVE_INTERVAL:-0}"
 EVAL_INTERVAL="${EVAL_INTERVAL:-500}"
 OUT_DIR="${OUT_DIR:-out/pretrain}"
 RESUME=0
@@ -52,8 +52,8 @@ usage() {
 
 Flags:
   --tokens N              token budget (default 1e9)
-  --hours N               wall-clock budget; tokens = N * 3600 * WREN_TOKENS_PER_SEC (default 6000)
-  --name NAME             container name (default wren-<timestamp>)
+  --hours N               wall-clock budget; tokens = N * 3600 * TARDIGRAD_TOKENS_PER_SEC (default 6000)
+  --name NAME             container name (default tardigrad-<timestamp>)
   --resume                continue from the latest checkpoint in OUT_DIR
   --fresh                 delete OUT_DIR and tokenised caches first
   --no-free-gpu           do not unload other GPU models first (default: unload)
@@ -61,7 +61,7 @@ Flags:
   --tokenize-workers N    litgpt tokenisation workers (default 2)
   --micro-batch-size N    default 32
   --global-batch-size N   default 512
-  --save-interval N       steps between checkpoints (default 250)
+  --save-interval N       steps between checkpoints (default auto: ~10% of steps, max 50)
   --eval-interval N       steps between validation runs (default 500)
   --out-dir PATH          default out/pretrain
   -h, --help
@@ -89,8 +89,8 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$HOURS" != 0 ]; then
-  TOKENS=$(( HOURS * 3600 * ${WREN_TOKENS_PER_SEC:-6000} ))
-  echo "wall clock: ${HOURS}h -> ${TOKENS} tokens at ${WREN_TOKENS_PER_SEC:-6000} tok/s"
+  TOKENS=$(( HOURS * 3600 * ${TARDIGRAD_TOKENS_PER_SEC:-6000} ))
+  echo "wall clock: ${HOURS}h -> ${TOKENS} tokens at ${TARDIGRAD_TOKENS_PER_SEC:-6000} tok/s"
 fi
 
 TOKENS_PER_STEP=$((GLOBAL_BATCH_SIZE * SEQ))
@@ -119,16 +119,16 @@ gpu_used_mib() {
 }
 
 free_gpu() {
-  # Kill any orphaned wren container first; those are the usual culprit.
+  # Kill any orphaned tardigrad container first; those are the usual culprit.
   local stale
   stale=$(docker ps -q --filter ancestor="$IMAGE" 2>/dev/null || true)
   if [ -n "$stale" ]; then
-    echo "stopping orphaned wren container(s): $(echo "$stale" | tr '\n' ' ')"
+    echo "stopping orphaned tardigrad container(s): $(echo "$stale" | tr '\n' ' ')"
     echo "$stale" | xargs -r docker stop >/dev/null 2>&1 || true
   fi
-  # The wren smoke server is ours and small, but stop it too so the card is
+  # The tardigrad smoke server is ours and small, but stop it too so the card is
   # genuinely empty before a run.
-  docker ps -q --filter name=wren-smoke-server 2>/dev/null | xargs -r docker stop >/dev/null 2>&1 || true
+  docker ps -q --filter name=tardigrad-smoke-server 2>/dev/null | xargs -r docker stop >/dev/null 2>&1 || true
 
   stale=$(docker ps -aq --filter ancestor="$IMAGE" 2>/dev/null || true)
   if [ -n "$stale" ]; then
@@ -137,7 +137,7 @@ free_gpu() {
 
   # Unload models from the llama router. This frees VRAM without stopping the
   # server, and leaves OWUI able to reload a model later.
-  local url="${WREN_LLAMA_URL:-http://172.22.0.1:8080}"
+  local url="${TARDIGRAD_LLAMA_URL:-http://172.22.0.1:8080}"
   python3 - "$url" <<'PYUNLOAD' || true
 import json, sys, urllib.request
 url = sys.argv[1].rstrip("/")
@@ -216,11 +216,19 @@ RESUME_FLAG=()
 if [ "$RESUME" = 1 ]; then
   RESUME_FLAG=(--resume)
 fi
+SAVE_ARGS=()
+if [ "$SAVE_INTERVAL" -gt 0 ]; then
+  SAVE_ARGS=(--save-interval "$SAVE_INTERVAL")
+fi
 
 echo "run:    $NAME"
 echo "tokens: $TOKENS  ($STEPS steps x $TOKENS_PER_STEP)"
 echo "out:    $OUT_DIR  (inside volume $VOL)"
-echo "ckpt:   every $SAVE_INTERVAL steps"
+if [ "$SAVE_INTERVAL" -gt 0 ]; then
+  echo "ckpt:   every $SAVE_INTERVAL steps"
+else
+  echo "ckpt:   auto (about every $(( STEPS / 10 > 0 ? STEPS / 10 : 1 )) steps, max 50)"
+fi
 
 TTY=()
 [ -t 0 ] && [ "$DETACH" = 0 ] && TTY=(-it)
@@ -235,14 +243,14 @@ docker run "${TTY[@]}" "${DETACH_FLAG[@]}" \
   --shm-size=16g \
   -v "$VOL":/work \
   -w /work \
-  -e WREN_TOKENIZE_WORKERS="$TOKENIZE_WORKERS" \
+  -e TARDIGRAD_TOKENIZE_WORKERS="$TOKENIZE_WORKERS" \
   -e OMP_NUM_THREADS=4 \
   "$IMAGE" \
   bash scripts/train.sh \
     --max-steps "$STEPS" \
     --micro-batch-size "$MICRO_BATCH_SIZE" \
     --global-batch-size "$GLOBAL_BATCH_SIZE" \
-    --save-interval "$SAVE_INTERVAL" \
+    "${SAVE_ARGS[@]}" \
     --eval-interval "$EVAL_INTERVAL" \
     --out-dir "$OUT_DIR" \
     "${RESUME_FLAG[@]}"
