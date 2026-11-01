@@ -196,8 +196,7 @@ docker volume create "$VOL" >/dev/null
 tar -C "$PWD" \
     --exclude=.git \
     --exclude=.build \
-    --exclude=data/raw \
-    --exclude=data/raw-full \
+    --exclude=data \
     --exclude=data/cache \
     --exclude=out \
     --exclude=checkpoints \
