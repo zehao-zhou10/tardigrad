@@ -122,6 +122,34 @@ the picker.
 breaks. Budget one restart. The binding constraint is the data pipeline, not the
 GPU.
 
+## Evaluation
+
+MMLU is mostly a knowledge test, and at 100M parameters the ~25 MB knowledge
+budget makes it close to chance (25%). The useful evals are generated, not
+fixed, and scored by a program:
+
+```bash
+# reasoning suite against any OpenAI-compatible server
+scripts/eval_model.py --base-url http://127.0.0.1:8081/v1 \
+  --model wren:100m --n 20
+
+# held-out bits per byte, comparable across tokenizers
+# (llama-perplexity must be on PATH, e.g. from a llama.cpp build)
+python scripts/eval_bpb.py --gguf dist/wren-f16.gguf \
+  --text data/raw/val/val-00000.txt
+```
+
+`eval_model.py` reports accuracy by task, difficulty, and context variant:
+
+- **gold vs no context** — does the model use the retrieved facts?
+- **counterfactual vs gold** — does the answer follow a changed fact?
+- **accuracy vs length** — where does the horizon cliff start?
+- **refusal rate** — does it say "unknown" when the answer is absent?
+
+Prompts are few-shot and use nonce entities, so memorization cannot help.
+`--dry-run` prints one prompt without contacting a server, `--list-tasks`
+lists the suite, and `--data` loads a custom JSONL suite.
+
 ## Layout
 
 ```
