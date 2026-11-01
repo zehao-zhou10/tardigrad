@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Convert a HuggingFace checkpoint into GGUF for llama.cpp.
 
-This replaces the old litgpt-checkpoint exporter.  The checkpoint must be a
-normal HF directory containing ``config.json`` and tokenizer files.  If you
-trained with LoRA, merge the adapter first (``train.py --merge-lora``).
+The checkpoint must be a normal HF directory containing ``config.json`` and
+tokenizer files.  If you trained with LoRA, merge the adapter first
+(``train.py --merge-lora``).
 
 Example::
 

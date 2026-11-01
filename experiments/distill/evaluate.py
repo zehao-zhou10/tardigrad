@@ -16,7 +16,7 @@ Served model::
 
     python -m experiments.distill.evaluate \
         --base-url http://172.22.0.1:8081/v1 \
-        --model "TardiGrad 100M" \
+        --model "my-student" \
         --out runs/served/eval.json
 """
 

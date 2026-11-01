@@ -1,8 +1,7 @@
 # Distillation experiments
 
-The project focus has moved from pretraining a 100M model from scratch to
-**screening distillation procedures** for small open-weight students.  The
-from-scratch run is stopped; its step-13 checkpoint remains as a baseline.
+Screens distillation procedures for small open-weight students under matched
+budgets on a held-out procedural suite, before committing to larger runs.
 
 The screen compares procedures under matched budgets, on a held-out procedural
 suite, before committing to an extended run.

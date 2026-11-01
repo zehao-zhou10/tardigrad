@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 """Evaluate a served model on procedurally generated reasoning tasks.
 
-This is deliberately not MMLU. MMLU asks whether the model has stored a fact;
-at 100M parameters the answer is mostly no, and that tells you nothing about
-whether it can use the context in front of it. The tasks here put the rule or
-the facts in the prompt, use nonce entities, and report:
+The tasks put the rule or facts in the prompt, use nonce entities, and report:
 
     task x difficulty x context variant -> accuracy
 
-so the useful signals are visible:
+Useful signals:
 
 * gold context vs no context: does the model read the prompt?
 * counterfactual vs gold: does the answer follow a changed fact?
@@ -20,7 +17,7 @@ Examples
 Against a local llama.cpp server:
 
     scripts/eval_model.py --base-url http://127.0.0.1:8081/v1 \
-        --model "TardiGrad-100M" --tasks multihop,refusal --n 20
+        --model "my-student" --tasks multihop,refusal --n 20
 
 Against a custom JSONL suite (one object per line):
 
