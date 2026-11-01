@@ -244,7 +244,7 @@ set +e
 docker run "${TTY[@]}" "${DETACH_FLAG[@]}" \
   --name "$NAME" \
   --stop-timeout 60 \
-  --restart unless-stopped \
+  --restart on-failure:5 \
   --gpus all \
   --ipc=host \
   --shm-size=16g \
