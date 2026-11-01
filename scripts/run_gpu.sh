@@ -23,6 +23,7 @@ tar -C "$PWD" \
     --exclude=.git \
     --exclude=.build \
     --exclude=data/raw \
+    --exclude=data/raw-full \
     --exclude=data/cache \
     --exclude=out \
     --exclude=checkpoints \

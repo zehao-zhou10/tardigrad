@@ -33,7 +33,7 @@
 #     scripts/train_run.sh --resume --hours 2
 #
 # Data is expected in the tardigrad-work volume: data/tokenizer/tokenizer.model and
-# data/raw/{train,val}/*.txt. See README "Data" for how to build it.
+# data/raw-full/{train,val}/*.txt. See README "Data" for how to build it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -197,6 +197,7 @@ tar -C "$PWD" \
     --exclude=.git \
     --exclude=.build \
     --exclude=data/raw \
+    --exclude=data/raw-full \
     --exclude=data/cache \
     --exclude=out \
     --exclude=checkpoints \
@@ -208,14 +209,14 @@ tar -C "$PWD" \
 if [ "$FRESH" = 1 ]; then
   echo "removing $OUT_DIR and tokenised caches"
   docker run --rm -v "$VOL":/work alpine sh -c \
-    "rm -rf /work/$OUT_DIR /work/data/raw/train/train /work/data/raw/val/val"
+    "rm -rf /work/$OUT_DIR /work/data/raw-full/train/train /work/data/raw-full/val/val"
 fi
 
 # Fail fast, before spending an hour tokenising.
 if ! docker run --rm -v "$VOL":/work "$IMAGE" bash -c '
     test -f data/tokenizer/tokenizer.model || { echo "missing data/tokenizer/tokenizer.model" >&2; exit 1; }
-    compgen -G "data/raw/train/*.txt" >/dev/null || { echo "missing data/raw/train/*.txt" >&2; exit 1; }
-    compgen -G "data/raw/val/*.txt" >/dev/null || { echo "missing data/raw/val/*.txt" >&2; exit 1; }
+    compgen -G "data/raw-full/train/*.txt" >/dev/null || { echo "missing data/raw-full/train/*.txt" >&2; exit 1; }
+    compgen -G "data/raw-full/val/*.txt" >/dev/null || { echo "missing data/raw-full/val/*.txt" >&2; exit 1; }
   '; then
   echo "build the corpus and tokenizer first (README: Data)" >&2
   exit 1

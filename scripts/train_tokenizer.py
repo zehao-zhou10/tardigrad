@@ -49,7 +49,7 @@ def write_sample(files: list[str], out_path: Path, sample_bytes: int) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default="data/raw/train/*.txt")
+    ap.add_argument("--input", default="data/raw-full/train/*.txt")
     ap.add_argument("--out-dir", default="data/tokenizer")
     ap.add_argument("--vocab-size", type=int, default=32000)
     ap.add_argument("--sample-bytes", type=int, default=256 * 1024 * 1024)
