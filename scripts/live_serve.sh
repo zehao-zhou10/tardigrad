@@ -10,7 +10,7 @@
 # OWUI only needs one OpenAI connection:
 #
 #     http://172.22.0.1:8081/v1     (any non-empty API key)
-#     model: TardiGrad live
+#     model: TardiGrad 100M
 #
 # 172.22.0.1 is the gateway of OWUI's northlock-hq_default network. From the
 # host itself use http://localhost:8081/v1 instead.
@@ -30,7 +30,7 @@
 #
 # Common options:
 #   --port N              host port (default 8081)
-#   --alias NAME          model alias in OWUI (default "TardiGrad live")
+#   --alias NAME          model alias in OWUI (default "TardiGrad 100M")
 #   --gpu / --cpu         serve on GPU / CPU (default CPU)
 #   --threads N           CPU threads for llama.cpp (default 4)
 #   --ctx N               context size (default 2048, the model's limit)
@@ -87,7 +87,7 @@ MIN_INTERVAL=300
 MIN_STEP=0
 STABLE_SEC=10
 PORT=8081
-ALIAS="TardiGrad live"
+ALIAS="TardiGrad 100M"
 CTX=2048
 THREADS=4
 USE_GPU=0
