@@ -1,0 +1,58 @@
+{
+  "target_tokens": 2000000,
+  "mix": {
+    "fineweb": 0.6,
+    "cosmopedia": 0.18,
+    "code": 0.09,
+    "wikipedia": 0.08,
+    "math": 0.05
+  },
+  "sources": {
+    "fineweb": {
+      "repo": "HuggingFaceFW/fineweb-edu",
+      "config": "sample-10BT",
+      "licence": "ODC-By",
+      "tokens": 1203604,
+      "docs": 989,
+      "shards": 1,
+      "skipped": false
+    },
+    "cosmopedia": {
+      "repo": "HuggingFaceTB/smollm-corpus",
+      "config": "cosmopedia-v2",
+      "licence": "ODC-By",
+      "tokens": 360276,
+      "docs": 383,
+      "shards": 1,
+      "skipped": false
+    },
+    "code": {
+      "repo": "codeparrot/codeparrot-clean",
+      "config": null,
+      "licence": "see card",
+      "tokens": 184502,
+      "docs": 44,
+      "shards": 1,
+      "skipped": false
+    },
+    "wikipedia": {
+      "repo": "wikimedia/wikipedia",
+      "config": "20231101.en",
+      "licence": "CC-BY-SA-3.0",
+      "tokens": 170515,
+      "docs": 20,
+      "shards": 1,
+      "skipped": false
+    },
+    "math": {
+      "repo": "open-web-math/open-web-math",
+      "config": null,
+      "licence": "ODC-By",
+      "tokens": 102175,
+      "docs": 49,
+      "shards": 1,
+      "skipped": false
+    }
+  },
+  "elapsed_seconds": 1.6
+}
