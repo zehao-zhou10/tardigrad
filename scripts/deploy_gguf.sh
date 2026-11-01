@@ -1,36 +1,57 @@
 #!/usr/bin/env bash
-# Copy a GGUF into the running llama.cpp server and print the preset to add.
+# Install a GGUF into a running llama.cpp server container and print the preset
+# block to register it.
 #
-# The llama runtime lives under C:\Users\realu\AppData\Local\northlock-hq\llama-runtime
-# and is bind-mounted into northlock-hq-llama-1, so docker cp lands it on the
-# Windows side without this container needing a Windows path.
+#   scripts/deploy_gguf.sh dist/wren-f16.gguf --container llama --models-dir /models
+#
+# Without --container this only prints the preset, for a server running directly
+# on the host or managed some other way.
 set -euo pipefail
 
-GGUF="${1:?usage: deploy_gguf.sh <file.gguf> [preset-name]}"
-NAME="${2:-wren 100M}"
-ALIAS="${3:-wren:100m}"
-CTR="${LLAMA_CONTAINER:-northlock-hq-llama-1}"
+GGUF=""
+CONTAINER=""
+MODELS_DIR="/models"
+NAME="wren 100M"
+ALIAS="wren:100m"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --container)  CONTAINER="$2"; shift 2 ;;
+    --models-dir) MODELS_DIR="$2"; shift 2 ;;
+    --preset)     NAME="$2"; shift 2 ;;
+    --alias)      ALIAS="$2"; shift 2 ;;
+    -h|--help)    sed -n '2,8p' "$0"; exit 0 ;;
+    *)            GGUF="$1"; shift ;;
+  esac
+done
+
+[ -n "$GGUF" ] || { echo "usage: $0 <file.gguf> [--container NAME] [--models-dir PATH]" >&2; exit 2; }
+[ -f "$GGUF" ] || { echo "not found: $GGUF" >&2; exit 2; }
 
 BASE="$(basename "$GGUF")"
-docker cp "$GGUF" "$CTR:/root/llama-runtime/models/$BASE"
+
+if [ -n "$CONTAINER" ]; then
+  docker cp "$GGUF" "$CONTAINER:$MODELS_DIR/$BASE"
+  echo "copied to $CONTAINER:$MODELS_DIR/$BASE"
+else
+  echo "no --container given; copy the file to your server's model directory yourself:"
+  echo "  $GGUF"
+fi
 
 cat <<EOF
 
-Copied to /root/llama-runtime/models/$BASE
-
-Append this block to C:\\Users\\realu\\AppData\\Local\\northlock-hq\\llama-runtime\\wsl-models.ini
-(back it up first), then: docker restart $CTR
+Register it with your llama.cpp router by adding this block to its preset file:
 
 [$NAME]
 alias = $ALIAS
-model = /root/llama-runtime/models/$BASE
+model = $MODELS_DIR/$BASE
 ctx-size = 8192
 n-gpu-layers = 99
-device = CUDA0
 jinja = 1
 temperature = 0.6
 top-k = 20
 top-p = 0.95
 
-Then $ALIAS appears in Open WebUI at http://localhost:3000
+Then restart the server. Any OpenAI-compatible client pointed at
+http://<host>:8080/v1 will list "$ALIAS" in its model picker.
 EOF

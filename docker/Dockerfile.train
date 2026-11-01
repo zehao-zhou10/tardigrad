@@ -11,8 +11,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # litgpt + litdata are the training stack; sentencepiece trains the tokenizer;
-# transformers is only needed for the GGUF export step.
+# transformers + gguf are only needed for the GGUF export step.
 RUN pip install --upgrade pip && \
-    pip install litgpt litdata sentencepiece pyyaml "transformers>=4.45"
+    pip install litgpt litdata sentencepiece pyyaml "transformers>=4.45" gguf
 
 WORKDIR /work

@@ -83,16 +83,30 @@ architecture math):
 scripts/run_gpu.sh python scripts/make_litgpt_config.py
 ```
 
-## Serving in Open WebUI
+## Serving
 
-The host already runs Open WebUI on `:3000` with
-`OPENAI_API_BASE_URL=http://llama:8080/v1`, so anything registered in the
-llama.cpp preset ini appears in the model picker automatically.
+The GGUF runs in llama.cpp, which exposes an OpenAI-compatible endpoint at
+`/v1`. Any client that speaks that API — Open WebUI, LibreChat, the `openai`
+Python SDK — will list `wren:100m` in its model picker.
 
-`deploy_gguf.sh` copies the GGUF into `northlock-hq-llama-1` and prints the
-preset block. Add that block to
-`C:\Users\realu\AppData\Local\northlock-hq\llama-runtime\wsl-models.ini`,
-restart the container, and `wren:100m` shows up alongside the Qwen models.
+```bash
+# single model
+llama-server -m dist/wren-f16.gguf --port 8080 --alias wren:100m -c 8192
+```
+
+For a router with a preset file:
+
+```bash
+scripts/deploy_gguf.sh dist/wren-f16.gguf --container <name> --models-dir /models
+```
+
+That copies the GGUF into the container and prints a preset block to paste into
+your router config, then restart the server.
+
+To wire up Open WebUI: **Settings → Connections → OpenAI API**, base URL
+`http://<host>:8080/v1`, API key any non-empty string. The model then appears in
+the picker.
+
 
 ## Training budget
 

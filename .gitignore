@@ -8,6 +8,7 @@ checkpoints/
 out/
 dist/
 configs/generated/
+.build/
 *.bin
 *.pt
 *.gguf
