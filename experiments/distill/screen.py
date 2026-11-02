@@ -1132,6 +1132,8 @@ def main(argv: list[str] | None = None) -> None:
                 if not model_path.exists():
                     model_path = Path(meta.get("train_dir", run_dir / "train")) / "final"
                 if not model_path.exists():
+                    model_path = run_dir / "merged_model"
+                if not model_path.exists():
                     continue
                 sibling = run_dir / "test"
                 sibling.mkdir(exist_ok=True)
@@ -1236,8 +1238,12 @@ def _apply_benchmarks_and_power(config, out_dir, args, seeds, eval_cfg, data_cfg
     if not (lm_cfg.get("enabled") and not args.skip_lm_eval and not args.dry_run):
         return
     checkpoints = sorted(
-        p for p in out_dir.rglob("merged")
-        if "test" not in p.parts and "_baselines" not in p.parts and "tune" not in p.parts and "branches" not in p.parts
+        p for name in ("merged", "merged_model") for p in out_dir.rglob(name)
+        if p.is_dir()
+        and "test" not in p.parts
+        and "_baselines" not in p.parts
+        and "tune" not in p.parts
+        and "branches" not in p.parts
     )
     if lm_cfg.get("once", False):
         checkpoints = checkpoints[:1]
