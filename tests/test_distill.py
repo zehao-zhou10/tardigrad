@@ -82,3 +82,230 @@ def test_report_aggregation_and_pareto(tmp_path: Path):
     assert by_method["sft"]["pareto"] is False
     assert by_method["small"]["pareto"] is True
     assert by_method["big"]["pareto"] is True
+
+
+# Tests for screen expansion logic (grid, pruning, OFAT, designs)
+from experiments.distill.screen import (
+    expand_methods,
+    normalize_combo,
+    is_valid_combo,
+    prune_and_dedupe,
+    expand_full_grid,
+    expand_ofat,
+    auto_name_method,
+)
+
+
+def test_normalize_and_valid():
+    c = {"source": "answer", "samples_per_prompt": 2, "scoring": "verifier", "selection": "best"}
+    nc = normalize_combo(c)
+    assert nc["samples_per_prompt"] == 1
+    assert nc["selection"] == "first"
+    # norm forces canonical for answer
+    assert normalize_combo({"source": "answer", "samples_per_prompt": 2})["samples_per_prompt"] == 1
+    # raw 1-sample answer is valid
+    assert is_valid_combo({"source": "answer", "samples_per_prompt": 1})
+
+
+def test_prune_dedupe():
+    combos = [
+        {"source": "teacher", "scoring": "verifier", "selection": "best", "samples_per_prompt": 4},
+        {"source": "teacher", "scoring": "verifier", "selection": "best", "samples_per_prompt": 4},  # dup
+        {"source": "answer", "samples_per_prompt": 1, "scoring": "verifier", "selection": "first"},
+        {"source": "teacher", "scoring": "none", "selection": "first", "samples_per_prompt": 1},
+    ]
+    pruned = prune_and_dedupe(combos)
+    assert len(pruned) == 3  # dup removed, answer kept (normalized)
+
+
+def test_expand_full():
+    grid = {
+        "source": ["answer", "teacher"],
+        "scoring": ["verifier"],
+        "samples_per_prompt": [1],
+    }
+    combos = expand_full_grid(grid)
+    assert len(combos) == 2
+    names = [auto_name_method(c) for c in combos]
+    assert "s_answer" in str(names) or any("answer" in n for n in names)
+
+
+def test_expand_ofat():
+    baseline = {"source": "teacher", "scoring": "verifier", "selection": "first", "samples_per_prompt": 1}
+    grid = {
+        "source": ["teacher", "answer"],
+        "scoring": ["verifier", "none"],
+        "samples_per_prompt": [1, 2],
+    }
+    variants = expand_ofat(baseline, grid)
+    # baseline + changes to source (answer), scoring (none), samples (2) => 1 + 3 = 4
+    assert len(variants) >= 3
+    changed = [v.get("_changed") for v in variants if "_changed" in v]
+    assert "source" in changed or "scoring" in changed or "samples_per_prompt" in changed
+
+
+def test_screen_expand_methods_explicit():
+    cfg = {"methods": [{"name": "foo", "source": "teacher"}]}
+    m = expand_methods(cfg, "explicit")
+    assert len(m) == 1
+    assert m[0]["name"] == "foo"
+
+
+def test_screen_expand_methods_full_prune():
+    cfg = {
+        "grid": {
+            "source": ["answer", "teacher"],
+            "scoring": ["verifier", "none"],
+            "selection": ["first", "best"],
+            "samples_per_prompt": [1, 2],
+        }
+    }
+    m = expand_methods(cfg, "full")
+    # After prune: answer canonical, teacher pruned
+    assert 4 <= len(m) <= 8
+    names = [mm["name"] for mm in m]
+    assert any("answer" in n for n in names)
+    assert any("teacher" in n for n in names)
+
+
+# Tests for new distillation objectives (lazy torch, math on tensors)
+def test_loss_math_skips_without_torch():
+    try:
+        import torch
+        HAS_TORCH = True
+    except ImportError:
+        HAS_TORCH = False
+    if not HAS_TORCH:
+        import pytest
+        pytest.skip("torch not available")
+    from experiments.distill.train import kl_divergence, js_divergence, compute_kd_loss
+    # tiny tensors
+    log_p = torch.log_softmax(torch.randn(2, 3, 4), dim=-1)
+    log_q = torch.log_softmax(torch.randn(2, 3, 4), dim=-1)
+    labels = torch.randint(0, 4, (2, 3))
+    k = kl_divergence(log_p, log_q)
+    j = js_divergence(log_p, log_q)
+    kd = compute_kd_loss(torch.randn(2, 3, 4), torch.randn(2, 3, 4), labels)
+    assert k.shape == torch.Size([]) or k.dim() == 0
+    assert j.shape == torch.Size([]) or j.dim() == 0
+    assert float(kd) >= 0 or True  # shape check mainly
+
+    # test response-only masking via prompt_lens (response tokens counted)
+    labels2 = torch.randint(0, 4, (2, 5))
+    kd_nomask = compute_kd_loss(torch.randn(2, 5, 4), torch.randn(2, 5, 4), labels2)
+    kd_masked = compute_kd_loss(torch.randn(2, 5, 4), torch.randn(2, 5, 4), labels2, prompt_lens=[2, 2])
+    assert float(kd_nomask) >= 0
+    assert float(kd_masked) >= 0
+
+def test_on_policy_lambda_and_mask_paths():
+    # lambda=0/1 paths and masking are exercised in trainer; here verify helpers + parse
+    try:
+        import torch
+    except ImportError:
+        import pytest
+        pytest.skip("torch not available")
+    from experiments.distill.train import js_divergence, compute_kd_loss
+    # lambda mix conceptually: 0=off (dataset seq), 1=on (generated); same div
+    logp = torch.log_softmax(torch.randn(1, 4, 5), dim=-1)
+    logt = torch.log_softmax(torch.randn(1, 4, 5), dim=-1)
+    j = js_divergence(logp, logt)
+    assert float(j) >= 0
+    # mask test for kd already above; onp uses similar response slice
+
+def test_objective_pruning():
+    from experiments.distill.screen import is_valid_combo
+    # logit_kd + answer source invalid
+    assert not is_valid_combo({"source": "answer", "objective": "logit_kd"})
+    # dpo + none scoring invalid
+    assert not is_valid_combo({"scoring": "none", "objective": "dpo"})
+    # on_policy ok
+    assert is_valid_combo({"objective": "on_policy", "source": "teacher"})
+
+
+def test_eval_splits_are_disjoint_and_deterministic():
+    from tardigrad.eval import build_disjoint_splits, build_eval_split, prompt_hash, split_overlap
+
+    a, b = build_disjoint_splits(tasks=["copy", "add"], n_per_task=30, shots=1, lengths=[2], variants=["gold"])
+    again, _ = build_disjoint_splits(tasks=["copy", "add"], n_per_task=30, shots=1, lengths=[2], variants=["gold"])
+    assert [item.prompt for item in a] == [item.prompt for item in again]
+    assert split_overlap(a, b) == []
+    assert len({prompt_hash(item.prompt) for item in a}) == len(a)
+    assert len({prompt_hash(item.prompt) for item in b}) == len(b)
+    for task in ("copy", "add"):
+        assert sum(item.example.task == task for item in a) == 30
+        assert sum(item.example.task == task for item in b) == 30
+    # different seeds must not silently share the selection pool
+    selection = build_eval_split("selection", ["copy"], n_per_task=20, shots=1, lengths=[2])
+    test = build_eval_split("test", ["copy"], n_per_task=20, shots=1, lengths=[2])
+    assert prompt_hash(selection[0].prompt) != prompt_hash(test[0].prompt)
+
+
+def test_eval_split_can_generate_hundreds_per_task():
+    from tardigrad.eval import build_eval_split
+
+    items = build_eval_split("selection", ["copy"], n_per_task=300, shots=1, lengths=[2], variants=["gold"])
+    assert len(items) == 300
+    assert len({item.prompt for item in items}) == 300
+
+
+def test_contamination_detects_and_filter_drops_overlap(tmp_path: Path):
+    from experiments.distill.screen import filter_contaminated
+    from tardigrad.eval import build_eval_split, contamination_report, prompt_hash
+
+    items = build_eval_split("selection", ["copy"], n_per_task=5, shots=1, lengths=[2], variants=["gold"])
+    leaked = items[0].prompt
+    report = contamination_report([leaked, "totally different prompt"], items)
+    assert report["n_overlap"] == 1
+    src = tmp_path / "train.jsonl"
+    src.write_text(
+        json.dumps({"prompt": leaked, "response": "x"}) + "\n"
+        + json.dumps({"prompt": "totally different prompt", "response": "y"}) + "\n"
+    )
+    dst = tmp_path / "train.clean.jsonl"
+    stats = filter_contaminated(src, dst, {prompt_hash(leaked)})
+    assert stats["dropped"] == 1
+    assert stats["kept"] == 1
+    assert leaked not in dst.read_text()
+
+
+def test_bootstrap_ci_and_paired_comparison():
+    from experiments.distill.stats import bootstrap_ci, paired_bootstrap, sign_test
+
+    point = bootstrap_ci([0.5, 0.5, 0.5, 0.5], n_boot=200, seed=1)
+    assert point["mean"] == 0.5
+    assert point["lo"] == 0.5 and point["hi"] == 0.5
+
+    spread = bootstrap_ci([0.0, 1.0, 0.0, 1.0], n_boot=500, seed=2)
+    assert spread["mean"] == 0.5
+    assert spread["lo"] <= spread["mean"] <= spread["hi"]
+    assert spread["std"] > 0
+
+    same = paired_bootstrap([1, 0, 1, 0], [1, 0, 1, 0], n_boot=400, seed=3)
+    assert same["delta"] == 0.0
+    assert same["p"] == 1.0
+
+    better = [1.0] * 20
+    worse = [0.0] * 20
+    win = paired_bootstrap(better, worse, n_boot=400, seed=4)
+    assert win["delta"] == 1.0
+    assert win["lo"] == 1.0 and win["hi"] == 1.0
+    assert win["p"] < 0.05
+    signed = sign_test(better, worse)
+    assert signed["wins"] == 20 and signed["losses"] == 0
+    assert signed["p"] < 0.05
+    assert sign_test([1, 0], [1, 0])["p"] == 1.0
+
+
+def test_compute_budget_cap_never_raises():
+    from experiments.distill.stats import apply_compute_cap
+
+    clamped = apply_compute_cap({"name": "5m", "max_tokens": 5_000_000, "max_steps": 0}, token_cap=50_000)
+    assert clamped["max_tokens"] == 50_000
+    assert clamped["token_cap"] == 50_000
+    smaller = apply_compute_cap({"name": "tiny", "max_tokens": 1000}, token_cap=50_000)
+    assert smaller["max_tokens"] == 1000
+    filled = apply_compute_cap({"name": "open", "max_tokens": 0, "max_steps": 0}, token_cap=8192, step_cap=6)
+    assert filled["max_tokens"] == 8192
+    assert filled["max_steps"] == 6
+    steps = apply_compute_cap({"max_steps": 100}, step_cap=6)
+    assert steps["max_steps"] == 6

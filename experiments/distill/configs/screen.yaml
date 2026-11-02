@@ -23,20 +23,46 @@ data:
   cache_dir: experiments/distill/cache
 
 methods:
+  # Factors (kept as independent as possible for combinatorial testing):
+  #   source: "answer" | "teacher"
+  #   scoring: "verifier" | "none"
+  #   selection: "first" | "best" | "all" | "random"
+  #   samples_per_prompt: positive int
   - name: ground_truth
     source: answer
     samples_per_prompt: 1
-    keep: first
+    scoring: verifier
+    selection: first
 
   - name: teacher_sft
     source: teacher
     samples_per_prompt: 1
-    keep: first
+    scoring: verifier
+    selection: first
+
+  - name: teacher_raw_sft
+    source: teacher
+    samples_per_prompt: 1
+    scoring: none
+    selection: first
 
   - name: rejection
     source: teacher
     samples_per_prompt: 4
-    keep: best
+    scoring: verifier
+    selection: best
+
+  - name: rejection_all
+    source: teacher
+    samples_per_prompt: 4
+    scoring: verifier
+    selection: all
+
+  - name: rejection_random
+    source: teacher
+    samples_per_prompt: 4
+    scoring: verifier
+    selection: random
 
 budgets:
   - name: 1m
@@ -44,7 +70,13 @@ budgets:
   - name: 5m
     max_tokens: 5000000
 
-seeds: [0, 1]
+# Use 3-5 training seeds for a real comparison (mean, std, bootstrap CI).
+seeds: [0, 1, 2]
+
+compute:
+  # Uncomment to force every budget down to the same training-token ceiling.
+  # train_token_cap: 5000000
+  top_k: 1
 
 train:
   batch_size: 4
@@ -57,9 +89,17 @@ train:
   merge_lora: true
 
 eval:
+  # selection is the dev split used to pick winners; test is reported only
+  # for the top-k methods.  n is items per task (default 300).
+  split: selection
   tasks: [copy, reverse, sort, add, rule, multihop, refusal]
   variants: [gold, counterfactual, shuffled, none]
-  n: 20
+  n: 300
   shots: 3
-  seed: 0
   max_tokens: 32
+
+baselines:
+  base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+  include_base: true
+  include_teacher: true
+  chat_template: false

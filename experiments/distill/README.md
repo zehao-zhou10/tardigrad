@@ -8,18 +8,70 @@ suite, before committing to an extended run.
 
 ## What is compared
 
-The default screen has three methods:
+The default screen exposes the generation stage via **mostly independent factors**
+(allowing combinatorial testing of many procedures without full X^Y cost):
 
-| Method | Data | Purpose |
-|---|---|---|
-| `ground_truth` | reference answers, no teacher | How much can be learned from the task data alone? |
-| `teacher_sft` | one teacher trace per prompt | Does the teacher add value? |
-| `rejection` | several teacher traces, keep a correct one | Does sampling + verification help? |
+**Core factors (see `generate.py` and method entries in configs):**
 
-The matrix is deliberately small.  Add methods by editing
-`configs/screen.yaml` and extending `train.py` or `generate.py` for new signals
-(logit KD, feature KD, on-policy/GKD, DPO) once the sequence-level screen is
-stable.
+- `source`: `"answer"` (programmatic gold answers) | `"teacher"`
+- `scoring`: `"verifier"` (use the task verifier) | `"none"` (accept everything)
+- `selection`: `"first"` | `"best"` (shortest valid) | `"all"` | `"random"`
+- `samples_per_prompt`: positive integer (candidates per prompt)
+
+Current interesting combinations (defined in the configs):
+
+- `ground_truth`: source=answer + verifier + first
+- `teacher_sft`: source=teacher + 1 sample + verifier + first (first *correct* trace)
+- `teacher_raw_sft`: source=teacher + 1 sample + none + first (raw trace, may be wrong)
+- `rejection`: source=teacher + N samples + verifier + best
+- `rejection_all`: ... + selection=all
+- `rejection_random`: ... + selection=random
+
+The matrix is deliberately small but now structured for expansion. Add new options to the factors, or extend `train.py`/`generate.py` for new signals (logit KD, feature KD, on-policy/GKD, DPO, etc.) once the sequence-level screen is stable.
+
+Add/combine methods by editing `configs/screen.yaml` and extending the relevant modules.
+
+## Experiment designs (`--design`)
+
+Use `python -m experiments.distill.screen --design <mode> --config ...`
+
+- **explicit** (default): Use the literal `methods:` list in the config. Backward-compatible. Use when you have carefully chosen a small set of procedures.
+
+- **full**: Cartesian product over the `grid:` section (all combinations of factor values). Use for exhaustive but small grids. Prunes obvious invalids (source=answer forces samples_per_prompt=1; selection largely irrelevant for 1 sample) and dedupes combos that produce identical generate commands.
+
+- **ofat** (one-factor-at-a-time): Requires a `baseline:` method. Produces the baseline plus one variant per factor-value that differs from baseline in *exactly one* factor. Excellent for isolating effects when factors interact.
+
+- **pairwise**: Generates combinations that cover all pairs of (factor, value) at least once (via singles + 2-way products). Good middle ground between full and ofat for larger grids.
+
+**Important caveat on interactions**: The X*Y savings only holds when factors are independent. In reality they interact:
+- `source=answer` makes `samples_per_prompt>1`, `scoring`, and `selection` largely irrelevant (normalized to 1 + verifier + first).
+- With `samples_per_prompt=1`, `selection=best`/`all`/`random` collapse to `first`.
+- `selection=random` vs `best` only differs when there are multiple valid samples (i.e. scoring=verifier and samples>1).
+- Always inspect the dry-run and the resulting meta.json to understand effective combos.
+
+See `experiments/distill/configs/screen-grid-example.yaml` for a grid + baseline example. Use `--dry-run` and check `runs/...` meta for each expanded method.
+
+## Distillation families (objective factor)
+
+New independent `objective` factor (alongside generation factors in grid/OFAT/pairwise):
+
+- **sft** (default): Sequence-level supervised fine-tuning on (prompt, response) from the generation stage (ground_truth / teacher traces / rejection etc.). Simple next-token loss. Works across tokenizers.
+
+- **logit_kd**: Logit distillation (forward KL on teacher distributions, optionally mixed alpha*CE + (1-alpha)*KD at temperature T). 
+  - Preferred: load same-tokenizer local HF teacher (e.g. --kd-teacher-model HuggingFaceTB/SmolLM2-360M or 1.7B) for full vocab alignment.
+  - Limited: sparse top-k logprobs via OpenAI-compat endpoint (cross-tokenizer from main Qwen teacher); will warn/guard as targets may misalign with student vocab. Precompute via utilities if possible.
+  - Prune: incompatible with pure answer source without teacher dists.
+
+- **on_policy**: On-policy distillation (GKD/MiniLLM style). Student samples its own completions on training prompts; teacher (local same-tok HF first) scores them; student updated with reverse KL or JSD (beta param) on own distribution. Mix with off-policy data via lambda. Generation selection/scoring often moot here as student generates its samples.
+
+- **dpo** (optional, via TRL): DPO on verifier-ranked pairs (chosen=correct vs rejected=incorrect from teacher/student samples). Second-stage friendly. Requires pair data (generate with scoring to produce pairs).
+
+Interactions pruned in grid (e.g. logit_kd needs teacher dists; dpo needs scoring=verifier for pairs; on_policy de-emphasizes some generation filters).
+
+Use in grid:
+  objective: [sft, logit_kd, on_policy]
+
+See train.py for --kd-* --on-policy-* --dpo-* flags. Heavy training requires GPU + deps.
 
 ## Components
 
@@ -130,6 +182,12 @@ python -m experiments.distill.report \
 
 ## Evaluation
 
+The screen evaluates every run on a **selection** (dev) split and only the
+top-k methods on a disjoint **test** split.  Both pools are deterministic
+(`SPLIT_SEEDS` in `src/tardigrad/eval.py`), default to about 300 items per
+task, and are checked against training prompts by normalized prompt hash.
+Overlapping training rows are dropped before training (`contamination.json`).
+
 Primary signal:
 
 - exact match / verifier pass on procedural tasks
@@ -138,12 +196,67 @@ Primary signal:
 - paired gold/counterfactual both-correct rate
 - refusal correctness
 
-Report quality and cost together.  The report marks the Pareto frontier on
-accuracy versus student training tokens.  Teacher samples are also recorded, so
-you can recompute the frontier against teacher cost.
+Reports (`summary.md` / `summary.csv` for selection, `summary_test.md` for the
+held-out split) include:
 
-Do not select a method on the held-out test seed.  Use the screen results to
-promote methods, then run the finalists with more seeds and a larger budget.
+- mean, sample std, and a 95% bootstrap CI over seeds and over items
+- a paired bootstrap plus a sign test (`A` beats `B` on the same items, with a p-value)
+- baselines: untrained `SmolLM2-135M-Instruct`, ground-truth SFT (the
+  `ground_truth` method, or a dedicated run), and the served teacher as an
+  upper bound on the same items
+- compute: training tokens seen (padded upper bound), optimizer steps, teacher
+  tokens generated, wall-clock and GPU-seconds
+
+Do not pick a winner on the test split.  Selection ranks methods; test is
+reported once, for the top-k only.
+
+### How to run
+
+Procedural eval of one checkpoint on the selection pool (300 items/task):
+
+```bash
+python -m experiments.distill.evaluate \
+  --model experiments/distill/runs/manual/merged \
+  --split selection \
+  --out experiments/distill/runs/manual/eval.json
+```
+
+Use `--split test` only for a finalist.  `--n` overrides items per task.
+
+Standard benchmarks (GSM8K, ARC-Easy, ARC-Challenge, HellaSwag, IFEval) via
+lm-evaluation-harness.  `--limit` is the per-task example cap for a quick run.
+JSON is written next to the run:
+
+```bash
+python -m experiments.distill.harness \
+  --model experiments/distill/runs/manual/merged \
+  --limit 8 \
+  --out experiments/distill/runs/manual/lm_eval.json
+```
+
+The screen runs this when the config has `lm_eval.enabled: true`.  The image
+installs `lm-eval` plus IFEval's `langdetect` / `immutabledict` / NLTK punkt
+data.  Qwen3-style teachers spend the token budget in a reasoning channel
+unless the client sends `chat_template_kwargs.enable_thinking=false`; the
+teacher baseline passes `--disable-thinking` so the upper bound is the actual
+answer, not an empty string.
+
+Matched compute: set `compute.train_token_cap` (or pass `--token-cap`).  Every
+budget is clamped down to that ceiling and never raised.  Use 3-5 `seeds` so
+the seed CI is meaningful.  `compute.top_k` controls how many methods get a
+test-split eval.
+
+### How to read the table
+
+`accuracy` is the mean over training seeds.  `95% CI (seeds)` resamples those
+seed means; with only two seeds it is wide on purpose.  `95% CI (items)`
+resamples per-item correctness and is the tighter uncertainty on a fixed
+checkpoint.  A paired row with `delta` > 0 means the method beat that anchor
+on the shared items; trust it only when the CI excludes 0 and `p` is small.
+`train tokens` is steps × batch × grad-accum × max sequence length (padding
+included), so compare methods at the same cap.  `baseline=yes` marks the
+untrained base, the teacher, and ground-truth SFT.  Pareto is still accuracy
+up, training tokens down, and is not a substitute for the paired test.
 
 ## Design notes
 
@@ -161,13 +274,16 @@ promote methods, then run the finalists with more seeds and a larger budget.
 - **Capacity:** a 135M student will not match a 27B teacher.  Use the screen to
   find the best procedure per unit cost, not to expect parity.
 
-## Adding a procedure
+## Adding a procedure / new factor option
 
-1. Add a config block under `methods` with `source: teacher` or `answer`.
-2. If it needs a new data source, extend `generate.py`.
-3. If it needs a new loss or student-generated data, extend `train.py` and add
-   a matching evaluator path.
+The generation stage is factored (see "What is compared" above). To add:
+
+1. Add (or extend) a method in the config using the factor keys (`source`, `scoring`, `selection`, `samples_per_prompt`).
+2. To add a new option for a factor (e.g. new `selection: "topk"` or new `scoring: "llm_judge"`), extend `generate.py`.
+3. For new training objectives (beyond SFT), extend `train.py`.
 4. Add a test in `tests/test_distill.py` for any pure logic.
+
+Keep the run contract: one data file, one training command, one `eval.json`, one `meta.json`.
 
 Keep the run contract: one data file, one training command, one `eval.json`,
 one `meta.json`.

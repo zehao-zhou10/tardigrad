@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Run a small lm-evaluation-harness suite on a local checkpoint.
+
+Tasks (default): GSM8K, ARC-Easy, ARC-Challenge, HellaSwag, IFEval.
+``--limit`` caps examples per task for smoke runs.  Results are written as
+JSON next to the run.
+
+Example::
+
+    python -m experiments.distill.harness \\
+        --model experiments/distill/runs/screen/method/5m/seed-0/train/merged \\
+        --limit 8 \\
+        --out experiments/distill/runs/screen/method/5m/seed-0/lm_eval.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+DEFAULT_TASKS = ("gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", required=True, help="HF checkpoint directory (merged or full)")
+    ap.add_argument("--tasks", default=",".join(DEFAULT_TASKS))
+    ap.add_argument("--limit", type=float, default=None, help="examples per task (int) or fraction")
+    ap.add_argument("--batch-size", default="1")
+    ap.add_argument("--device", default=None)
+    ap.add_argument("--dtype", default="bfloat16")
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--trust-remote-code", action="store_true")
+    return ap.parse_args(argv)
+
+
+def _limit(value: float | None):
+    if value is None:
+        return None
+    if float(value).is_integer() and value >= 1:
+        return int(value)
+    return float(value)
+
+
+def run_tasks(args: argparse.Namespace) -> dict:
+    try:
+        from lm_eval import simple_evaluate
+    except ImportError as exc:
+        raise SystemExit(
+            "lm-eval is not installed.  Rebuild the distill image "
+            "(docker/Dockerfile.distill includes lm-eval) or pip install 'lm-eval'."
+        ) from exc
+
+    tasks = [part.strip() for part in args.tasks.split(",") if part.strip()]
+    device = args.device
+    if device is None:
+        try:
+            import torch
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        except ImportError:
+            device = "cpu"
+    model_args = f"pretrained={args.model},dtype={args.dtype}"
+    if args.trust_remote_code:
+        model_args += ",trust_remote_code=True"
+
+    payload: dict = {
+        "model": args.model,
+        "tasks": tasks,
+        "limit": args.limit,
+        "device": device,
+        "results": {},
+        "errors": {},
+    }
+    # One task at a time so a missing task (or a harness quirk) does not
+    # discard the rest of the suite.
+    for task in tasks:
+        try:
+            raw = simple_evaluate(
+                model="hf",
+                model_args=model_args,
+                tasks=[task],
+                limit=_limit(args.limit),
+                batch_size=args.batch_size,
+                device=device,
+            )
+            payload["results"][task] = (raw or {}).get("results", {}).get(task, {})
+        except Exception as exc:  # keep the suite going
+            payload["errors"][task] = str(exc)
+    return payload
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    payload = run_tasks(args)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(payload, indent=2, default=str) + "\n")
+    ok = sorted(payload["results"])
+    bad = sorted(payload["errors"])
+    print(f"lm-eval wrote {args.out} tasks_ok={ok} errors={bad}")
+    if bad and not ok:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

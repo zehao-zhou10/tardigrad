@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
-"""Generate teacher traces (or ground-truth answers) for distillation.
+"""Generate targets for distillation.
+
+Supports factored, mostly independent choices for combinatorial experiments:
+
+- source: "answer" | "teacher"
+- scoring-method: "verifier" | "none"
+- selection: "first" | "best" | "all" | "random"
+- samples-per-prompt: N
+
+See configs for examples of combinations.
 
 Examples
 --------
-Ground-truth baseline, no teacher calls::
+Ground-truth baseline::
 
     python -m experiments.distill.generate \
         --source answer --out experiments/distill/data/gt.jsonl
 
-Teacher traces with rejection sampling::
+Teacher traces with rejection sampling (verifier + best)::
 
     python -m experiments.distill.generate \
         --source teacher \
         --base-url http://172.22.0.1:8080/v1 \
         --model "Qwen 3.8 27B UD-Q3_K_XL" \
-        --samples-per-prompt 4 --keep best \
-        --out experiments/distill/data/qwen-sft.jsonl
+        --samples-per-prompt 4 --scoring-method verifier --selection best \
+        --out experiments/distill/data/qwen-rejection.jsonl
 
 The cache key includes the prompt, teacher, sample index, and sampling
 parameters.  Re-running with the same settings does not call the teacher again.
@@ -57,8 +66,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--shots", type=int, default=3)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--samples-per-prompt", type=int, default=1)
-    ap.add_argument("--keep", choices=["first", "best", "all"], default="first")
-    ap.add_argument("--no-filter", action="store_true", help="keep incorrect teacher samples too")
+    ap.add_argument("--keep", choices=["first", "best", "all"], default="first", help="deprecated: use --selection")
+    ap.add_argument("--scoring-method", choices=["verifier", "none"], default="verifier", help="how to determine valid responses")
+    ap.add_argument("--selection", choices=["first", "best", "all", "random"], default=None, help="selection strategy among valid responses")
+    ap.add_argument("--no-filter", action="store_true", help="deprecated alias for --scoring-method none")
     ap.add_argument("--prompts-only", action="store_true", help="write prompts and exit (no teacher calls)")
     ap.add_argument("--limit", type=int, default=0, help="stop after N prompts (0 = all)")
 
@@ -165,6 +176,9 @@ def store_cache(cache_dir: Path, key: str, response: str) -> None:
 
 
 def choose_samples(samples: list[tuple[int, str, bool]], keep: str) -> list[tuple[int, str, bool]]:
+    """Legacy helper kept for tests and backward compat.
+    New code uses the factored scoring + selection logic in main().
+    """
     correct = [sample for sample in samples if sample[2]]
     if not correct:
         return []
@@ -194,6 +208,12 @@ def main(argv: list[str] | None = None) -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     teacher = Teacher(args) if args.source == "teacher" and not args.prompts_only else None
 
+    # Resolve selection strategy (support old --keep for backward compat)
+    selection = args.selection or args.keep or "first"
+    scoring = args.scoring_method
+    if args.no_filter:
+        scoring = "none"
+
     records: list[dict] = []
     for i, item in enumerate(items, 1):
         if args.prompts_only:
@@ -209,23 +229,43 @@ def main(argv: list[str] | None = None) -> None:
             continue
 
         if args.source == "answer":
-            samples = [(0, item.answers[0], True)]
+            # Always one gold answer for "answer" source; ignore num_samples for now
+            response = item.answers[0]
+            samples = [(0, response, True)]
         else:
             assert teacher is not None
             samples = []
-            for sample in range(args.samples_per_prompt):
-                key = cache_key(args, item, sample)
+            for sample_idx in range(args.samples_per_prompt):
+                key = cache_key(args, item, sample_idx)
                 response = cached_response(args.cache_dir, key)
                 if response is None:
                     response = teacher.complete(item.prompt)
                     store_cache(args.cache_dir, key, response)
-                samples.append((sample, response, score_response(item, response)))
+                is_correct = score_response(item, response)
+                samples.append((sample_idx, response, is_correct))
 
-        selected = samples
-        if not args.no_filter:
-            selected = choose_samples(samples, args.keep)
-        if not selected and not args.no_filter:
+        # Determine valid responses based on scoring
+        if scoring == "none":
+            valids = samples[:]  # all are valid
+        else:
+            valids = [s for s in samples if s[2]]
+
+        if not valids:
             continue
+
+        # Apply selection strategy on valids
+        if selection == "first":
+            selected = valids[:1]
+        elif selection == "best":
+            selected = [min(valids, key=lambda s: len(s[1]))]
+        elif selection == "all":
+            selected = valids
+        elif selection == "random":
+            import random
+            rng = random.Random(args.seed + i)  # deterministic per item
+            selected = [rng.choice(valids)]
+        else:
+            selected = valids[:1]
 
         for sample, response, correct in selected:
             records.append(
@@ -262,8 +302,10 @@ def main(argv: list[str] | None = None) -> None:
         "shots": args.shots,
         "seed": args.seed,
         "samples_per_prompt": args.samples_per_prompt,
-        "keep": args.keep,
-        "filter_correct": not args.no_filter,
+        "scoring_method": scoring,
+        "selection": selection,
+        "keep": args.keep,  # for backward compat
+        "filter_correct": scoring == "verifier",
         "temperature": args.temperature,
         "top_p": args.top_p,
         "max_tokens": args.max_tokens,
@@ -276,6 +318,18 @@ def main(argv: list[str] | None = None) -> None:
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"wrote {len(records)} records to {args.out}", file=sys.stderr)
     print(f"wrote {manifest_path}", file=sys.stderr)
+
+
+def compute_teacher_logprobs(teacher, prompts, tokenizer=None, top_k=0, temperature=1.0):
+    """Utility for precomputing teacher logprobs (for KD caching).
+    For same-tokenizer HF teacher: returns full logprobs.
+    For API (sparse top-k): limited, returns top logprobs if supported.
+    Cross-tokenizer: guard and note limitation (targets may not align with student vocab).
+    """
+    # Placeholder; real use in train for same-tok or precomp cache.
+    # In practice, for screen KD use same-tok local teacher loaded in train.py
+    print("NOTE: compute_teacher_logprobs stub for precomp. Use local same-tok HF teacher for logit_kd.")
+    return {}
 
 
 if __name__ == "__main__":

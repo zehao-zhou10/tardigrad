@@ -1,0 +1,77 @@
+# Tiny end-to-end check of the eval pipeline (selection/test splits, baselines,
+# matched token cap, summary table, one lm-eval call).  Not a quality screen.
+name: smoke-eval
+base_model: HuggingFaceTB/SmolLM2-135M
+
+teacher:
+  base_url: http://172.22.0.1:8080/v1
+  model: "Qwen 3.8 27B UD-Q3_K_XL"
+  api: chat
+  temperature: 0.0
+  top_p: 0.95
+  max_tokens: 32
+
+data:
+  tasks: [copy, add]
+  variants: [gold]
+  n: 4
+  shots: 1
+  lengths: [2]
+  seed: 1
+  cache_dir: experiments/distill/cache
+
+methods:
+  - name: ground_truth
+    source: answer
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+    lr: 1.0e-4
+  - name: answer_low_lr
+    source: answer
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+    lr: 1.0e-5
+
+budgets:
+  - name: tiny
+    max_steps: 6
+    max_tokens: 8192
+
+# Two seeds is enough to exercise mean/std/CI.  Real screens should use 3-5.
+seeds: [0, 1]
+
+compute:
+  train_token_cap: 8192
+  top_k: 1
+
+train:
+  batch_size: 2
+  grad_accum: 1
+  lr: 1.0e-4
+  max_seq_length: 64
+  logging_steps: 1
+  save_steps: 100
+  merge_lora: true
+
+eval:
+  split: selection
+  tasks: [copy, add]
+  variants: [gold]
+  lengths: [2]
+  n: 50
+  shots: 1
+  max_tokens: 64
+
+baselines:
+  base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+  include_base: true
+  include_teacher: true
+  chat_template: false
+
+lm_eval:
+  enabled: true
+  once: true
+  limit: 2
+  tasks: [gsm8k, arc_easy, arc_challenge, hellaswag, ifeval]

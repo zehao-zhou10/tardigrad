@@ -20,18 +20,37 @@ data:
   cache_dir: experiments/distill/cache
 
 methods:
+  # Factors (kept as independent as possible):
+  #   source: "answer" | "teacher"
+  #   scoring: "verifier" | "none"
+  #   selection: "first" | "best" | "all" | "random"
+  #   samples_per_prompt: positive int
   - name: ground_truth
     source: answer
     samples_per_prompt: 1
-    keep: first
+    scoring: verifier
+    selection: first
   - name: teacher_sft
     source: teacher
     samples_per_prompt: 1
-    keep: first
+    scoring: verifier
+    selection: first
+  - name: teacher_raw_sft
+    # raw teacher output even if not verified correct
+    source: teacher
+    samples_per_prompt: 1
+    scoring: none
+    selection: first
   - name: rejection
     source: teacher
     samples_per_prompt: 2
-    keep: best
+    scoring: verifier
+    selection: best
+  - name: rejection_all
+    source: teacher
+    samples_per_prompt: 2
+    scoring: verifier
+    selection: all
 
 budgets:
   - name: 100k

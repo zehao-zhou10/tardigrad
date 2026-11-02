@@ -34,13 +34,16 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from tardigrad.eval import (  # noqa: E402
+    DEFAULT_EVAL_N,
     DEFAULT_LENGTHS,
     aggregate,
+    build_eval_split,
     build_suite,
     context_utilization,
     counterfactual_shift,
     evaluate_items,
     paired_counterfactual,
+    prompt_hash,
     wilson_interval,
 )
 
@@ -55,9 +58,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--tasks", default="copy,reverse,sort,add,rule,multihop,refusal")
     ap.add_argument("--variants", default="gold,shuffled,none,counterfactual")
     ap.add_argument("--lengths", default=None)
-    ap.add_argument("--n", type=int, default=20)
+    ap.add_argument("--n", type=int, default=None, help="items per task when --split is set; else per cell (default 20)")
     ap.add_argument("--shots", type=int, default=3)
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0, help="legacy pool seed; ignored when --split is set")
+    ap.add_argument("--split", choices=["selection", "test"], default=None,
+                    help="fixed disjoint pool: selection (dev) or test. Default n is 300 per task")
     ap.add_argument("--max-tokens", type=int, default=32)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--timeout", type=float, default=120.0)
@@ -65,6 +70,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--device", default=None)
     ap.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
     ap.add_argument("--chat-template", action="store_true", help="wrap local prompts as a user message")
+    ap.add_argument("--disable-thinking", action="store_true",
+                    help="ask an OpenAI-compatible chat server to skip reasoning (Qwen3-style)")
     ap.add_argument("--trust-remote-code", action="store_true")
     return ap.parse_args(argv)
 
@@ -99,6 +106,10 @@ def endpoint_completer(args: argparse.Namespace):
                 "max_tokens": args.max_tokens,
                 "temperature": args.temperature,
             }
+            if args.disable_thinking:
+                # Qwen3 / llama.cpp: otherwise the token budget is spent in
+                # reasoning_content and content stays empty, so the score is 0.
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
         else:
             payload = {
                 "model": model,
@@ -117,7 +128,11 @@ def endpoint_completer(args: argparse.Namespace):
                     body = json.load(response)
                 choice = body["choices"][0]
                 if args.api == "chat":
-                    return (choice.get("message", {}).get("content") or "").strip()
+                    message = choice.get("message") or {}
+                    text = (message.get("content") or "").strip()
+                    if not text and args.disable_thinking:
+                        text = (message.get("reasoning_content") or "").strip()
+                    return text
                 return (choice.get("text") or "").strip()
             except urllib.error.HTTPError as exc:
                 last_error = RuntimeError(f"HTTP {exc.code}: {exc.read().decode(errors='replace')[:300]}")
@@ -185,14 +200,26 @@ def main(argv: list[str] | None = None) -> None:
     tasks = parse_csv(args.tasks, ["copy", "reverse", "sort", "add", "rule", "multihop", "refusal"])
     variants = parse_csv(args.variants, ["gold", "shuffled", "none", "counterfactual"])
     lengths = [int(x) for x in parse_csv(args.lengths, [])] if args.lengths else None
-    items = build_suite(
-        tasks=tasks,
-        lengths=lengths,
-        variants=variants,
-        n=args.n,
-        shots=args.shots,
-        seed=args.seed,
-    )
+    if args.split:
+        n_per_task = args.n if args.n is not None else DEFAULT_EVAL_N
+        items = build_eval_split(
+            args.split,
+            tasks=tasks,
+            n_per_task=n_per_task,
+            shots=args.shots,
+            lengths=lengths,
+            variants=variants,
+        )
+    else:
+        n_per_task = args.n if args.n is not None else 20
+        items = build_suite(
+            tasks=tasks,
+            lengths=lengths,
+            variants=variants,
+            n=n_per_task,
+            shots=args.shots,
+            seed=args.seed,
+        )
     if args.limit:
         items = items[: args.limit]
 
@@ -210,9 +237,10 @@ def main(argv: list[str] | None = None) -> None:
             "api": args.api,
             "tasks": tasks,
             "variants": variants,
-            "n": args.n,
+            "n": n_per_task,
             "shots": args.shots,
-            "seed": args.seed,
+            "seed": None if args.split else args.seed,
+            "split": args.split,
             "limit": args.limit,
             "max_tokens": args.max_tokens,
             "temperature": args.temperature,
@@ -229,6 +257,16 @@ def main(argv: list[str] | None = None) -> None:
         "counterfactual_shift": counterfactual_shift(rows),
         "paired_counterfactual": paired_counterfactual(results),
         "errors": sum(bool(result.error) for result in results),
+        "items": [
+            {
+                "id": prompt_hash(result.prompt),
+                "task": result.task,
+                "difficulty": result.difficulty,
+                "variant": result.variant,
+                "correct": bool(result.correct),
+            }
+            for result in results
+        ],
     }
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

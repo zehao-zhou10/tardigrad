@@ -20,13 +20,247 @@ Use ``--dry-run`` first to inspect the commands.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import yaml
+
+from experiments.distill.stats import apply_compute_cap
+from tardigrad.eval import build_disjoint_splits, contamination_report, prompt_hash
+
+# Generation factors that can be gridded (for cartesian/OFAT/pairwise)
+GENERATION_FACTORS = [
+    "source",
+    "scoring",
+    "selection",
+    "samples_per_prompt",
+    "temperature",
+    "top_p",
+    "max_tokens",  # generate max_tokens
+    "objective",  # training objective factor
+]
+
+# Default values for normalization/pruning
+DEFAULTS = {
+    "source": "teacher",
+    "scoring": "verifier",
+    "selection": "first",
+    "samples_per_prompt": 1,
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "max_tokens": 256,
+    "objective": "sft",
+}
+
+
+def normalize_combo(combo: dict) -> dict:
+    """Normalize a factor combo for comparison and pruning."""
+    c = {k: combo.get(k, DEFAULTS.get(k)) for k in GENERATION_FACTORS}
+    # Coerce types
+    if "samples_per_prompt" in c:
+        c["samples_per_prompt"] = int(c["samples_per_prompt"])
+    for k in ["temperature", "top_p"]:
+        if k in c and c[k] is not None:
+            c[k] = float(c[k])
+    if c.get("source") == "answer":
+        c["samples_per_prompt"] = 1
+        c["scoring"] = "verifier"
+        c["selection"] = "first"
+    if c.get("samples_per_prompt", 1) <= 1:
+        c["selection"] = "first"
+    if c.get("scoring") == "none":
+        c["selection"] = "first"
+    return c
+
+
+def is_valid_combo(combo: dict) -> bool:
+    """Prune invalid/redundant combinations based on interactions."""
+    c = normalize_combo(combo)
+    if c["source"] == "answer":
+        if c["samples_per_prompt"] != 1 or c["scoring"] != "verifier" or c["selection"] != "first":
+            return False
+    if c["samples_per_prompt"] <= 1 and c["selection"] != "first":
+        if c.get("_design") != "ofat":
+            return False
+    if c["scoring"] == "none" and c["selection"] != "first":
+        if c.get("_design") != "ofat":
+            return False
+    # objective interactions
+    obj = c.get("objective", "sft")
+    if obj == "on_policy":
+        # on-policy uses student-generated samples; off-policy generation filters like selection/scoring often not directly applicable or overridden
+        pass
+    if obj == "logit_kd" and c.get("source") == "answer":
+        return False  # KD needs teacher distributions
+    if obj == "dpo" and c.get("scoring") == "none":
+        return False  # DPO needs ranked pairs (correct vs incorrect)
+    return True
+
+
+def prune_and_dedupe(combos: list[dict], design: str = "full") -> list[dict]:
+    """Prune invalids and deduplicate combos that would produce identical generate commands."""
+    seen = set()
+    pruned = []
+    for orig in combos:
+        c = normalize_combo(orig)
+        if not is_valid_combo(c):
+            continue
+        # Key for dedup after norm
+        key = (
+            c["source"],
+            c["samples_per_prompt"],
+            c["scoring"],
+            c.get("selection", "first"),
+            c.get("temperature"),
+            c.get("top_p"),
+            c.get("max_tokens"),
+            c.get("objective", "sft"),
+        )
+        if key not in seen:
+            seen.add(key)
+            pruned.append(c)
+    return pruned
+
+
+def expand_full_grid(grid: dict) -> list[dict]:
+    """Cartesian product expansion."""
+    if not grid:
+        return []
+    factors = list(grid.keys())
+    values = [grid[f] for f in factors]
+    combos = []
+    for prod in itertools.product(*values):
+        combo = dict(zip(factors, prod))
+        combo = normalize_combo(combo)
+        combo["_design"] = "full"
+        combos.append(combo)
+    return combos
+
+
+def expand_ofat(baseline: dict, grid: dict) -> list[dict]:
+    """One factor at a time from baseline."""
+    import copy
+    if not grid or not baseline:
+        return [baseline] if baseline else []
+    variants = []
+    base = normalize_combo(baseline)
+    variants.append(base)  # include baseline
+    for factor, vals in grid.items():
+        for v in vals:
+            if v == base.get(factor):
+                continue
+            var = copy.deepcopy(base)
+            var[factor] = v
+            var = normalize_combo(var)
+            var["_changed"] = factor
+            var["_design"] = "ofat"
+            variants.append(var)
+    return variants
+
+
+def expand_pairwise(grid: dict) -> list[dict]:
+    """Simple pairwise covering: all singles + combinations of pairs of factors.
+    Not a minimal covering array, but covers every pair of (factor, value) at least once
+    when taking the full set of 2-way combos for small grids. Clean stdlib only.
+    """
+    if not grid:
+        return []
+    factors = list(grid.keys())
+    # Start with all single-factor settings (all values for each factor)
+    combos = []
+    for f in factors:
+        for v in grid[f]:
+            c = {f: v}
+            combos.append(normalize_combo(c))
+    # Add 2-way for every pair of factors
+    for f1, f2 in itertools.combinations(factors, 2):
+        for v1 in grid[f1]:
+            for v2 in grid[f2]:
+                c = {f1: v1, f2: v2}
+                combos.append(normalize_combo(c))
+    # Also include full baseline-ish if needed, but dedupe will handle
+    return combos
+
+
+def auto_name_method(combo: dict, index: int = None) -> str:
+    """Auto-generate a short name from the combo. Includes key factors for uniqueness."""
+    parts = []
+    for f in ["source", "scoring", "selection", "samples_per_prompt", "temperature"]:
+        if f in combo and combo[f] is not None:
+            val = combo[f]
+            if f == "samples_per_prompt":
+                parts.append(f"s{val}")
+            elif f == "temperature":
+                parts.append(f"t{val}")
+            else:
+                parts.append(f"{f[0]}{val}" if len(str(val)) < 8 else str(val)[:6])
+    name = "_".join(parts) or f"method_{index or 0}"
+    # Sanitize
+    name = name.replace(" ", "_").replace("-", "_")
+    return name
+
+
+def expand_methods(config: dict, design: str, args_seeds: list | None = None) -> list[dict]:
+    """Return list of method dicts, possibly expanded.
+    For 'explicit' returns the methods list as-is.
+    """
+    methods = list(config.get("methods") or [])
+    if design == "explicit":
+        return methods
+
+    grid = config.get("grid") or {}
+    baseline = config.get("baseline") or {}
+
+    if design == "full":
+        raw_combos = expand_full_grid(grid)
+    elif design == "ofat":
+        raw_combos = expand_ofat(baseline, grid)
+    elif design == "pairwise":
+        raw_combos = expand_pairwise(grid)
+    else:
+        raw_combos = []
+
+    # Normalize, prune, dedupe
+    raw_combos = [normalize_combo(c) for c in raw_combos]
+    combos = prune_and_dedupe(raw_combos, design)
+
+    expanded = []
+    seen_names = set()
+    for i, c in enumerate(combos):
+        m = {
+            "source": c.get("source", "teacher"),
+            "samples_per_prompt": c.get("samples_per_prompt", 1),
+            "scoring": c.get("scoring", "verifier"),
+            "selection": c.get("selection", "first"),
+            # pass through other factors for cmd building
+            "temperature": c.get("temperature"),
+            "top_p": c.get("top_p"),
+            "max_tokens": c.get("max_tokens"),
+            "objective": c.get("objective", "sft"),
+        }
+        # Auto name if not provided
+        name = c.get("name") or auto_name_method(c, i)
+        # Ensure unique
+        orig = name
+        k = 1
+        while name in seen_names:
+            name = f"{orig}_{k}"
+            k += 1
+        seen_names.add(name)
+        m["name"] = name
+
+        # Carry design info for meta/debug
+        m["_design"] = design
+        if "baseline" in baseline:
+            m["_baseline"] = baseline
+        expanded.append(m)
+
+    return expanded
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -42,19 +276,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--skip-train", action="store_true")
     ap.add_argument("--skip-eval", action="store_true")
     ap.add_argument("--no-report", action="store_true")
+    ap.add_argument("--design", choices=["explicit", "full", "ofat", "pairwise"], default="explicit",
+                    help="explicit: use methods list; full: cartesian from grid; ofat: one-factor-at-a-time from baseline; pairwise: covering pairs")
+    ap.add_argument("--top-k", type=int, default=None, help="test-split eval for the top-k selection methods")
+    ap.add_argument("--token-cap", type=int, default=None, help="matched training-token cap applied to every budget")
+    ap.add_argument("--skip-baselines", action="store_true")
+    ap.add_argument("--skip-lm-eval", action="store_true")
+    ap.add_argument("--skip-test", action="store_true", help="do not run the held-out test split")
     return ap.parse_args(argv)
 
 
-def run(cmd: list[str], log_path: Path, dry_run: bool) -> None:
+def run(cmd: list[str], log_path: Path, dry_run: bool) -> float:
     printable = " ".join(shlex.quote(part) for part in cmd)
     print(printable)
     if dry_run:
-        return
+        return 0.0
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
     with log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n$ {printable}\n")
         log.flush()
         subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT, cwd=Path.cwd())
+    return time.perf_counter() - t0
 
 
 def config_value(config: dict, section: str, key: str, default=None):
@@ -75,11 +318,123 @@ def method_list(config: dict, only: str | None) -> list[dict]:
     return methods
 
 
+def _rank_methods(out_dir: Path) -> list[str]:
+    """Rank trained methods by mean selection accuracy.  Baselines are excluded."""
+    scores: dict[str, list[float]] = {}
+    for eval_path in out_dir.rglob("eval.json"):
+        if "_baselines" in eval_path.parts:
+            continue
+        meta_path = eval_path.parent / "meta.json"
+        method = eval_path.parent.parent.name
+        if meta_path.exists():
+            try:
+                method = json.loads(meta_path.read_text()).get("method", method)
+            except (OSError, json.JSONDecodeError):
+                pass
+        if str(method).startswith("baseline_"):
+            continue
+        try:
+            payload = json.loads(eval_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        acc = float((payload.get("overall") or {}).get("accuracy", 0.0))
+        scores.setdefault(str(method), []).append(acc)
+    ranked = sorted(scores, key=lambda name: sum(scores[name]) / len(scores[name]), reverse=True)
+    return ranked
+
+
 def budget_list(config: dict) -> list[dict]:
     budgets = list(config.get("budgets") or [])
     if not budgets:
         raise SystemExit("config has no budgets")
     return budgets
+
+
+def filter_contaminated(src: Path, dst: Path, forbidden: set[str]) -> dict:
+    """Drop training rows whose normalized prompt hash is in an eval split."""
+    kept: list[str] = []
+    dropped = 0
+    if not src.exists():
+        return {"kept": 0, "dropped": 0, "missing": True}
+    for line in src.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        digest = prompt_hash(str(record.get("prompt", "")))
+        if digest in forbidden:
+            dropped += 1
+            continue
+        kept.append(line)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(("\n".join(kept) + "\n") if kept else "")
+    return {"kept": len(kept), "dropped": dropped, "missing": False}
+
+
+def teacher_token_estimate(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if record.get("source") != "teacher" and record.get("teacher") in (None, "", "ground_truth"):
+            continue
+        response = str(record.get("response") or "")
+        total += max(1, len(response.split()))
+    return total
+
+
+def read_compute(train_dir: Path) -> dict:
+    path = train_dir / "compute.json"
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def eval_command(
+    *,
+    out: Path,
+    eval_cfg: dict,
+    data_cfg: dict,
+    split: str,
+    model: str | None = None,
+    base_url: str | None = None,
+    served_model: str | None = None,
+    api: str = "chat",
+    chat_template: bool = False,
+    disable_thinking: bool = False,
+    limit: int = 0,
+) -> list[str]:
+    tasks = eval_cfg.get("tasks") or data_cfg.get("tasks") or []
+    variants = eval_cfg.get("variants") or ["gold", "shuffled", "none", "counterfactual"]
+    default_n = 300 if split in ("selection", "test") else 20
+    cmd = [
+        sys.executable, "-m", "experiments.distill.evaluate",
+        "--out", str(out),
+        "--tasks", ",".join(tasks),
+        "--variants", ",".join(variants),
+        "--n", str(eval_cfg.get("n", default_n)),
+        "--shots", str(eval_cfg.get("shots", 3)),
+        "--max-tokens", str(eval_cfg.get("max_tokens", 32)),
+        "--split", split,
+    ]
+    if eval_cfg.get("lengths"):
+        cmd += ["--lengths", ",".join(str(x) for x in eval_cfg["lengths"])]
+    if base_url:
+        cmd += ["--base-url", str(base_url), "--model", str(served_model or ""), "--api", api]
+    else:
+        cmd += ["--model", str(model)]
+    if chat_template:
+        cmd.append("--chat-template")
+    if disable_thinking:
+        cmd.append("--disable-thinking")
+    if limit:
+        cmd += ["--limit", str(limit)]
+    return cmd
 
 
 def data_manifest(path: Path) -> dict:
@@ -111,6 +466,39 @@ def main(argv: list[str] | None = None) -> None:
     if not base_model:
         raise SystemExit("config needs base_model")
 
+    compute_cfg = config.get("compute") or {}
+    token_cap = args.token_cap if args.token_cap is not None else compute_cfg.get("train_token_cap")
+    step_cap = compute_cfg.get("step_cap")
+    top_k = args.top_k if args.top_k is not None else int(compute_cfg.get("top_k", 1))
+    budgets = [apply_compute_cap(b, token_cap=token_cap, step_cap=step_cap) for b in budget_list(config)]
+
+    eval_tasks = eval_cfg.get("tasks") or data_cfg.get("tasks") or ["copy", "add"]
+    eval_variants = eval_cfg.get("variants") or ["gold", "shuffled", "none", "counterfactual"]
+    eval_n = int(eval_cfg.get("n", 300))
+    eval_shots = int(eval_cfg.get("shots", 3))
+    eval_lengths = eval_cfg.get("lengths")
+    split_name = str(eval_cfg.get("split", "selection"))
+    selection_items, test_items = ([], [])
+    forbidden: set[str] = set()
+    if split_name in ("selection", "test"):
+        selection_items, test_items = build_disjoint_splits(
+            tasks=eval_tasks,
+            n_per_task=eval_n,
+            shots=eval_shots,
+            lengths=eval_lengths,
+            variants=eval_variants,
+        )
+        forbidden = {prompt_hash(item.prompt) for item in selection_items + test_items}
+        if not args.dry_run:
+            (out_dir / "splits.json").write_text(json.dumps({
+                "selection_n": len(selection_items),
+                "test_n": len(test_items),
+                "overlap": len({prompt_hash(i.prompt) for i in selection_items} & {prompt_hash(i.prompt) for i in test_items}),
+                "n_per_task": eval_n,
+                "tasks": list(eval_tasks),
+                "shots": eval_shots,
+            }, indent=2) + "\n")
+
     common_generate = [
         "--tasks", ",".join(data_cfg.get("tasks") or []),
         "--variants", ",".join(data_cfg.get("variants") or []),
@@ -123,11 +511,23 @@ def main(argv: list[str] | None = None) -> None:
     if args.limit:
         common_generate += ["--limit", str(args.limit)]
 
-    for method in method_list(config, args.only):
+    design = args.design
+    methods = expand_methods(config, design)
+    if args.only:
+        wanted = {part.strip() for part in args.only.split(",") if part.strip()}
+        methods = [m for m in methods if m.get("name") in wanted]
+
+    for method in methods:
         method_name = str(method["name"])
         source = method.get("source", "teacher")
         samples = int(method.get("samples_per_prompt", 1))
-        keep = method.get("keep", "first")
+        keep = method.get("keep", method.get("selection", "first"))
+        scoring = method.get("scoring", method.get("scoring_method", "verifier"))
+        selection = method.get("selection", keep)
+        # Allow per-method overrides for grid factors
+        temp = method.get("temperature", teacher_cfg.get("temperature", 0.7))
+        top_p = method.get("top_p", teacher_cfg.get("top_p", 0.95))
+        gen_max_tokens = method.get("max_tokens", teacher_cfg.get("max_tokens", 256))
         for seed in seeds:
             data_path = out_dir / "_data" / f"{method_name}-seed{seed}.jsonl"
             if not args.skip_generate and (args.force_data or not data_path.exists()):
@@ -138,6 +538,8 @@ def main(argv: list[str] | None = None) -> None:
                     "--seed", str(seed),
                     "--samples-per-prompt", str(samples),
                     "--keep", str(keep),
+                    "--scoring-method", str(scoring),
+                    "--selection", str(selection),
                     *common_generate,
                 ]
                 if source == "teacher":
@@ -145,9 +547,9 @@ def main(argv: list[str] | None = None) -> None:
                         "--base-url", str(teacher_cfg.get("base_url", "")),
                         "--model", str(teacher_cfg.get("model", "")),
                         "--api", str(teacher_cfg.get("api", "chat")),
-                        "--temperature", str(teacher_cfg.get("temperature", 0.7)),
-                        "--top-p", str(teacher_cfg.get("top_p", 0.95)),
-                        "--max-tokens", str(teacher_cfg.get("max_tokens", 256)),
+                        "--temperature", str(temp),
+                        "--top-p", str(top_p),
+                        "--max-tokens", str(gen_max_tokens),
                     ]
                     if teacher_cfg.get("api_key"):
                         cmd += ["--api-key", str(teacher_cfg["api_key"])]
@@ -156,7 +558,15 @@ def main(argv: list[str] | None = None) -> None:
                 run(cmd, out_dir / "_data" / f"{method_name}-seed{seed}.log", args.dry_run)
 
             manifest = data_manifest(data_path)
-            for budget in budget_list(config):
+            clean_path = data_path.with_suffix(".clean.jsonl")
+            dropped = {"kept": 0, "dropped": 0}
+            if data_path.exists() and not args.dry_run and forbidden:
+                dropped = filter_contaminated(data_path, clean_path, forbidden)
+                if dropped["dropped"]:
+                    print(f"contamination: dropped {dropped['dropped']} training rows from {data_path.name}")
+            train_data = clean_path if clean_path.exists() else data_path
+            teacher_tokens = teacher_token_estimate(data_path)
+            for budget in budgets:
                 budget_name = str(budget["name"])
                 run_dir = out_dir / method_name / budget_name / f"seed-{seed}"
                 train_dir = run_dir / "train"
@@ -171,17 +581,18 @@ def main(argv: list[str] | None = None) -> None:
                     cmd = [
                         sys.executable, "-m", "experiments.distill.train",
                         "--base-model", str(base_model),
-                        "--data", str(data_path),
+                        "--data", str(train_data),
                         "--output-dir", str(train_dir),
                         "--max-tokens", str(max_tokens),
                         "--max-steps", str(max_steps),
                         "--batch-size", str(train_cfg.get("batch_size", 4)),
                         "--grad-accum", str(train_cfg.get("grad_accum", 4)),
-                        "--lr", str(train_cfg.get("lr", 2e-4)),
+                        "--lr", str(method.get("lr", train_cfg.get("lr", 2e-4))),
                         "--max-seq-length", str(train_cfg.get("max_seq_length", 1024)),
                         "--logging-steps", str(train_cfg.get("logging_steps", 10)),
                         "--save-steps", str(train_cfg.get("save_steps", 100)),
                         "--seed", str(seed),
+                        "--objective", str(method.get("objective", "sft")),
                     ]
                     if train_cfg.get("limit"):
                         cmd += ["--limit", str(train_cfg["limit"])]
@@ -191,9 +602,21 @@ def main(argv: list[str] | None = None) -> None:
                         cmd.append("--full-finetune")
                     else:
                         cmd.append("--merge-lora")
-                    run(cmd, run_dir / "train.log", args.dry_run)
+                    train_wall = run(cmd, run_dir / "train.log", args.dry_run)
+                else:
+                    train_wall = 0.0
 
-                if not args.skip_eval:
+                if not args.skip_eval and split_name in ("selection", "test"):
+                    cmd = eval_command(
+                        out=eval_path,
+                        eval_cfg=eval_cfg,
+                        data_cfg=data_cfg,
+                        split="selection",
+                        model=str(model_path),
+                        limit=args.limit,
+                    )
+                    run(cmd, run_dir / "eval.log", args.dry_run)
+                elif not args.skip_eval:
                     cmd = [
                         sys.executable, "-m", "experiments.distill.evaluate",
                         "--model", str(model_path),
@@ -209,23 +632,129 @@ def main(argv: list[str] | None = None) -> None:
                         cmd += ["--limit", str(args.limit)]
                     run(cmd, run_dir / "eval.log", args.dry_run)
 
+                compute = read_compute(train_dir)
                 meta = {
                     "screen": name,
                     "method": method_name,
                     "source": source,
+                    "scoring": scoring,
+                    "selection": selection,
+                    "samples_per_prompt": samples,
+                    "objective": method.get("objective", "sft"),
                     "budget": budget_name,
                     "seed": seed,
                     "max_tokens": max_tokens,
                     "max_steps": max_steps,
+                    "token_cap": token_cap,
                     "base_model": base_model,
                     "teacher": teacher_cfg.get("model"),
-                    "records": manifest.get("records", 0),
+                    "records": manifest.get("records", dropped.get("kept") or 0),
+                    "contaminated_dropped": dropped.get("dropped", 0),
                     "teacher_samples": manifest.get("prompts", 0) * samples if source == "teacher" else 0,
-                    "data": str(data_path),
+                    "teacher_tokens": teacher_tokens,
+                    "train_tokens": compute.get("train_tokens_seen", max_tokens),
+                    "optimizer_steps": compute.get("optimizer_steps", max_steps),
+                    "wall_seconds": compute.get("wall_seconds", train_wall),
+                    "gpu_seconds": compute.get("gpu_seconds", train_wall if not args.dry_run else 0),
+                    "split": "selection" if split_name in ("selection", "test") else "",
+                    "data": str(train_data),
                     "train_dir": str(train_dir),
                     "eval": str(eval_path),
                 }
-                meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+                if not args.dry_run:
+                    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+
+    # Baselines are eval-only (except ground-truth SFT, which is a real method
+    # when present).  They share the selection split with every trained run.
+    baseline_cfg = config.get("baselines") or {}
+    include_base = bool(baseline_cfg.get("include_base", True)) and not args.skip_baselines
+    include_teacher = bool(baseline_cfg.get("include_teacher", True)) and not args.skip_baselines
+    if not args.skip_eval and split_name in ("selection", "test") and (include_base or include_teacher):
+        if include_base:
+            base_name = str(baseline_cfg.get("base_model") or "HuggingFaceTB/SmolLM2-135M-Instruct")
+            base_dir = out_dir / "_baselines" / "base"
+            base_dir.mkdir(parents=True, exist_ok=True)
+            base_eval = base_dir / "eval.json"
+            if args.dry_run or not base_eval.exists():
+                cmd = eval_command(
+                    out=base_eval,
+                    eval_cfg=eval_cfg,
+                    data_cfg=data_cfg,
+                    split="selection",
+                    model=base_name,
+                    chat_template=bool(baseline_cfg.get("chat_template", False)),
+                    limit=args.limit,
+                )
+                try:
+                    wall = run(cmd, base_dir / "eval.log", args.dry_run)
+                except subprocess.CalledProcessError as exc:
+                    print(f"baseline base eval failed: {exc}")
+                    wall = 0.0
+            else:
+                wall = 0.0
+            if not args.dry_run:
+                (base_dir / "meta.json").write_text(json.dumps({
+                    "method": "baseline_base",
+                    "budget": "none",
+                    "seed": 0,
+                    "train_tokens": 0,
+                    "optimizer_steps": 0,
+                    "teacher_tokens": 0,
+                    "wall_seconds": wall,
+                    "gpu_seconds": wall,
+                    "split": "selection",
+                    "base_model": base_name,
+                    "note": "untrained SmolLM2-135M-Instruct, same prompts as the students",
+                }, indent=2) + "\n")
+        if include_teacher and teacher_cfg.get("base_url"):
+            teacher_dir = out_dir / "_baselines" / "teacher"
+            teacher_dir.mkdir(parents=True, exist_ok=True)
+            teacher_eval = teacher_dir / "eval.json"
+            if args.dry_run or not teacher_eval.exists():
+                cmd = eval_command(
+                    out=teacher_eval,
+                    eval_cfg=eval_cfg,
+                    data_cfg=data_cfg,
+                    split="selection",
+                    base_url=str(teacher_cfg.get("base_url")),
+                    served_model=str(teacher_cfg.get("model", "")),
+                    api=str(teacher_cfg.get("api", "chat")),
+                    disable_thinking=True,
+                    limit=args.limit,
+                )
+                try:
+                    wall = run(cmd, teacher_dir / "eval.log", args.dry_run)
+                except subprocess.CalledProcessError as exc:
+                    print(f"baseline teacher eval failed: {exc}")
+                    wall = 0.0
+            else:
+                wall = 0.0
+            if not args.dry_run:
+                (teacher_dir / "meta.json").write_text(json.dumps({
+                    "method": "baseline_teacher",
+                    "budget": "none",
+                    "seed": 0,
+                    "train_tokens": 0,
+                    "optimizer_steps": 0,
+                    "teacher_tokens": 0,
+                    "wall_seconds": wall,
+                    "gpu_seconds": 0,
+                    "split": "selection",
+                    "teacher": teacher_cfg.get("model"),
+                    "note": "served teacher upper bound on the same items",
+                }, indent=2) + "\n")
+
+    if selection_items and not args.dry_run:
+        train_prompts = []
+        for path in (out_dir / "_data").glob("*.jsonl"):
+            if path.name.endswith(".clean.jsonl"):
+                continue
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    train_prompts.append(json.loads(line).get("prompt", ""))
+        report = contamination_report(train_prompts, selection_items + test_items)
+        (out_dir / "contamination.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(f"contamination overlap={report['n_overlap']} train={report['n_train']} eval={report['n_eval']}")
 
     if not args.no_report and not args.dry_run:
         run(
@@ -234,10 +763,117 @@ def main(argv: list[str] | None = None) -> None:
                 "--runs", str(out_dir),
                 "--out", str(out_dir / "summary.csv"),
                 "--markdown", str(out_dir / "summary.md"),
+                "--eval-name", "eval.json",
             ],
             out_dir / "report.log",
             args.dry_run,
         )
+
+    # Held-out test split: top-k methods (by selection accuracy) plus baselines.
+    if not args.skip_test and not args.skip_eval and not args.dry_run and split_name in ("selection", "test"):
+        ranked = _rank_methods(out_dir)
+        winners = ranked[: max(0, top_k)]
+        print(f"test split for top-{top_k}: {winners}")
+        for method_name in winners:
+            for eval_path in (out_dir / method_name).rglob("eval.json"):
+                run_dir = eval_path.parent
+                meta = json.loads((run_dir / "meta.json").read_text()) if (run_dir / "meta.json").exists() else {}
+                model_path = Path(meta.get("train_dir", run_dir / "train")) / "merged"
+                if not model_path.exists():
+                    model_path = Path(meta.get("train_dir", run_dir / "train")) / "final"
+                if not model_path.exists():
+                    continue
+                sibling = run_dir / "test"
+                sibling.mkdir(exist_ok=True)
+                test_path = sibling / "eval_test.json"
+                cmd = eval_command(
+                    out=test_path,
+                    eval_cfg=eval_cfg,
+                    data_cfg=data_cfg,
+                    split="test",
+                    model=str(model_path),
+                    limit=args.limit,
+                )
+                run(cmd, sibling / "eval_test.log", args.dry_run)
+                if (run_dir / "meta.json").exists():
+                    test_meta = json.loads((run_dir / "meta.json").read_text())
+                    test_meta["split"] = "test"
+                    (sibling / "meta.json").write_text(json.dumps(test_meta, indent=2) + "\n")
+        for label, model, url, served in (
+            ("base", str(baseline_cfg.get("base_model") or "HuggingFaceTB/SmolLM2-135M-Instruct"), None, None),
+            ("teacher", None, teacher_cfg.get("base_url"), teacher_cfg.get("model")),
+        ):
+            if label == "base" and not include_base:
+                continue
+            if label == "teacher" and (not include_teacher or not url):
+                continue
+            dest = out_dir / "_baselines" / label / "test"
+            dest.mkdir(parents=True, exist_ok=True)
+            test_path = dest / "eval_test.json"
+            cmd = eval_command(
+                out=test_path,
+                eval_cfg=eval_cfg,
+                data_cfg=data_cfg,
+                split="test",
+                model=model,
+                base_url=str(url) if url else None,
+                served_model=str(served or ""),
+                api=str(teacher_cfg.get("api", "chat")),
+                chat_template=bool(baseline_cfg.get("chat_template", False)) if label == "base" else False,
+                disable_thinking=label == "teacher",
+                limit=args.limit,
+            )
+            try:
+                run(cmd, dest / "eval_test.log", False)
+            except subprocess.CalledProcessError as exc:
+                print(f"test baseline {label} failed: {exc}")
+                continue
+            (dest / "meta.json").write_text(json.dumps({
+                "method": f"baseline_{label}",
+                "budget": "none",
+                "seed": 0,
+                "train_tokens": 0,
+                "optimizer_steps": 0,
+                "teacher_tokens": 0,
+                "split": "test",
+            }, indent=2) + "\n")
+        if not args.no_report:
+            run(
+                [
+                    sys.executable, "-m", "experiments.distill.report",
+                    "--runs", str(out_dir),
+                    "--out", str(out_dir / "summary_test.csv"),
+                    "--markdown", str(out_dir / "summary_test.md"),
+                    "--eval-name", "eval_test.json",
+                ],
+                out_dir / "report_test.log",
+                False,
+            )
+
+    lm_cfg = config.get("lm_eval") or {}
+    if lm_cfg.get("enabled") and not args.skip_lm_eval and not args.dry_run:
+        checkpoints = sorted(out_dir.rglob("merged"))
+        if lm_cfg.get("once", True):
+            checkpoints = checkpoints[:1]
+        tasks = ",".join(lm_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"])
+        limit = lm_cfg.get("limit", 5)
+        for ckpt in checkpoints:
+            out = ckpt.parent.parent / "lm_eval.json" if ckpt.parent.name == "train" else ckpt.parent / "lm_eval.json"
+            # merged lives at run/train/merged, so parent.parent is the seed dir
+            if ckpt.parent.name == "train":
+                out = ckpt.parent.parent / "lm_eval.json"
+            cmd = [
+                sys.executable, "-m", "experiments.distill.harness",
+                "--model", str(ckpt),
+                "--tasks", tasks,
+                "--out", str(out),
+            ]
+            if limit is not None:
+                cmd += ["--limit", str(limit)]
+            try:
+                run(cmd, out.with_suffix(".log"), False)
+            except subprocess.CalledProcessError as exc:
+                print(f"lm-eval failed for {ckpt}: {exc}")
 
 
 if __name__ == "__main__":
