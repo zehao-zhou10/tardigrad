@@ -535,6 +535,15 @@ def _keep_trace(args, response: str, correct: bool) -> str | None:
     return trim_trace(response, cap)
 
 
+def _local_is_cached(args, item: DistillItem, names: list[str], prompt: str) -> bool:
+    for sample_idx in range(args.samples_per_prompt):
+        for name in names:
+            key = cache_key(args, item, sample_idx, prompt=f"{name}\n{prompt}")
+            if cached_response(args.cache_dir, key) is None:
+                return False
+    return True
+
+
 def _cached_complete(args, teacher, item: DistillItem, sample_idx: int, model_name: str, prompt: str) -> str:
     from experiments.distill.augment import is_router_teacher
 
@@ -597,7 +606,11 @@ def _teacher_samples(args, teacher, item: DistillItem) -> list[tuple[int, str, b
                 )
 
     if local:
-        _with_router_freed(args, _fill_local)
+        # A warm cache must not unload Qwen. Later teacher jobs still need it.
+        if _local_is_cached(args, item, local, prompt):
+            _fill_local()
+        else:
+            _with_router_freed(args, _fill_local)
     samples = []
     for sample_idx, candidates in by_sample.items():
         chosen = select_teacher_answer(

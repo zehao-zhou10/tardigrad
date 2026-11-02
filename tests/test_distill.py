@@ -1162,6 +1162,19 @@ def test_test_meta_drops_selection_score():
     assert meta["train_flops_total"] == 5
 
 
+def test_empty_generate_file_is_not_ready(tmp_path: Path):
+    from experiments.distill.screen import generated_data_ready
+
+    missing = tmp_path / "missing.jsonl"
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("")
+    ready = tmp_path / "ready.jsonl"
+    ready.write_text('{"prompt": "q", "response": "a"}\n')
+    assert generated_data_ready(missing) is False
+    assert generated_data_ready(empty) is False
+    assert generated_data_ready(ready) is True
+
+
 def test_trace_grader_and_length_cap():
     from experiments.distill.augment import (
         graded_answer,

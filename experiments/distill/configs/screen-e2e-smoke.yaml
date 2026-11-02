@@ -239,6 +239,7 @@ methods:
     source: teacher
     objective: sft
     data_op: self_instruct
+    max_tokens: 160
     skip_tune: true
 
   - name: short_cot
@@ -255,10 +256,10 @@ methods:
     objective: sft
     trace: long
     enable_thinking: true
-    max_tokens: 48
-    trace_max_chars: 800
-    trace_max_tokens: 48
-    trace_max_words: 120
+    max_tokens: 256
+    trace_max_chars: 4000
+    trace_max_tokens: 400
+    trace_max_words: 400
     skip_tune: true
 
   - name: multi_teacher

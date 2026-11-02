@@ -528,6 +528,11 @@ def eval_command(
     return cmd
 
 
+def generated_data_ready(path: Path) -> bool:
+    """A zero-byte file is not a finished corpus. Generate it again."""
+    return path.exists() and path.stat().st_size > 0
+
+
 def method_needs_teacher(method: dict) -> bool:
     """True when this method's data step calls the served teacher."""
     kind = str(method.get("kind", "distill")).lower()
@@ -734,7 +739,7 @@ def run_chain_method(
             if index > 0 and step_method.get("data_op") == "star":
                 step_method["student_model"] = current_student
             data_path = out_dir / "_data" / f"{step_method['name']}-seed{seed}.jsonl"
-            if not data_path.exists() and not dry_run:
+            if not generated_data_ready(data_path) and not dry_run:
                 cmd = build_generate_command(
                     step_method, data_path, seed, teacher_cfg, data_cfg, quality_cfg, common_generate, base_model
                 )
@@ -982,7 +987,7 @@ def main(argv: list[str] | None = None) -> None:
         if not method_needs_teacher(job_method):
             continue
         job_path = out_dir / "_data" / f"{job_method['name']}-seed{job_seed}.jsonl"
-        if args.force_data or not job_path.exists():
+        if args.force_data or not generated_data_ready(job_path):
             teacher_jobs.append((job_method, job_seed, job_path))
     if free_teacher and not args.dry_run and not args.skip_generate:
         from experiments.distill.teacher_vram import teacher_window, unload_model, router_root
@@ -1094,7 +1099,7 @@ def main(argv: list[str] | None = None) -> None:
         gen_max_tokens = method.get("max_tokens", teacher_cfg.get("max_tokens", 256))
         for seed in seeds:
             data_path = out_dir / "_data" / f"{method_name}-seed{seed}.jsonl"
-            if not args.skip_generate and (args.force_data or not data_path.exists()):
+            if not args.skip_generate and (args.force_data or not generated_data_ready(data_path)):
                 cmd = build_generate_command(
                     method,
                     data_path,
