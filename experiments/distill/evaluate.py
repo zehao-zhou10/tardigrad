@@ -33,6 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+from experiments.distill.metrics import format_diagnostics
 from tardigrad.eval import (  # noqa: E402
     DEFAULT_EVAL_N,
     DEFAULT_LENGTHS,
@@ -264,9 +265,22 @@ def main(argv: list[str] | None = None) -> None:
                 "difficulty": result.difficulty,
                 "variant": result.variant,
                 "correct": bool(result.correct),
+                "prediction": result.prediction,
+                "prompt": result.prompt,
             }
             for result in results
         ],
+        "diagnostics": format_diagnostics(
+            [
+                {
+                    "task": r.task,
+                    "correct": r.correct,
+                    "prediction": r.prediction,
+                    "prompt": r.prompt,
+                }
+                for r in results
+            ]
+        ),
     }
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

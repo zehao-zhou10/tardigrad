@@ -27,6 +27,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--model", required=True, help="HF checkpoint directory (merged or full)")
     ap.add_argument("--tasks", default=",".join(DEFAULT_TASKS))
     ap.add_argument("--limit", type=float, default=None, help="examples per task (int) or fraction")
+    ap.add_argument("--offset", type=int, default=0, help="skip this many examples so test does not reuse selection")
     ap.add_argument("--batch-size", default="1")
     ap.add_argument("--device", default=None)
     ap.add_argument("--dtype", default="bfloat16")
@@ -77,17 +78,26 @@ def run_tasks(args: argparse.Namespace) -> dict:
     # discard the rest of the suite.
     for task in tasks:
         try:
-            raw = simple_evaluate(
+            kwargs = dict(
                 model="hf",
                 model_args=model_args,
                 tasks=[task],
-                limit=_limit(args.limit),
                 batch_size=args.batch_size,
                 device=device,
             )
+            n_lim = _limit(args.limit)
+            if args.offset and isinstance(n_lim, int):
+                kwargs["samples"] = {task: list(range(int(args.offset), int(args.offset) + n_lim))}
+            else:
+                kwargs["limit"] = n_lim
+            raw = simple_evaluate(**kwargs)
             payload["results"][task] = (raw or {}).get("results", {}).get(task, {})
         except Exception as exc:  # keep the suite going
             payload["errors"][task] = str(exc)
+    from experiments.distill.metrics import benchmark_macro
+
+    payload["macro_score"] = benchmark_macro(payload["results"], tasks)
+    payload["offset"] = args.offset
     return payload
 
 

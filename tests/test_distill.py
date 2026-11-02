@@ -311,6 +311,54 @@ def test_compute_budget_cap_never_raises():
     assert steps["max_steps"] == 6
 
 
+def test_seed_interval_does_not_collapse_and_warns():
+    from experiments.distill.stats import seed_mean_interval
+
+    tight = seed_mean_interval([0.5, 0.5, 0.5], n_items=200)
+    assert tight["lo"] < tight["mean"] < tight["hi"]
+    assert any("identical" in w for w in tight["warnings"])
+    few = seed_mean_interval([0.2, 0.8], n_items=50)
+    assert few["warnings"]
+    assert few["lo"] < few["hi"]
+
+
+def test_selection_score_and_power():
+    from experiments.distill.metrics import format_diagnostics, minimum_detectable_effect, selection_score
+
+    score = selection_score(0.8, 0.2, procedural_weight=0.25, benchmark_weight=0.75)
+    assert abs(score - 0.35) < 1e-6
+    diag = format_diagnostics([
+        {"task": "copy", "correct": True, "prediction": "a b", "prompt": "Copy a b\na b"},
+        {"task": "add", "correct": False, "prediction": "9", "prompt": "2+2"},
+    ])
+    assert diag["echo_in_prompt_rate"] == 0.5
+    mde = minimum_detectable_effect(100, 3)
+    assert mde["mde_80"] > 0
+    assert mde["wilson_half_width_95"] > 0
+
+
+def test_compute_flops_use_non_pad_tokens():
+    from experiments.distill.compute import build_compute_record
+
+    rec = build_compute_record(
+        steps_done=10,
+        padded_tokens=10000,
+        non_pad_tokens=1000,
+        num_params=1000,
+        wall_seconds=1,
+        gpu_seconds=1,
+        batch_size=2,
+        grad_accum=1,
+        max_seq_length=128,
+        teacher_gen_tokens=50,
+        teacher_served_params=100,
+    )
+    assert rec["train_tokens_seen"] == 1000
+    assert rec["train_flops"] == 6 * 1000 * 1000
+    assert rec["teacher_generation_flops"] == 2 * 100 * 50
+    assert rec["eval_gpu_seconds"] == 0
+
+
 def test_student_init_fingerprint_and_budget():
     from experiments.distill.student_init import config_fingerprint, estimate_init_budget_tokens, load_calibration_texts
 

@@ -19,6 +19,8 @@ import math
 import time
 from pathlib import Path
 
+from experiments.distill.compute import build_compute_record, model_param_count
+
 
 def _lazy_torch():
     import torch
@@ -139,6 +141,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--on-policy-beta", type=float, default=0.5, help="for JSD or reverse KL weighting")
     # For dpo (optional)
     ap.add_argument("--dpo-beta", type=float, default=0.1)
+    ap.add_argument("--teacher-gen-tokens", type=int, default=0)
     return ap.parse_args(argv)
 
 
@@ -630,25 +633,34 @@ def main(argv: list[str] | None = None) -> None:
     trainer.train(resume_from_checkpoint=True if args.resume else None)
     wall = time.perf_counter() - t0
     steps_done = int(getattr(getattr(trainer, "state", None), "global_step", 0) or 0)
-    tokens_seen = steps_done * args.batch_size * args.grad_accum * args.max_seq_length
+    padded_tokens = steps_done * args.batch_size * args.grad_accum * args.max_seq_length
+    non_pad = 0
+    if dataset is not None and len(dataset):
+        mean_len = sum(len(row["input_ids"]) for row in dataset.rows) / len(dataset.rows)
+        non_pad = int(round(steps_done * args.batch_size * args.grad_accum * mean_len))
     gpu_seconds = wall if torch.cuda.is_available() else 0.0
-    compute = {
-        "optimizer_steps": steps_done,
-        "train_tokens_seen": tokens_seen,
-        "train_token_budget": int(args.max_tokens),
-        "max_steps_requested": int(max_steps),
-        "batch_size": args.batch_size,
-        "grad_accum": args.grad_accum,
-        "max_seq_length": args.max_seq_length,
-        "wall_seconds": wall,
-        "gpu_seconds": gpu_seconds,
-        "gpu_count": 1 if torch.cuda.is_available() else 0,
-        "note": "train_tokens_seen counts padded positions (steps * batch * grad_accum * max_seq_length)",
-    }
+    kd_params = 0
+    teacher_model_obj = locals().get("teacher_model")
+    if teacher_model_obj is not None:
+        kd_params = model_param_count(teacher_model_obj)
+    compute = build_compute_record(
+        steps_done=steps_done,
+        padded_tokens=padded_tokens,
+        non_pad_tokens=non_pad,
+        num_params=model_param_count(model),
+        wall_seconds=wall,
+        gpu_seconds=gpu_seconds,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
+        max_seq_length=args.max_seq_length,
+        objective=objective,
+        kd_teacher_params=kd_params,
+        teacher_gen_tokens=int(getattr(args, "teacher_gen_tokens", 0) or 0),
+    )
     (args.output_dir / "compute.json").write_text(json.dumps(compute, indent=2) + "\n")
     print(
-        f"compute steps={steps_done} tokens_seen={tokens_seen} "
-        f"wall_s={wall:.1f} gpu_s={gpu_seconds:.1f}"
+        f"compute steps={steps_done} tokens_non_pad={non_pad} padded_upper={padded_tokens} "
+        f"flops={compute['train_flops_total']} wall_s={wall:.1f} gpu_s={gpu_seconds:.1f}"
     )
 
     final_dir = args.output_dir / "final"

@@ -20,6 +20,7 @@ from experiments.distill.stats import (
     bootstrap_ci,
     paired_bootstrap,
     per_item_means,
+    seed_mean_interval,
     sign_test,
 )
 
@@ -73,7 +74,12 @@ def load_run(eval_path: Path) -> dict | None:
         "paired_both_correct": float(paired.get("both_correct", 0)) / paired["n"] if paired.get("n") else 0.0,
         "paired_answer_changed": float(paired.get("answer_changed", 0)) / paired["n"] if paired.get("n") else 0.0,
         "refusal_rate": mean([float(row.get("refusal_rate", 0.0)) for row in payload.get("rows", [])]),
-        "train_tokens": meta.get("train_tokens", meta.get("max_tokens", 0)),
+        "train_tokens": meta.get("train_tokens_non_pad", meta.get("train_tokens", meta.get("max_tokens", 0))),
+        "train_flops": meta.get("train_flops_total", meta.get("train_flops", 0)),
+        "eval_gpu_seconds": meta.get("eval_gpu_seconds", 0),
+        "selection_score": meta.get("selection_score", float(overall.get("accuracy", 0.0))),
+        "benchmark_macro": meta.get("benchmark_macro", 0.0),
+        "student_params": meta.get("student_params"),
         "teacher_samples": meta.get("teacher_samples", 0),
         "teacher_tokens": meta.get("teacher_tokens", 0),
         "optimizer_steps": meta.get("optimizer_steps", meta.get("max_steps", 0)),
@@ -93,7 +99,9 @@ def aggregate_runs(runs: list[dict]) -> list[dict]:
     rows = []
     for (method, budget), items in sorted(groups.items()):
         accuracies = [item["accuracy"] for item in items]
-        seed_ci = bootstrap_ci(accuracies, n_boot=1000, seed=0)
+        scores = [float(item.get("selection_score") or item["accuracy"]) for item in items]
+        n_items = int(items[0].get("n") or 0)
+        seed_ci = seed_mean_interval(scores, n_items=n_items)
         pooled = []
         for item in items:
             for row in item.get("items") or []:
@@ -105,7 +113,9 @@ def aggregate_runs(runs: list[dict]) -> list[dict]:
                 "budget": budget,
                 "seeds": len(items),
                 "accuracy_mean": mean(accuracies),
+                "selection_mean": seed_ci["mean"],
                 "accuracy_std": seed_ci["std"],
+                "ci_warnings": "; ".join(seed_ci.get("warnings") or []),
                 "accuracy_se": stderr(accuracies),
                 "ci_low": seed_ci["lo"],
                 "ci_high": seed_ci["hi"],
@@ -120,7 +130,9 @@ def aggregate_runs(runs: list[dict]) -> list[dict]:
                 "teacher_tokens_mean": mean([float(item.get("teacher_tokens") or 0) for item in items]),
                 "optimizer_steps_mean": mean([float(item.get("optimizer_steps") or 0) for item in items]),
                 "wall_seconds_mean": mean([float(item.get("wall_seconds") or 0) for item in items]),
-                "gpu_seconds_mean": mean([float(item.get("gpu_seconds") or 0) for item in items]),
+                "train_flops_mean": mean([float(item.get("train_flops") or 0) for item in items]),
+                "eval_gpu_seconds_mean": mean([float(item.get("eval_gpu_seconds") or 0) for item in items]),
+                "benchmark_macro_mean": mean([float(item.get("benchmark_macro") or 0) for item in items]),
                 "split": items[0].get("split") or "",
                 "baseline": any(item.get("baseline") for item in items),
             }
@@ -137,11 +149,11 @@ def pareto(rows: list[dict]) -> list[dict]:
             if other is row:
                 continue
             better_or_equal = (
-                other["accuracy_mean"] >= row["accuracy_mean"]
+                other.get("selection_mean", other["accuracy_mean"]) >= row.get("selection_mean", row["accuracy_mean"])
                 and other["train_tokens_mean"] <= row["train_tokens_mean"]
             )
             strictly_better = (
-                other["accuracy_mean"] > row["accuracy_mean"]
+                other.get("selection_mean", other["accuracy_mean"]) > row.get("selection_mean", row["accuracy_mean"])
                 or other["train_tokens_mean"] < row["train_tokens_mean"]
             )
             if better_or_equal and strictly_better:
@@ -191,23 +203,20 @@ def comparisons(runs: list[dict], n_boot: int = 2000) -> list[dict]:
 
 def render_markdown(rows: list[dict], paired: list[dict] | None = None) -> str:
     header = (
-        "| method | budget | seeds | accuracy | std | 95% CI (seeds) | 95% CI (items) | "
-        "train tokens | steps | teacher tokens | wall s | GPU s | baseline | pareto |"
+        "| method | budget | seeds | selection | accuracy | 95% CI | train tokens | train FLOPs | steps | eval GPU s | warnings |"
     )
     lines = [
         header,
-        "|---|---|---:|---:|---:|---|---|---:|---:|---:|---:|---:|:---:|:---:|",
+        "|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|",
     ]
     for row in rows:
         seed_ci = f"[{row.get('ci_low', 0):.3f}, {row.get('ci_high', 0):.3f}]"
-        item_ci = f"[{row.get('item_ci_low', 0):.3f}, {row.get('item_ci_high', 0):.3f}]"
         lines.append(
             f"| {row['method']} | {row['budget']} | {row['seeds']} | "
-            f"{row['accuracy_mean']:.3f} | {row.get('accuracy_std', 0):.3f} | {seed_ci} | {item_ci} | "
-            f"{row['train_tokens_mean']:.0f} | {row.get('optimizer_steps_mean', 0):.0f} | "
-            f"{row.get('teacher_tokens_mean', 0):.0f} | {row.get('wall_seconds_mean', 0):.1f} | "
-            f"{row.get('gpu_seconds_mean', 0):.1f} | {'yes' if row.get('baseline') else ''} | "
-            f"{'yes' if row.get('pareto') else ''} |"
+            f"{row.get('selection_mean', row['accuracy_mean']):.3f} | {row['accuracy_mean']:.3f} | {seed_ci} | "
+            f"{row['train_tokens_mean']:.0f} | {row.get('train_flops_mean', 0):.3g} | "
+            f"{row.get('optimizer_steps_mean', 0):.0f} | {row.get('eval_gpu_seconds_mean', 0):.1f} | "
+            f"{row.get('ci_warnings', '')} |"
         )
     if paired:
         lines.append("")

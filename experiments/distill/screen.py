@@ -324,16 +324,18 @@ def method_list(config: dict, only: str | None) -> list[dict]:
 
 
 def _rank_methods(out_dir: Path) -> list[str]:
-    """Rank trained methods by mean selection accuracy.  Baselines are excluded."""
+    """Rank trained methods by mean selection score (benchmarks + procedural)."""
     scores: dict[str, list[float]] = {}
     for eval_path in out_dir.rglob("eval.json"):
-        if "_baselines" in eval_path.parts:
+        if "_baselines" in eval_path.parts or "test" in eval_path.parts:
             continue
         meta_path = eval_path.parent / "meta.json"
         method = eval_path.parent.parent.name
+        meta = {}
         if meta_path.exists():
             try:
-                method = json.loads(meta_path.read_text()).get("method", method)
+                meta = json.loads(meta_path.read_text())
+                method = meta.get("method", method)
             except (OSError, json.JSONDecodeError):
                 pass
         if str(method).startswith("baseline_"):
@@ -342,10 +344,9 @@ def _rank_methods(out_dir: Path) -> list[str]:
             payload = json.loads(eval_path.read_text())
         except (OSError, json.JSONDecodeError):
             continue
-        acc = float((payload.get("overall") or {}).get("accuracy", 0.0))
+        acc = float(meta.get("selection_score") or (payload.get("overall") or {}).get("accuracy", 0.0))
         scores.setdefault(str(method), []).append(acc)
-    ranked = sorted(scores, key=lambda name: sum(scores[name]) / len(scores[name]), reverse=True)
-    return ranked
+    return sorted(scores, key=lambda name: sum(scores[name]) / len(scores[name]), reverse=True)
 
 
 def budget_list(config: dict) -> list[dict]:
@@ -462,6 +463,8 @@ def main(argv: list[str] | None = None) -> None:
     seeds = list(config.get("seeds") or [0])
     if args.seeds:
         seeds = [int(part.strip()) for part in args.seeds.split(",") if part.strip()]
+    if len(seeds) < 3 and not config.get("allow_few_seeds"):
+        print(f"WARNING: screen uses {len(seeds)} seed(s). Use at least 3, and 5+ when methods are close.")
 
     data_cfg = config.get("data") or {}
     train_cfg = config.get("train") or {}
@@ -629,6 +632,7 @@ def main(argv: list[str] | None = None) -> None:
                     "--save-steps", str(train_cfg.get("save_steps", 100)),
                     "--seed", str(seed),
                     "--objective", str(method.get("objective", "sft")),
+                    "--teacher-gen-tokens", str(teacher_tokens),
                 ]
                 if train_cfg.get("limit"):
                     cmd += ["--limit", str(train_cfg["limit"])]
@@ -751,7 +755,9 @@ def main(argv: list[str] | None = None) -> None:
                     "contaminated_dropped": dropped.get("dropped", 0),
                     "teacher_samples": manifest.get("prompts", 0) * samples if source == "teacher" else 0,
                     "teacher_tokens": teacher_tokens,
-                    "train_tokens": compute.get("train_tokens_seen", max_tokens),
+                    "train_tokens": compute.get("train_tokens_non_pad", compute.get("train_tokens_seen", max_tokens)),
+                    "train_flops_total": compute.get("train_flops_total", 0),
+                    "student_params": (init_meta or {}).get("student_params") or compute.get("student_params"),
                     "optimizer_steps": compute.get("optimizer_steps", max_steps),
                     "wall_seconds": compute.get("wall_seconds", train_wall),
                     "gpu_seconds": compute.get("gpu_seconds", train_wall if not args.dry_run else 0),
@@ -855,6 +861,8 @@ def main(argv: list[str] | None = None) -> None:
         (out_dir / "contamination.json").write_text(json.dumps(report, indent=2) + "\n")
         print(f"contamination overlap={report['n_overlap']} train={report['n_train']} eval={report['n_eval']}")
 
+    _apply_benchmarks_and_power(config, out_dir, args, seeds, eval_cfg, data_cfg, run)
+
     if not args.no_report and not args.dry_run:
         run(
             [
@@ -898,6 +906,23 @@ def main(argv: list[str] | None = None) -> None:
                     test_meta = json.loads((run_dir / "meta.json").read_text())
                     test_meta["split"] = "test"
                     (sibling / "meta.json").write_text(json.dumps(test_meta, indent=2) + "\n")
+                lm_cfg = config.get("lm_eval") or {}
+                if lm_cfg.get("enabled") and not args.skip_lm_eval and model_path.exists():
+                    test_off = int(lm_cfg.get("test_offset", lm_cfg.get("limit") or 0))
+                    bench_out = sibling / "lm_eval_test.json"
+                    cmd = [
+                        sys.executable, "-m", "experiments.distill.harness",
+                        "--model", str(model_path),
+                        "--tasks", ",".join(lm_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"]),
+                        "--out", str(bench_out),
+                        "--offset", str(test_off),
+                    ]
+                    if lm_cfg.get("limit") is not None:
+                        cmd += ["--limit", str(lm_cfg["limit"])]
+                    try:
+                        run(cmd, sibling / "lm_eval_test.log", False)
+                    except subprocess.CalledProcessError as exc:
+                        print(f"test lm-eval failed: {exc}")
         for label, model, url, served in (
             ("base", str(baseline_cfg.get("base_model") or "HuggingFaceTB/SmolLM2-135M-Instruct"), None, None),
             ("teacher", None, teacher_cfg.get("base_url"), teacher_cfg.get("model")),
@@ -949,30 +974,59 @@ def main(argv: list[str] | None = None) -> None:
                 False,
             )
 
+def _apply_benchmarks_and_power(config, out_dir, args, seeds, eval_cfg, data_cfg, run) -> None:
     lm_cfg = config.get("lm_eval") or {}
-    if lm_cfg.get("enabled") and not args.skip_lm_eval and not args.dry_run:
-        checkpoints = sorted(out_dir.rglob("merged"))
-        if lm_cfg.get("once", True):
-            checkpoints = checkpoints[:1]
-        tasks = ",".join(lm_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"])
-        limit = lm_cfg.get("limit", 5)
-        for ckpt in checkpoints:
-            out = ckpt.parent.parent / "lm_eval.json" if ckpt.parent.name == "train" else ckpt.parent / "lm_eval.json"
-            # merged lives at run/train/merged, so parent.parent is the seed dir
-            if ckpt.parent.name == "train":
-                out = ckpt.parent.parent / "lm_eval.json"
-            cmd = [
-                sys.executable, "-m", "experiments.distill.harness",
-                "--model", str(ckpt),
-                "--tasks", tasks,
-                "--out", str(out),
-            ]
-            if limit is not None:
-                cmd += ["--limit", str(limit)]
-            try:
-                run(cmd, out.with_suffix(".log"), False)
-            except subprocess.CalledProcessError as exc:
-                print(f"lm-eval failed for {ckpt}: {exc}")
+    sel_cfg = config.get("selection") or {}
+    from experiments.distill.metrics import power_report, selection_score
+
+    proc_n = int(eval_cfg.get("n", 80)) * max(1, len(eval_cfg.get("tasks") or data_cfg.get("tasks") or []))
+    bench_n = int(lm_cfg.get("limit") or sel_cfg.get("benchmark_limit") or 100)
+    if not args.dry_run:
+        (out_dir / "power.json").write_text(json.dumps(power_report(
+            procedural_n=proc_n,
+            benchmark_n=bench_n,
+            n_seeds=len(seeds),
+            tasks=lm_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"],
+        ), indent=2) + "\n")
+        print(f"wrote {out_dir / 'power.json'}")
+
+    if not (lm_cfg.get("enabled") and not args.skip_lm_eval and not args.dry_run):
+        return
+    checkpoints = sorted(p for p in out_dir.rglob("merged") if "test" not in p.parts and "_baselines" not in p.parts)
+    if lm_cfg.get("once", False):
+        checkpoints = checkpoints[:1]
+    tasks = ",".join(lm_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"])
+    limit = lm_cfg.get("limit", sel_cfg.get("benchmark_limit", 100))
+    offset = int(lm_cfg.get("offset", 0))
+    pw = float(sel_cfg.get("procedural_weight", 0.35))
+    bw = float(sel_cfg.get("benchmark_weight", 0.65))
+    for ckpt in checkpoints:
+        seed_dir = ckpt.parent.parent if ckpt.parent.name == "train" else ckpt.parent
+        out = seed_dir / "lm_eval.json"
+        cmd = [
+            sys.executable, "-m", "experiments.distill.harness",
+            "--model", str(ckpt),
+            "--tasks", tasks,
+            "--out", str(out),
+            "--offset", str(offset),
+        ]
+        if limit is not None:
+            cmd += ["--limit", str(limit)]
+        try:
+            run(cmd, out.with_suffix(".log"), False)
+        except subprocess.CalledProcessError as exc:
+            print(f"lm-eval failed for {ckpt}: {exc}")
+            continue
+        meta_path = seed_dir / "meta.json"
+        eval_path = seed_dir / "eval.json"
+        if not meta_path.exists() or not eval_path.exists() or not out.exists():
+            continue
+        meta = json.loads(meta_path.read_text())
+        procedural = float((json.loads(eval_path.read_text()).get("overall") or {}).get("accuracy", 0.0))
+        bench = float(json.loads(out.read_text()).get("macro_score") or 0.0)
+        meta["benchmark_macro"] = bench
+        meta["selection_score"] = selection_score(procedural, bench, procedural_weight=pw, benchmark_weight=bw)
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n")
 
 
 if __name__ == "__main__":

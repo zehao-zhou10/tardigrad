@@ -1,0 +1,75 @@
+# Smoke for hardened eval: selection score, power table, non-pad tokens.
+# Too small to rank methods. allow_few_seeds skips the seed warning.
+name: screen-eval-harden-smoke
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M
+
+teacher:
+  base_url: http://172.22.0.1:8080/v1
+  model: "Qwen 3.8 27B UD-Q3_K_XL"
+  api: chat
+  temperature: 0.0
+  max_tokens: 32
+  disable_thinking: true
+
+data:
+  tasks: [copy, add]
+  variants: [gold]
+  n: 4
+  shots: 1
+  lengths: [2]
+  seed: 1
+  cache_dir: experiments/distill/cache
+
+methods:
+  - name: ground_truth
+    source: answer
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+
+budgets:
+  - name: tiny
+    max_steps: 4
+    max_tokens: 4096
+
+seeds: [0]
+
+compute:
+  train_token_cap: 4096
+  top_k: 1
+
+selection:
+  procedural_weight: 0.35
+  benchmark_weight: 0.65
+  benchmark_limit: 2
+
+train:
+  batch_size: 2
+  grad_accum: 1
+  lr: 1.0e-4
+  max_seq_length: 64
+  logging_steps: 1
+  save_steps: 100
+  merge_lora: true
+
+eval:
+  split: selection
+  tasks: [copy, add, reverse, multihop, refusal]
+  variants: [gold]
+  lengths: [2]
+  n: 40
+  shots: 1
+  max_tokens: 64
+
+baselines:
+  include_base: false
+  include_teacher: false
+
+lm_eval:
+  enabled: true
+  once: true
+  limit: 2
+  offset: 0
+  test_offset: 2
+  tasks: [gsm8k, arc_easy, hellaswag]

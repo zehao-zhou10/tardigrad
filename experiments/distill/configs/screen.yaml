@@ -70,7 +70,7 @@ budgets:
   - name: 5m
     max_tokens: 5000000
 
-# Use 3-5 training seeds for a real comparison (mean, std, bootstrap CI).
+# Use 3 seeds by default. Add two more seeds when the top methods are close.
 seeds: [0, 1, 2]
 
 compute:
@@ -90,16 +90,29 @@ train:
 
 eval:
   # selection is the dev split used to pick winners; test is reported only
-  # for the top-k methods.  n is items per task (default 300).
+  # for the top-k methods.  n is items per task.
   split: selection
   tasks: [copy, reverse, sort, add, rule, multihop, refusal]
   variants: [gold, counterfactual, shuffled, none]
-  n: 300
+  n: 200
   shots: 3
-  max_tokens: 32
+  max_tokens: 64
+
+selection:
+  procedural_weight: 0.35
+  benchmark_weight: 0.65
+  benchmark_limit: 100
 
 baselines:
   base_model: HuggingFaceTB/SmolLM2-135M-Instruct
   include_base: true
   include_teacher: true
   chat_template: false
+
+lm_eval:
+  enabled: true
+  once: false
+  limit: 100
+  offset: 0
+  test_offset: 100
+  tasks: [gsm8k, arc_easy, arc_challenge, hellaswag, ifeval]

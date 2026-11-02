@@ -182,6 +182,35 @@ python -m experiments.distill.report \
 
 ## Evaluation
 
+Procedural tasks are diagnostics. The selection score mixes them with
+GSM8K, ARC-Easy, ARC-Challenge, HellaSwag, and IFEval:
+
+`selection = 0.35 * procedural + 0.65 * benchmark macro`
+
+Benchmark selection uses the first `lm_eval.limit` examples. The test
+benchmark file uses `test_offset` (default: the same limit) so the two
+pools do not share items. `power.json` reports a 95% CI half-width and an
+approximate 80% power minimum detectable effect for the procedural pool
+and for each benchmark, given the item count and the seed count.
+
+Use at least 3 seeds. Use 5 or more when two methods are close. The report
+warns when a seed interval would otherwise collapse, and it widens that
+interval from the item-level Wilson width.
+
+`train_tokens` counts non-padding tokens. `train FLOPs` estimates student
+training (6 * params * tokens), same-tokenizer teacher forwards, and served
+teacher generation. Eval GPU seconds are separate and are not inside the
+FLOP total.
+
+The pilot ranked ground-truth SFT near the top because selection was the
+mean of short procedural items. On seed 0, copy was 0.94, multihop and
+refusal were 1.00, reverse was 0.51, and add was 0.03 (400 items,
+`max_tokens` 32). Gold SFT and verified teacher traces both emit the short
+reference string, so they tie. That is format match on easy items, not a
+general-capability result. GSM8K on a 10-example smoke of that checkpoint
+was 0.
+
+
 The screen evaluates every run on a **selection** (dev) split and only the
 top-k methods on a disjoint **test** split.  Both pools are deterministic
 (`SPLIT_SEEDS` in `src/tardigrad/eval.py`), default to about 300 items per
@@ -283,10 +312,23 @@ The generation stage is factored (see "What is compared" above). To add:
 3. For new training objectives (beyond SFT), extend `train.py`.
 4. Add a test in `tests/test_distill.py` for any pure logic.
 
-Keep the run contract: one data file, one training command, one `eval.json`, one `meta.json`.
+### Student init axis (`student.init` / per-method `init`)
 
-Keep the run contract: one data file, one training command, one `eval.json`,
-one `meta.json`.
+- **`base`**: train from `base_model` (default; unchanged behaviour).
+- **`prune`**: build ~135M student from `SmolLM2-360M` via activation-ranked depth selection + width slice into the 135M config (`experiments/distill/student_init.py`). Cached under `experiments/distill/cache/students/`.
+- **`lowrank`**: same target config, MLP weights SVD-compressed then width-aligned.
+
+Init work is charged against `compute.train_token_cap` via `init_budget_tokens` (see run `meta.json`).
+
+### Post-hoc merges (`kind: weight_merge`)
+
+Merge merged LoRA checkpoints with `linear`, `ties`, or `task_arithmetic` (`experiments/distill/merge_weights.py`). Evaluated like any other method.
+
+### Branch-train-merge (`kind: branch_train_merge`)
+
+Split JSONL by `task`, train one specialist per branch at `total_tokens / n_branches`, merge with TIES/linear, compare to a joint reference method. See `screen-factors-example.yaml`.
+
+Keep the run contract: one data file, one training command, one `eval.json`, one `meta.json`.
 
 ## Layout
 

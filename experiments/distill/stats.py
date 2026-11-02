@@ -23,6 +23,45 @@ def sample_std(values: Sequence[float]) -> float:
     return math.sqrt(sum((x - mu) ** 2 for x in values) / (n - 1))
 
 
+def wilson_half_width(n: int, p: float = 0.5, z: float = 1.96) -> float:
+    if n <= 0:
+        return 0.0
+    successes = max(0, min(n, int(round(p * n))))
+    phat = successes / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (phat + z2 / (2 * n)) / denom
+    margin = (z / denom) * math.sqrt((phat * (1 - phat) / n) + (z2 / (4 * n * n)))
+    return (min(1.0, center + margin) - max(0.0, center - margin)) / 2.0
+
+
+def seed_mean_interval(values: Sequence[float], n_items: int = 0) -> dict:
+    """Interval for a mean over seeds.
+
+    Uses a t critical value. When seed scores do not vary, the half-width
+    falls back to the item-level Wilson width so the interval does not
+    collapse to a point. Fewer than 3 seeds sets ``warning``.
+    """
+    xs = [float(v) for v in values]
+    n = len(xs)
+    mu = mean(xs)
+    std = sample_std(xs)
+    warnings: list[str] = []
+    if n < 3:
+        warnings.append(f"only {n} seed(s); use at least 3, and 5+ when methods are close")
+    if n == 0:
+        return {"mean": 0.0, "std": 0.0, "lo": 0.0, "hi": 0.0, "n": 0, "warnings": warnings}
+    if n == 1:
+        half = wilson_half_width(n_items) if n_items else 0.05
+        return {"mean": mu, "std": 0.0, "lo": mu - half, "hi": mu + half, "n": 1, "warnings": warnings}
+    t_crit = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262}.get(n - 1, 1.96)
+    half = t_crit * std / math.sqrt(n) if std > 0 else 0.0
+    if half == 0.0:
+        half = wilson_half_width(max(n_items, 1)) / math.sqrt(n)
+        warnings.append("seed scores identical; CI uses item-level width so it does not collapse")
+    return {"mean": mu, "std": std, "lo": mu - half, "hi": mu + half, "n": n, "warnings": warnings}
+
+
 def bootstrap_ci(
     values: Sequence[float],
     n_boot: int = 2000,
