@@ -1,0 +1,111 @@
+"""Forward and backward counts for localization and weight edits.
+
+FLOPs use the same 2-per-token inference and 6-per-token training factors
+as ``experiments.distill.compute``. Eval wall time stays outside the total.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class PassLedger:
+    """Counts passes and tokens. One generate step counts as one forward."""
+
+    forward_passes: int = 0
+    backward_passes: int = 0
+    forward_tokens: int = 0
+    backward_tokens: int = 0
+    optimizer_steps: int = 0
+    batch_size: int = 1
+    max_seq_length: int = 128
+    notes: list[str] = field(default_factory=list)
+
+    def note_forward(self, tokens: int, passes: int = 1) -> None:
+        self.forward_passes += int(passes)
+        self.forward_tokens += max(0, int(tokens))
+
+    def note_backward(self, tokens: int, passes: int = 1) -> None:
+        self.backward_passes += int(passes)
+        self.backward_tokens += max(0, int(tokens))
+
+    def to_record(self, num_params: int, *, objective: str, wall_seconds: float, gpu: bool) -> dict[str, Any]:
+        from experiments.distill.compute import build_compute_record, estimate_infer_flops
+
+        rec = build_compute_record(
+            steps_done=self.optimizer_steps,
+            padded_tokens=self.backward_tokens,
+            non_pad_tokens=self.backward_tokens,
+            num_params=int(num_params),
+            wall_seconds=float(wall_seconds),
+            gpu_seconds=float(wall_seconds) if gpu else 0.0,
+            batch_size=int(self.batch_size),
+            grad_accum=1,
+            max_seq_length=int(self.max_seq_length),
+            objective=objective,
+        )
+        # Training FLOPs cover the backward tokens (6ND). Extra forwards
+        # (ablation, patching, scoring) are inference FLOPs (2ND).
+        extra_tokens = max(0, self.forward_tokens - self.backward_tokens)
+        extra = estimate_infer_flops(int(num_params), extra_tokens)
+        rec["forward_passes"] = self.forward_passes
+        rec["backward_passes"] = self.backward_passes
+        rec["forward_tokens"] = self.forward_tokens
+        rec["backward_tokens"] = self.backward_tokens
+        rec["infer_flops_extra"] = extra
+        rec["train_flops_total"] = int(rec["train_flops_total"] + extra)
+        rec["objective"] = objective
+        rec["note"] = (
+            "train_flops_total includes student training (6ND on backward tokens) "
+            "and localization or edit forwards (2ND). eval_gpu_seconds is the "
+            "procedural eval and is not inside train_flops_total."
+        )
+        return rec
+
+
+def estimate_edit_gpu_hours() -> dict[str, float | int | str]:
+    """Planning estimate for ``screen-stage1-edit`` on one RTX 4090.
+
+    The figure is a planning total, not a measurement. The smoke records
+    the forward time it actually saw.
+    """
+    components = 330
+    skills = 5
+    items = 32
+    batch = 8
+    seeds = 3
+    # One map on the base model and one on the stacked SFT checkpoint.
+    maps = seeds + seeds
+    ablation_batches = components * 2 * skills * math.ceil(items / batch)
+    patch_forwards = components * skills * items
+    direction_forwards = 800
+    forward_ms = 20.0
+    attr_items = skills * items
+    per_map_s = (ablation_batches + patch_forwards + direction_forwards) * forward_ms / 1000.0
+    per_map_s += attr_items * (3.0 * forward_ms) / 1000.0
+    loc_s = maps * per_map_s
+    methods = 7
+    eval_s = (1 + methods) * seeds * 150.0
+    # Full SFT is memory-bound at this size. Use 10 minutes per seed.
+    sft_s = seeds * 600.0
+    ft_s = seeds * 2 * 30.0
+    steer_s = seeds * 120.0
+    total_s = loc_s + eval_s + sft_s + ft_s + steer_s
+    hours = round(total_s / 3600.0, 2)
+    return {
+        "hours": hours,
+        "low_hours": round(hours * 0.6, 2),
+        "high_hours": round(hours * 1.6, 2),
+        "localization_hours": round(loc_s / 3600.0, 2),
+        "eval_hours": round(eval_s / 3600.0, 2),
+        "sft_hours": round(sft_s / 3600.0, 2),
+        "components": components,
+        "skills": skills,
+        "items": items,
+        "seeds": seeds,
+        "forward_ms": forward_ms,
+        "summary": f"{hours:.2f} GPU hours (range {hours * 0.6:.2f}-{hours * 1.6:.2f})",
+    }

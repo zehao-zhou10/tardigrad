@@ -1,0 +1,782 @@
+"""Screen entry for the teacher-free edit track.
+
+The screen calls ``run_edit_method`` for ``kind: edit`` and ``run_edit_on_checkpoint``
+for an edit step inside a chain. ``python -m experiments.distill.edit_factor``
+runs a config in one process. Neither path loads or unloads the router.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import torch
+import yaml
+
+from tardigrad.edit.accounting import PassLedger
+from tardigrad.edit.components import Component, iter_components, model_dims, parameter_count, restore_state, snapshot_state
+from tardigrad.edit.data import SkillExample, load_skills, passes_ifeval
+from tardigrad.edit.directions import (
+    choose_alpha,
+    fit_behaviors,
+    generate_text,
+    runs_past_answer,
+    sweep_steering,
+)
+from tardigrad.edit.edits import (
+    ablate_component_weights,
+    apply_block_refit,
+    apply_direction_ablation,
+    apply_steering_bakein,
+    targeted_finetune,
+)
+from tardigrad.edit.guard import regression_guard
+from tardigrad.edit.localize import TokenBatch, localize, sequence_score
+from tardigrad.edit.report import write_importance
+
+
+def _device_dtype(cfg: dict) -> tuple[torch.device, torch.dtype]:
+    want = str(cfg.get("device") or ("cuda" if torch.cuda.is_available() else "cpu"))
+    device = torch.device(want if want == "cpu" or torch.cuda.is_available() else "cpu")
+    name = str(cfg.get("dtype") or "bfloat16")
+    if device.type != "cuda":
+        return device, torch.float32
+    if name == "float32":
+        return device, torch.float32
+    return device, torch.bfloat16
+
+
+def wait_for_gpu(min_free_mb: int = 4500) -> None:
+    """Wait while another job leaves too little free memory. Do not stop it."""
+    import subprocess
+
+    if not torch.cuda.is_available():
+        return
+    for _ in range(120):
+        try:
+            used = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                text=True,
+            )
+            total = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                text=True,
+            )
+            free = int(total.strip().splitlines()[0]) - int(used.strip().splitlines()[0])
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            return
+        print(f"gpu free {free} MB", flush=True)
+        if free >= min_free_mb:
+            return
+        print("gpu is busy; waiting 30s", flush=True)
+        time.sleep(30)
+    raise SystemExit("GPU did not free enough memory for a small edit job")
+
+
+def load_student(path: str, device: torch.device, dtype: torch.dtype):
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(path)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    model = AutoModelForCausalLM.from_pretrained(path, torch_dtype=dtype)
+    model.to(device)
+    model.eval()
+    model.config.use_cache = False
+    return model, tokenizer
+
+
+def save_student(model, tokenizer, path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(path)
+    tokenizer.save_pretrained(path)
+
+
+def _encode(tokenizer, text: str, max_length: int) -> list[int]:
+    ids = tokenizer(text, add_special_tokens=False, truncation=True, max_length=max_length)["input_ids"]
+    if len(ids) < 2:
+        ids = list(ids) + [tokenizer.eos_token_id or 0]
+    return list(ids)
+
+
+def _fit_pair(tokenizer, prompt: str, answer: str, max_length: int) -> tuple[list[int], int]:
+    """Keep the answer tokens. Truncate the prompt so the pair fits."""
+    answer_text = answer.strip()
+    answer_ids: list[int] = []
+    if answer_text:
+        answer_ids = list(
+            tokenizer(
+                " " + answer_text,
+                add_special_tokens=False,
+                truncation=True,
+                max_length=max(1, max_length // 2),
+            )["input_ids"]
+        )
+    room = max(1, max_length - len(answer_ids))
+    prompt_ids = list(
+        tokenizer(prompt, add_special_tokens=False, truncation=True, max_length=room)["input_ids"]
+    )
+    if not prompt_ids:
+        prompt_ids = [int(tokenizer.eos_token_id or 0)]
+    full = (prompt_ids + answer_ids)[:max_length]
+    if len(full) < 2:
+        full = full + [int(tokenizer.eos_token_id or 0)]
+        full = full[:max_length]
+    prompt_len = min(len(prompt_ids), max(1, len(full) - 1))
+    return full, prompt_len
+
+
+def tokenize_example(tokenizer, example: SkillExample, max_length: int) -> TokenBatch:
+    if example.checker == "ppl":
+        full = _encode(tokenizer, example.prompt, max_length)
+        corrupted = _encode(tokenizer, example.corrupted, max_length)
+        return TokenBatch(
+            skill=example.skill,
+            split=example.split,
+            input_ids=torch.tensor(full, dtype=torch.long),
+            prompt_len=1,
+            corrupted_ids=torch.tensor(corrupted, dtype=torch.long),
+            corrupted_prompt_len=1,
+            metric="ppl",
+        )
+    full, prompt_len = _fit_pair(tokenizer, example.prompt, example.answer, max_length)
+    corrupted, corrupted_len = _fit_pair(tokenizer, example.prompt, example.corrupted, max_length)
+    return TokenBatch(
+        skill=example.skill,
+        split=example.split,
+        input_ids=torch.tensor(full, dtype=torch.long),
+        prompt_len=prompt_len,
+        corrupted_ids=torch.tensor(corrupted, dtype=torch.long),
+        corrupted_prompt_len=corrupted_len,
+        metric="logprob",
+    )
+
+
+def sft_batch(tokenizer, example: SkillExample, max_length: int) -> dict[str, torch.Tensor]:
+    if example.checker == "ppl":
+        ids = _encode(tokenizer, example.prompt, max_length)
+        labels = [-100] + ids[1:]
+        return {
+            "input_ids": torch.tensor(ids, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
+        }
+    full, prompt_len = _fit_pair(tokenizer, example.prompt, example.answer, max_length)
+    labels = list(full)
+    for index in range(prompt_len):
+        labels[index] = -100
+    return {
+        "input_ids": torch.tensor(full, dtype=torch.long),
+        "labels": torch.tensor(labels, dtype=torch.long),
+    }
+
+
+def _component(row: dict) -> Component:
+    head = row.get("head")
+    return Component(str(row["kind"]), int(row["layer"]), None if head is None else int(head))
+
+
+def select_rows(report: dict, skill: str, count: int, *, broken: bool) -> list[dict]:
+    rows = list(report["skills"][skill]["components"])
+    if broken:
+        chosen = [row for row in rows if row.get("broken")]
+        chosen.sort(key=lambda row: float(row["zero_effect"]))
+        return chosen[:count]
+    rows.sort(key=lambda row: float(row["zero_effect"]), reverse=True)
+    return rows[:count]
+
+
+def score_examples(model, tokenizer, examples: list[SkillExample], ledger: PassLedger, max_new: int) -> dict[str, list[float]]:
+    """Per-skill scores. Perplexity is lower-better. Other skills are accuracy."""
+    from tardigrad.eval import number_match, score
+
+    grouped: dict[str, list[float]] = {}
+    for example in examples:
+        if example.checker == "ppl":
+            batch = tokenize_example(tokenizer, example, 256)
+            logprob = float(sequence_score(model, batch.input_ids, batch.prompt_len, ledger).detach())
+            value = float(torch.exp(torch.tensor(-logprob)))
+        else:
+            text = generate_text(model, tokenizer, example.prompt, max_new=max_new, ledger=ledger)
+            if example.checker == "procedural":
+                value = float(bool(score(text, (example.answer,), example.match)))
+            elif example.checker == "number":
+                value = float(bool(number_match(text, (example.answer,))))
+            elif example.checker == "letter":
+                value = float(text.strip().upper().startswith(example.answer.upper()))
+            elif example.checker == "ifeval":
+                value = float(passes_ifeval(text, example.meta or {}))
+            else:
+                value = float(example.answer.lower() in text.lower())
+        grouped.setdefault(example.skill, []).append(value)
+    return grouped
+
+
+def run_on_rate(model, tokenizer, prompts: list[str], ledger: PassLedger, max_new: int) -> list[float]:
+    rates = []
+    for prompt in prompts:
+        text = generate_text(model, tokenizer, prompt, max_new=max_new, ledger=ledger)
+        rates.append(1.0 if runs_past_answer(text) else 0.0)
+    return rates
+
+
+def procedural_eval(model_path: str, out: Path, eval_cfg: dict, data_cfg: dict, limit: int) -> float:
+    from experiments.distill.evaluate import main as eval_main
+    from experiments.distill.screen import eval_command
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = eval_command(
+        out=out,
+        eval_cfg=eval_cfg,
+        data_cfg=data_cfg,
+        split=str(eval_cfg.get("split") or "selection"),
+        model=model_path,
+        chat_template=bool(eval_cfg.get("chat_template", False)),
+        limit=int(limit or 0),
+    )
+    started = time.perf_counter()
+    eval_main(cmd[3:])
+    return time.perf_counter() - started
+
+
+def _move(model, device: torch.device) -> None:
+    model.to(device)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+
+def _highlights(report: dict) -> dict:
+    highlights = {}
+    for skill, payload in report.get("skills", {}).items():
+        highlights[skill] = {
+            "top": [
+                {"name": row["name"], "zero_effect": row["zero_effect"], "kind": row["kind"]}
+                for row in payload.get("top_helpful", [])[:5]
+            ],
+            "broken": [
+                {"name": row["name"], "zero_effect": row["zero_effect"], "kind": row["kind"]}
+                for row in payload.get("broken", [])[:5]
+            ],
+            "attribution_validation": payload.get("attribution_validation"),
+            "baseline_logprob": payload.get("baseline_logprob"),
+        }
+    highlights["broken_heads"] = [
+        {"skill": row["skill"], "name": row["name"], "zero_effect": row["zero_effect"]}
+        for row in report.get("broken_heads", [])[:20]
+    ]
+    return highlights
+
+
+def _eval_delta(baseline: Path, edited: Path) -> dict:
+    if not baseline.exists() or not edited.exists():
+        return {}
+    base = json.loads(baseline.read_text())
+    new = json.loads(edited.read_text())
+    base_items = {row["id"]: row for row in base.get("items") or []}
+    paired = []
+    for row in new.get("items") or []:
+        previous = base_items.get(row["id"])
+        if previous is None:
+            continue
+        paired.append(int(bool(row["correct"])) - int(bool(previous["correct"])))
+    by_task = {}
+    for row in new.get("rows") or []:
+        match = next((item for item in base.get("rows") or [] if item.get("task") == row.get("task") and item.get("variant") == row.get("variant") and item.get("difficulty") == row.get("difficulty")), None)
+        if match:
+            by_task[f"{row.get('task')}:{row.get('variant')}:{row.get('difficulty')}"] = float(row["accuracy"]) - float(match["accuracy"])
+    return {
+        "baseline_accuracy": float((base.get("overall") or {}).get("accuracy", 0.0)),
+        "edited_accuracy": float((new.get("overall") or {}).get("accuracy", 0.0)),
+        "delta_accuracy": float((new.get("overall") or {}).get("accuracy", 0.0)) - float((base.get("overall") or {}).get("accuracy", 0.0)),
+        "paired_item_mean": sum(paired) / len(paired) if paired else None,
+        "by_task": by_task,
+    }
+
+
+def apply_edit(model, tokenizer, op: dict, examples: dict[str, list[SkillExample]], report: dict, directions: dict, ledger: PassLedger, edit_cfg: dict) -> dict:
+    name = str(op.get("op") or "localize")
+    focus = str(op.get("focus_skill") or edit_cfg.get("focus_skill") or "procedural")
+    max_length = int(edit_cfg.get("max_length") or 128)
+    if name == "localize":
+        return {"op": name, "changed": False}
+    if name == "direction_ablation":
+        behavior = str(op.get("behavior") or "run_on")
+        detail = apply_direction_ablation(
+            model,
+            directions[behavior],
+            max_layers=int(op.get("max_layers") or 2),
+            writers=tuple(op.get("writers") or ["mlp"]),
+        )
+        detail["op"] = name
+        detail["behavior"] = behavior
+        return detail
+    if name == "steering_bakein":
+        behavior = str(op.get("behavior") or "run_on")
+        alpha = op.get("alpha")
+        if alpha is None:
+            alpha = directions.get("chosen_alpha", {}).get(behavior, -1.0)
+        train = [item for item in examples.get("procedural", []) if item.split == "train"]
+        sequences = [tokenize_example(tokenizer, item, max_length).input_ids for item in train]
+        detail = apply_steering_bakein(
+            model,
+            directions[behavior],
+            sequences,
+            ledger,
+            alpha=float(alpha),
+            max_layers=int(op.get("max_layers") or 2),
+        )
+        detail["op"] = name
+        return detail
+    if name == "component_ablation":
+        rows = select_rows(report, focus, int(op.get("top_k") or 4), broken=True)
+        detail = {"op": name, "components": [row["name"] for row in rows], "changed": bool(rows)}
+        if rows:
+            ablate_component_weights(model, [_component(row) for row in rows])
+        return detail
+    if name == "block_refit":
+        rows = [row for row in select_rows(report, focus, 8, broken=False) if row["kind"] == "mlp"]
+        if not rows:
+            return {"op": name, "changed": False}
+        row = rows[0]
+        from tardigrad.edit.components import decoder_layers
+
+        linear = decoder_layers(model)[int(row["layer"])].mlp.down_proj
+        behavior = str(op.get("behavior") or "success")
+        direction = directions[behavior]["mlp"][int(row["layer"])]
+        skill_ids = [
+            tokenize_example(tokenizer, item, max_length).input_ids
+            for item in examples.get(focus, [])
+            if item.split == "train"
+        ]
+        preserve_ids = [
+            tokenize_example(tokenizer, item, max_length).input_ids
+            for item in examples.get("general_ppl", [])
+            if item.split == "train"
+        ]
+        detail = apply_block_refit(
+            model,
+            linear,
+            skill_ids,
+            preserve_ids,
+            direction,
+            ledger,
+            beta=float(op.get("beta") or 0.5),
+            lam=float(op.get("lam") or 1.0),
+            preserve_weight=float(op.get("preserve_weight") or 1.0),
+            max_relative_delta=float(op.get("max_relative_delta") or 0.1),
+        )
+        detail.update({"op": name, "component": row["name"]})
+        return detail
+    if name == "region_swap":
+        donor_path = str(op.get("donor") or edit_cfg.get("donor") or "")
+        if not donor_path:
+            raise ValueError("region_swap needs edit.donor")
+        device = next(model.parameters()).device
+        dtype = next(model.parameters()).dtype
+        donor, _tok = load_student(donor_path, device, dtype)
+        try:
+            rows = select_rows(report, focus, int(op.get("top_k") or 2), broken=False)
+            rows = [row for row in rows if row["kind"] in ("mlp", "layer", "head")]
+            detail_names = region_swap_names(model, donor, rows, float(op.get("alpha") or 1.0))
+        finally:
+            donor.to("cpu")
+            del donor
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        return {"op": name, "components": detail_names, "donor": donor_path}
+    if name == "targeted_ft":
+        rows = select_rows(report, focus, int(op.get("top_k") or 4), broken=False)
+        if not rows:
+            return {"op": name, "changed": False}
+        components = [_component(row) for row in rows]
+        effects = [max(float(row["zero_effect"]), 0.0) for row in rows]
+        peak = max(effects) if effects else 1.0
+        scales = None
+        if str(op.get("lr_mode") or "freeze") == "scaled":
+            scales = [(effect / peak) if peak else 0.0 for effect in effects]
+        train_items = [item for item in examples.get(focus, []) if item.split == "train" and item.checker != "ppl"]
+        if focus == "procedural" and not train_items:
+            train_items = [item for items in examples.values() for item in items if item.split == "train" and item.checker != "ppl"]
+        batches = [sft_batch(tokenizer, item, max_length) for item in train_items]
+        preserve = [sft_batch(tokenizer, item, max_length) for item in examples.get("general_ppl", []) if item.split == "train"]
+        detail = targeted_finetune(
+            model,
+            batches,
+            components,
+            ledger,
+            steps=int(op.get("max_steps") or 8),
+            lr=float(op.get("lr") or 1e-4),
+            preserve_batches=preserve,
+            preserve_coef=float(op.get("preserve_coef") or 0.25),
+            scales=scales,
+        )
+        detail["op"] = name
+        detail["components"] = [row["name"] for row in rows]
+        detail["lr_mode"] = str(op.get("lr_mode") or "freeze")
+        return detail
+    raise ValueError(f"unknown edit op: {name}")
+
+
+def region_swap_names(model, donor, rows: list[dict], alpha: float) -> list[str]:
+    from tardigrad.edit.edits import region_swap
+
+    names = region_swap(model, donor, [_component(row) for row in rows], alpha=alpha)
+    return [row["name"] for row in rows] or names
+
+
+def _fit_directions(model, tokenizer, examples, edit_cfg, ledger) -> dict:
+    procedural = [item for item in examples.get("procedural", []) if item.split == "train"]
+    behaviors = list(edit_cfg.get("behaviors") or ["run_on", "success", "format"])
+    max_length = int(edit_cfg.get("max_length") or 128)
+    packs = fit_behaviors(
+        model,
+        tokenizer,
+        behaviors,
+        [item.prompt for item in procedural],
+        [item.answer for item in procedural],
+        [item.corrupted for item in procedural],
+        ledger,
+        max_length=max_length,
+    )
+    val = [item for item in examples.get("procedural", []) if item.split == "val"]
+    chosen = {}
+    sweeps = {}
+    from tardigrad.edit.edits import direction_rows, select_layers
+
+    alphas = [float(value) for value in (edit_cfg.get("alphas") or [0.0, -0.5, -1.0, -2.0])]
+    max_new = int(edit_cfg.get("max_new") or 24)
+    for behavior, pack in packs.items():
+        layers = select_layers(pack, "residual", int(edit_cfg.get("max_layers") or 2))
+        by_layer = direction_rows(pack, "residual")
+        gold = [tokenize_example(tokenizer, item, max_length) for item in val[:4]]
+        prompts = [item.prompt for item in val[:4]]
+        if behavior == "run_on" and prompts:
+            rows = sweep_steering(
+                model,
+                tokenizer,
+                prompts,
+                gold,
+                by_layer,
+                layers,
+                alphas,
+                ledger,
+                max_new=max_new,
+            )
+            sweeps[behavior] = rows
+            chosen[behavior] = choose_alpha(rows)
+        else:
+            chosen[behavior] = -1.0
+    packs["chosen_alpha"] = chosen
+    packs["steering"] = sweeps
+    return packs
+
+
+def _plain_directions(packs: dict) -> dict:
+    summary = {}
+    for behavior, pack in packs.items():
+        if behavior in ("chosen_alpha", "steering") or not isinstance(pack, dict) or "mlp" not in pack:
+            continue
+        norms = torch.linalg.vector_norm(pack["mlp"], dim=-1)
+        summary[behavior] = {
+            "layers": [int(item) for item in pack["layers"].tolist()],
+            "mlp_norm": [float(item) for item in norms.tolist()],
+        }
+    summary["chosen_alpha"] = packs.get("chosen_alpha", {})
+    summary["steering"] = packs.get("steering", {})
+    return summary
+
+
+def _save_packs(packs: dict, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tensor_packs = {key: value for key, value in packs.items() if key not in ("chosen_alpha", "steering")}
+    torch.save({"packs": tensor_packs, "chosen_alpha": packs.get("chosen_alpha", {}), "steering": packs.get("steering", {})}, path)
+
+
+def _load_packs(path: Path) -> dict:
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+    except TypeError:
+        payload = torch.load(path, map_location="cpu")
+    packs = payload["packs"]
+    packs["chosen_alpha"] = payload.get("chosen_alpha", {})
+    packs["steering"] = payload.get("steering", {})
+    return packs
+
+
+def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool, limit: int, only: set[str] | None) -> dict:
+    edit_cfg = dict(config.get("edit") or {})
+    methods = [dict(method) for method in config.get("methods") or [] if str(method.get("kind", "edit")) == "edit"]
+    if only:
+        methods = [method for method in methods if method["name"] in only]
+    if dry_run:
+        for method in methods:
+            print(f"would edit {method['name']} op={(method.get('edit') or {}).get('op')}")
+        return {"dry_run": True, "methods": [method["name"] for method in methods]}
+
+    wait_for_gpu(int(edit_cfg.get("min_free_mb") or 4500))
+    device, dtype = _device_dtype(edit_cfg)
+    model_path = str(edit_cfg.get("base_model") or config.get("base_model"))
+    model, tokenizer = load_student(model_path, device, dtype)
+    base_count = parameter_count(model)
+    base_keys = list(model.state_dict())
+    snap = snapshot_state(model)
+    skills = list(edit_cfg.get("skills") or ["procedural", "gsm8k", "ifeval", "arc", "general_ppl"])
+    n_train = int(edit_cfg.get("items_per_skill") or 4)
+    n_val = int(edit_cfg.get("val_items") or n_train)
+    seed = int((config.get("seeds") or [0])[0])
+    examples = load_skills(skills, n_train=n_train, n_val=n_val, seed=seed)
+    max_length = int(edit_cfg.get("max_length") or 128)
+    train_batches = {
+        skill: [tokenize_example(tokenizer, item, max_length) for item in rows if item.split == "train"]
+        for skill, rows in examples.items()
+    }
+    comps = iter_components(model)
+    map_ledger = PassLedger(max_seq_length=max_length, batch_size=1)
+    cache = out_dir / "_edit_cache" / f"seed-{seed}"
+    cache.mkdir(parents=True, exist_ok=True)
+    report_path = cache / "importance.json"
+    if report_path.exists() and not edit_cfg.get("relocalize"):
+        report = json.loads(report_path.read_text())
+    else:
+        started = time.perf_counter()
+        report = localize(model, train_batches, comps, map_ledger, top_k=int(edit_cfg.get("top_k_validate") or 8))
+        report["passes"] = {
+            "forward_passes": map_ledger.forward_passes,
+            "backward_passes": map_ledger.backward_passes,
+            "forward_tokens": map_ledger.forward_tokens,
+            "backward_tokens": map_ledger.backward_tokens,
+        }
+        report["student_params"] = base_count
+        report["model"] = model_path
+        write_importance(report, cache, model_dims(model).n_heads)
+        (cache / "compute.json").write_text(json.dumps(map_ledger.to_record(base_count, objective="localize", wall_seconds=time.perf_counter() - started, gpu=device.type == "cuda"), indent=2) + "\n")
+    val_examples = [item for rows in examples.values() for item in rows if item.split == "val"]
+    score_ledger = PassLedger(max_seq_length=max_length)
+    max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    print("scoring baseline skills", flush=True)
+    baseline_scores = score_examples(model, tokenizer, val_examples, score_ledger, max_new)
+    run_prompts = [item.prompt for item in examples.get("procedural", []) if item.split == "val"]
+    baseline_scores["run_on"] = run_on_rate(model, tokenizer, run_prompts, score_ledger, max_new)
+    higher = {skill: skill != "general_ppl" and skill != "run_on" for skill in baseline_scores}
+    higher["general_ppl"] = False
+    higher["run_on"] = False
+
+    eval_cfg = dict(config.get("eval") or {})
+    data_cfg = dict(config.get("data") or {})
+    eval_limit = int(limit or edit_cfg.get("eval_limit") or eval_cfg.get("limit") or 0)
+    baseline_eval = out_dir / "baseline" / "eval.json"
+    eval_seconds = 0.0
+    if not skip_eval and not baseline_eval.exists():
+        _move(model, torch.device("cpu"))
+        eval_seconds += procedural_eval(model_path, baseline_eval, eval_cfg, data_cfg, eval_limit)
+        _move(model, device)
+
+    summaries = []
+    saved_snaps: dict[str, dict] = {}
+    budget = str((config.get("budgets") or [{"name": "edit"}])[0].get("name", "edit"))
+    for method in methods:
+        op = dict(edit_cfg)
+        op.update(method.get("edit") or {})
+        restore_state(model, snap)
+        parent = op.get("base_method")
+        if parent:
+            if parent not in saved_snaps:
+                raise FileNotFoundError(f"stack parent {parent} has no snapshot")
+            restore_state(model, saved_snaps[parent])
+            if op.get("relocalize"):
+                report = localize(model, train_batches, comps, map_ledger, top_k=int(edit_cfg.get("top_k_validate") or 8))
+        ledger = PassLedger(max_seq_length=max_length, batch_size=int(op.get("batch_size") or 1))
+        directions: dict = {}
+        needs_direction = op.get("op") in {"direction_ablation", "steering_bakein", "block_refit"}
+        pack_path = cache / "directions.pt"
+        if needs_direction:
+            if pack_path.exists():
+                directions = _load_packs(pack_path)
+            else:
+                print("fitting directions", flush=True)
+                directions = _fit_directions(model, tokenizer, examples, edit_cfg, ledger)
+                _save_packs(directions, pack_path)
+                (cache / "directions.json").write_text(json.dumps(_plain_directions(directions), indent=2) + "\n")
+        print(f"edit {method['name']} op={op.get('op')}", flush=True)
+        started = time.perf_counter()
+        detail = apply_edit(model, tokenizer, op, examples, report, directions, ledger, edit_cfg)
+        if parameter_count(model) != base_count or list(model.state_dict()) != base_keys:
+            raise RuntimeError(f"{method['name']} changed the parameter count or keys")
+        edited_scores = score_examples(model, tokenizer, val_examples, ledger, max_new)
+        edited_scores["run_on"] = run_on_rate(model, tokenizer, run_prompts, ledger, max_new)
+        guard = regression_guard(baseline_scores, edited_scores, higher)
+        wall = time.perf_counter() - started
+        run_dir = out_dir / str(method["name"]) / budget / f"seed-{seed}"
+        candidate = run_dir / "train" / "candidate"
+        save_student(model, tokenizer, candidate)
+        saved_snaps[str(method["name"])] = snapshot_state(model)
+        method_eval = 0.0
+        eval_path = run_dir / "eval.json"
+        if not skip_eval:
+            _move(model, torch.device("cpu"))
+            method_eval = procedural_eval(str(candidate), eval_path, eval_cfg, data_cfg, eval_limit)
+            _move(model, device)
+            eval_seconds += method_eval
+        record = ledger.to_record(base_count, objective=str(op.get("op")), wall_seconds=wall, gpu=device.type == "cuda")
+        if op.get("op") == "localize":
+            record = map_ledger.to_record(base_count, objective="localize", wall_seconds=wall, gpu=device.type == "cuda")
+        record["eval_gpu_seconds"] = method_eval
+        (run_dir / "train" / "compute.json").write_text(json.dumps(record, indent=2) + "\n")
+        delta = _eval_delta(baseline_eval, eval_path)
+        payload = {
+            "method": method["name"],
+            "kind": "edit",
+            "op": op.get("op"),
+            "budget": budget,
+            "seed": seed,
+            "advanced": bool(guard["advance"]),
+            "guard": guard,
+            "detail": _jsonable(detail),
+            "delta": delta,
+            "train_flops_total": record["train_flops_total"],
+            "forward_passes": record["forward_passes"],
+            "backward_passes": record["backward_passes"],
+            "student_params": base_count,
+            "eval_gpu_seconds": method_eval,
+            "model_path": str(candidate),
+            "base_model": model_path,
+            "stack_parent": parent or "",
+        }
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "guard.json").write_text(json.dumps(guard, indent=2) + "\n")
+        (run_dir / "meta.json").write_text(json.dumps(payload, indent=2) + "\n")
+        summaries.append(payload)
+        print(
+            f"done {method['name']} advanced={guard['advance']} "
+            f"procedural_delta={delta.get('delta_accuracy')}",
+            flush=True,
+        )
+    summary = {
+        "model": model_path,
+        "highlights": _highlights(report),
+        "localization_flops": json.loads((cache / "compute.json").read_text())["train_flops_total"] if (cache / "compute.json").exists() else 0,
+        "methods": summaries,
+        "baseline_eval": str(baseline_eval),
+        "eval_gpu_seconds": eval_seconds,
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
+def _jsonable(value):
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items() if key != "losses" or True}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, float):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) or value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, torch.Tensor):
+        if value.numel() > 8:
+            return [float(item) for item in value.detach().float().flatten()[:8].tolist()]
+        return [float(item) for item in value.detach().float().flatten().tolist()]
+    return str(value)
+
+
+def run_edit_on_checkpoint(
+    *,
+    model_path: str,
+    out_dir: Path,
+    edit_cfg: dict,
+    seed: int,
+    eval_cfg: dict | None = None,
+    data_cfg: dict | None = None,
+    limit: int = 0,
+    skip_eval: bool = False,
+    dry_run: bool = False,
+    method_name: str = "edit",
+    budget_name: str = "edit",
+) -> tuple[str, dict]:
+    """Apply one edit on ``model_path``. Used by chain steps and the screen."""
+    config = {
+        "base_model": model_path,
+        "seeds": [seed],
+        "edit": dict(edit_cfg),
+        "eval": dict(eval_cfg or {}),
+        "data": dict(data_cfg or {}),
+        "budgets": [{"name": budget_name}],
+        "methods": [{"name": method_name, "kind": "edit", "edit": dict(edit_cfg)}],
+    }
+    if dry_run:
+        print(f"would weight-edit {method_name} on {model_path}")
+        return model_path, {}
+    summary = execute_seed(config, out_dir, dry_run=False, skip_eval=skip_eval, limit=limit, only=None)
+    method = (summary.get("methods") or [{}])[0]
+    promoted = str(method.get("model_path") or model_path)
+    if not method.get("advanced", True):
+        promoted = model_path
+    compute_path = out_dir / method_name / budget_name / f"seed-{seed}" / "train" / "compute.json"
+    record = {}
+    if compute_path.exists():
+        record = json.loads(compute_path.read_text())
+    return promoted, record
+
+
+def run_edit_method(
+    *,
+    method: dict,
+    config: dict,
+    out_dir: Path,
+    budgets: list[dict],
+    seeds: list[int],
+    student_path: str,
+    eval_cfg: dict,
+    data_cfg: dict,
+    split_name: str,
+    dry_run: bool,
+    skip_eval: bool,
+    limit: int,
+) -> None:
+    """One screen method. Localization is cached under the screen directory."""
+    del split_name
+    edit_cfg = dict(config.get("edit") or {})
+    edit_cfg.update(method.get("edit") or {})
+    for seed in seeds:
+        for budget in budgets:
+            run_edit_on_checkpoint(
+                model_path=str(method.get("student_path") or student_path),
+                out_dir=out_dir,
+                edit_cfg=edit_cfg,
+                seed=int(seed),
+                eval_cfg=eval_cfg,
+                data_cfg=data_cfg,
+                limit=int(limit or 0),
+                skip_eval=skip_eval,
+                dry_run=dry_run,
+                method_name=str(method["name"]),
+                budget_name=str(budget["name"]),
+            )
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--only", default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-eval", action="store_true")
+    parser.add_argument("--limit", type=int, default=0)
+    args = parser.parse_args(argv)
+    config = yaml.safe_load(args.config.read_text())
+    out_dir = args.out_dir or Path("experiments/distill/runs") / str(config.get("name") or args.config.stem)
+    only = {part.strip() for part in args.only.split(",") if part.strip()} if args.only else None
+    seeds = list(config.get("seeds") or [0])
+    summary = {}
+    for seed in seeds:
+        one = dict(config)
+        one["seeds"] = [int(seed)]
+        summary = execute_seed(one, out_dir, dry_run=args.dry_run, skip_eval=args.skip_eval, limit=args.limit, only=only)
+    print(json.dumps({key: summary[key] for key in summary if key != "highlights"}, indent=2, default=str))
+
+
+if __name__ == "__main__":
+    main()

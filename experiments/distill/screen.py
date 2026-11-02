@@ -540,6 +540,8 @@ def method_needs_teacher(method: dict) -> bool:
         return any(method_needs_teacher(step) for step in (method.get("steps") or []))
     if kind == "weight_merge":
         return False
+    if kind == "edit":
+        return False
     if str(method.get("data_op") or "none") in ("rewrite", "textbook", "self_instruct", "difficulty", "magpie"):
         return True
     teachers = method.get("teachers") or []
@@ -733,6 +735,33 @@ def run_chain_method(
         current_student = student_path
         part_computes = []
         for index, step in enumerate(steps):
+            if str(step.get("kind", "")).lower() == "edit":
+                budget = budgets[0]
+                run_dir = out_dir / method_name / str(budget["name"]) / f"seed-{seed}" / f"step-{index}"
+                if dry_run:
+                    print(
+                        f"would weight-edit {method_name} step {index} "
+                        f"op={(step.get('edit') or {}).get('op')} on {current_student}"
+                    )
+                    part_computes.append({})
+                    continue
+                from experiments.distill.edit_factor import run_edit_on_checkpoint
+
+                promoted, part = run_edit_on_checkpoint(
+                    model_path=current_student,
+                    out_dir=run_dir,
+                    edit_cfg=dict(step.get("edit") or {}),
+                    seed=seed,
+                    eval_cfg=eval_cfg,
+                    data_cfg=data_cfg,
+                    limit=limit,
+                    skip_eval=skip_eval,
+                    method_name=f"{method_name}__{index}",
+                    budget_name=str(budget["name"]),
+                )
+                current_student = promoted
+                part_computes.append(part)
+                continue
             step_method = dict(step)
             step_method["name"] = f"{method_name}__{index}"
             step_method.setdefault("source", "answer")
@@ -836,10 +865,12 @@ def generate_jobs(methods: list[dict], seeds: list[int]) -> list[tuple[dict, int
     jobs = []
     for method in methods:
         kind = str(method.get("kind", "distill")).lower()
-        if kind == "weight_merge":
+        if kind == "weight_merge" or kind == "edit":
             continue
         if kind == "chain":
             for index, step in enumerate(method.get("steps") or []):
+                if str(step.get("kind", "")).lower() == "edit":
+                    continue
                 step_method = dict(step)
                 step_method["name"] = f"{method['name']}__{index}"
                 step_method.setdefault("source", method.get("source", "answer"))
@@ -1085,6 +1116,25 @@ def main(argv: list[str] | None = None) -> None:
                 limit=args.limit,
                 forbidden_texts=forbidden_texts,
                 ngram_n=int((config.get("decontaminate") or {}).get("ngram", 8)),
+            )
+            continue
+
+        if kind == "edit":
+            from experiments.distill.edit_factor import run_edit_method
+
+            run_edit_method(
+                method=method,
+                config=config,
+                out_dir=out_dir,
+                budgets=budgets,
+                seeds=seeds,
+                student_path=active_student,
+                eval_cfg=eval_cfg,
+                data_cfg=data_cfg,
+                split_name=split_name,
+                dry_run=args.dry_run,
+                skip_eval=args.skip_eval,
+                limit=args.limit,
             )
             continue
 

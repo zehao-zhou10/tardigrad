@@ -1,0 +1,91 @@
+# Small teacher-free edit smoke. Run with experiments.distill.edit_factor.
+# Do not run this through the screen. The screen path can unload Qwen.
+# One importance map, one de-loop ablation, one targeted fine-tune,
+# then the same fine-tune stacked on the de-loop checkpoint.
+name: screen-edit-smoke
+free_teacher_vram: false
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+
+seeds: [0]
+budgets:
+  - name: smoke
+
+edit:
+  device: cuda
+  dtype: bfloat16
+  skills: [procedural, gsm8k, ifeval, arc, general_ppl]
+  items_per_skill: 2
+  val_items: 4
+  max_length: 128
+  top_k_validate: 4
+  max_new: 16
+  min_free_mb: 4500
+  behaviors: [run_on]
+  focus_skill: procedural
+  eval_limit: 8
+
+methods:
+  - name: importance_map
+    kind: edit
+    edit:
+      op: localize
+  - name: deloop_ablation
+    kind: edit
+    edit:
+      op: direction_ablation
+      behavior: run_on
+      max_layers: 2
+      writers: [mlp]
+  - name: targeted_ft
+    kind: edit
+    edit:
+      op: targeted_ft
+      focus_skill: procedural
+      top_k: 4
+      max_steps: 12
+      lr: 0.001
+      preserve_coef: 0.25
+      lr_mode: freeze
+  - name: deloop_then_ft
+    kind: edit
+    edit:
+      op: targeted_ft
+      base_method: deloop_ablation
+      relocalize: false
+      focus_skill: procedural
+      top_k: 4
+      max_steps: 8
+      lr: 0.001
+      preserve_coef: 0.25
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 4
+  shots: 1
+  lengths: [2]
+
+eval:
+  split: selection
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 4
+  shots: 1
+  lengths: [2]
+  batch_size: 4
+  max_tokens: 16
+  limit: 8
+
+baselines:
+  include_teacher: false
+  include_base: false
+
+compute:
+  top_k: 0
+
+lm_eval:
+  enabled: false
+
+decontaminate:
+  download_benchmarks: false
