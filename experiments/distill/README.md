@@ -183,15 +183,19 @@ python -m experiments.distill.report \
 ## Evaluation
 
 Procedural tasks are diagnostics. The selection score mixes them with
-GSM8K, ARC-Easy, ARC-Challenge, HellaSwag, and IFEval:
+GSM8K, IFEval, ARC-Easy, and ARC-Challenge:
 
 `selection = 0.35 * procedural + 0.65 * benchmark macro`
 
-Benchmark selection uses the first `lm_eval.limit` examples. The test
-benchmark file uses `test_offset` (default: the same limit) so the two
-pools do not share items. `power.json` reports a 95% CI half-width and an
-approximate 80% power minimum detectable effect for the procedural pool
-and for each benchmark, given the item count and the seed count.
+HellaSwag is off that list. On the overnight screen its acc_norm stayed
+at 0.125 for the SFT, KD, and merge runs (8 items, 3 seeds).
+
+Stage 1 scores every checkpoint on `stage1_limit` (or `limit`) items.
+Stage 2, when `stage2_limit` is set, rescores the top `stage2_top_k`
+methods on that many items. The test benchmark starts at `test_offset`
+(default: `stage2_limit`) so it does not reuse the selection items.
+`power.json` reports the 80% power MDE for that item count. About 200
+items and 3 seeds put the per-task MDE under 0.1.
 
 Use at least 3 seeds. Use 5 or more when two methods are close. The report
 warns when a seed interval would otherwise collapse, and it widens that

@@ -19,7 +19,17 @@ import argparse
 import json
 from pathlib import Path
 
-DEFAULT_TASKS = ("gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval")
+DEFAULT_TASKS = ("gsm8k", "ifeval", "arc_easy", "arc_challenge")
+# vLLM's utilization is a fraction of the whole GPU, not of free memory.
+# 0.15 of a 24 GB card is about 3.7 GB, which fits beside the Qwen server.
+MAX_GPU_MEMORY_UTILIZATION = 0.15
+
+
+def clamp_gpu_memory_utilization(requested: float, cap: float = MAX_GPU_MEMORY_UTILIZATION) -> float:
+    value = float(requested)
+    if not (0 < value <= cap):
+        return cap
+    return value
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -28,7 +38,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--tasks", default=",".join(DEFAULT_TASKS))
     ap.add_argument("--limit", type=float, default=None, help="examples per task (int) or fraction")
     ap.add_argument("--offset", type=int, default=0, help="skip this many examples so test does not reuse selection")
-    ap.add_argument("--batch-size", default="1")
+    ap.add_argument("--batch-size", default="8")
+    ap.add_argument("--backend", choices=["hf", "vllm"], default="hf")
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.12)
     ap.add_argument("--device", default=None)
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--out", type=Path, required=True)
@@ -62,38 +74,70 @@ def run_tasks(args: argparse.Namespace) -> dict:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         except ImportError:
             device = "cpu"
+    backend = str(getattr(args, "backend", "hf") or "hf")
+    util = clamp_gpu_memory_utilization(getattr(args, "gpu_memory_utilization", 0.12))
     model_args = f"pretrained={args.model},dtype={args.dtype}"
     if args.trust_remote_code:
         model_args += ",trust_remote_code=True"
+    if backend == "vllm":
+        try:
+            import vllm  # noqa: F401
+        except ImportError as exc:
+            raise SystemExit(
+                "vLLM is not installed in this image. Re-run with --backend hf, "
+                "or rebuild the distill image with vLLM."
+            ) from exc
+        model_args += f",gpu_memory_utilization={util}"
 
     payload: dict = {
         "model": args.model,
         "tasks": tasks,
         "limit": args.limit,
         "device": device,
+        "backend": backend,
+        "batch_size": args.batch_size,
+        "gpu_memory_utilization": util if backend == "vllm" else None,
         "results": {},
         "errors": {},
     }
-    # One task at a time so a missing task (or a harness quirk) does not
-    # discard the rest of the suite.
-    for task in tasks:
-        try:
-            kwargs = dict(
-                model="hf",
-                model_args=model_args,
-                tasks=[task],
-                batch_size=args.batch_size,
-                device=device,
-            )
-            n_lim = _limit(args.limit)
-            if args.offset and isinstance(n_lim, int):
-                kwargs["samples"] = {task: list(range(int(args.offset), int(args.offset) + n_lim))}
+    n_lim = _limit(args.limit)
+
+    def _kwargs(task_list: list[str]) -> dict:
+        kwargs = dict(
+            model=backend,
+            model_args=model_args,
+            tasks=task_list,
+            batch_size=args.batch_size,
+            device=device,
+        )
+        if args.offset and isinstance(n_lim, int):
+            kwargs["samples"] = {
+                task: list(range(int(args.offset), int(args.offset) + n_lim)) for task in task_list
+            }
+        else:
+            kwargs["limit"] = n_lim
+        return kwargs
+
+    # One load for the whole suite. A failure falls back to one task at a time
+    # so a single broken task does not drop the rest.
+    pending = list(tasks)
+    try:
+        raw = simple_evaluate(**_kwargs(tasks))
+        pending = []
+        for task in tasks:
+            blob = (raw or {}).get("results", {}).get(task)
+            if blob:
+                payload["results"][task] = blob
             else:
-                kwargs["limit"] = n_lim
-            raw = simple_evaluate(**kwargs)
+                pending.append(task)
+    except Exception as exc:
+        payload["errors"]["_combined"] = str(exc)
+    for task in pending:
+        try:
+            raw = simple_evaluate(**_kwargs([task]))
             payload["results"][task] = (raw or {}).get("results", {}).get(task, {})
-        except Exception as exc:  # keep the suite going
-            payload["errors"][task] = str(exc)
+        except Exception as task_exc:
+            payload["errors"][task] = str(task_exc)
     from experiments.distill.metrics import benchmark_macro
 
     payload["macro_score"] = benchmark_macro(payload["results"], tasks)

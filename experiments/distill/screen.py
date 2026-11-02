@@ -440,6 +440,23 @@ def read_compute(train_dir: Path) -> dict:
         return {}
 
 
+def _harness_command(model, lm_cfg: dict, out: Path, *, limit, offset: int) -> list[str]:
+    tasks = lm_cfg.get("tasks") or ["gsm8k", "ifeval", "arc_easy", "arc_challenge"]
+    cmd = [
+        sys.executable, "-m", "experiments.distill.harness",
+        "--model", str(model),
+        "--tasks", ",".join(tasks),
+        "--out", str(out),
+        "--offset", str(int(offset)),
+        "--batch-size", str(lm_cfg.get("batch_size", 8)),
+        "--backend", str(lm_cfg.get("backend", "hf")),
+        "--gpu-memory-utilization", str(lm_cfg.get("gpu_memory_utilization", 0.12)),
+    ]
+    if limit is not None:
+        cmd += ["--limit", str(limit)]
+    return cmd
+
+
 def eval_command(
     *,
     out: Path,
@@ -479,6 +496,9 @@ def eval_command(
         cmd.append("--disable-thinking")
     if limit:
         cmd += ["--limit", str(limit)]
+    batch = int(eval_cfg.get("batch_size", 1) or 1)
+    if batch > 1 and not base_url:
+        cmd += ["--batch-size", str(batch)]
     return cmd
 
 
@@ -572,7 +592,7 @@ def main(argv: list[str] | None = None) -> None:
         Path(data_cfg.get("cache_dir", "experiments/distill/cache")) / "benchmarks.jsonl",
         download=bool(de_cfg.get("download_benchmarks", False)) and not args.dry_run,
         limit=int(de_cfg.get("benchmark_limit", 200)),
-        tasks=list(de_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"]),
+        tasks=list(de_cfg.get("tasks") or ["gsm8k", "ifeval", "arc_easy", "arc_challenge"]),
     )
     if bench_note.get("benchmarks_unavailable"):
         print(f"benchmark decontamination unavailable: {bench_note.get('reason', bench_note)}")
@@ -1169,17 +1189,19 @@ def main(argv: list[str] | None = None) -> None:
                     (sibling / "meta.json").write_text(json.dumps(test_meta, indent=2) + "\n")
                 lm_cfg = config.get("lm_eval") or {}
                 if lm_cfg.get("enabled") and not args.skip_lm_eval and model_path.exists():
-                    test_off = int(lm_cfg.get("test_offset", lm_cfg.get("limit") or 0))
+                    if lm_cfg.get("test_offset") is not None:
+                        test_off = int(lm_cfg["test_offset"])
+                    else:
+                        test_off = int(lm_cfg.get("stage2_limit", lm_cfg.get("limit") or 0))
                     bench_out = sibling / "lm_eval_test.json"
-                    cmd = [
-                        sys.executable, "-m", "experiments.distill.harness",
-                        "--model", str(model_path),
-                        "--tasks", ",".join(lm_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"]),
-                        "--out", str(bench_out),
-                        "--offset", str(test_off),
-                    ]
-                    if lm_cfg.get("limit") is not None:
-                        cmd += ["--limit", str(lm_cfg["limit"])]
+                    test_limit = lm_cfg.get("test_limit", lm_cfg.get("stage2_limit", lm_cfg.get("limit")))
+                    cmd = _harness_command(
+                        model_path,
+                        lm_cfg,
+                        bench_out,
+                        limit=test_limit,
+                        offset=test_off,
+                    )
                     try:
                         run(cmd, sibling / "lm_eval_test.log", False)
                     except subprocess.CalledProcessError as exc:
@@ -1235,25 +1257,8 @@ def main(argv: list[str] | None = None) -> None:
                 False,
             )
 
-def _apply_benchmarks_and_power(config, out_dir, args, seeds, eval_cfg, data_cfg, run) -> None:
-    lm_cfg = config.get("lm_eval") or {}
-    sel_cfg = config.get("selection") or {}
-    from experiments.distill.metrics import power_report, selection_score
-
-    proc_n = int(eval_cfg.get("n", 80)) * max(1, len(eval_cfg.get("tasks") or data_cfg.get("tasks") or []))
-    bench_n = int(lm_cfg.get("limit") or sel_cfg.get("benchmark_limit") or 100)
-    if not args.dry_run:
-        (out_dir / "power.json").write_text(json.dumps(power_report(
-            procedural_n=proc_n,
-            benchmark_n=bench_n,
-            n_seeds=len(seeds),
-            tasks=lm_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"],
-        ), indent=2) + "\n")
-        print(f"wrote {out_dir / 'power.json'}")
-
-    if not (lm_cfg.get("enabled") and not args.skip_lm_eval and not args.dry_run):
-        return
-    checkpoints = sorted(
+def _selection_checkpoints(out_dir: Path) -> list[Path]:
+    return sorted(
         p for name in ("merged", "merged_model") for p in out_dir.rglob(name)
         if p.is_dir()
         and "test" not in p.parts
@@ -1261,40 +1266,111 @@ def _apply_benchmarks_and_power(config, out_dir, args, seeds, eval_cfg, data_cfg
         and "tune" not in p.parts
         and "branches" not in p.parts
     )
+
+
+def _record_benchmark(seed_dir: Path, bench_path: Path, *, stage: int, n_items: int, n_seeds: int, pw: float, bw: float) -> None:
+    from experiments.distill.metrics import minimum_detectable_effect, selection_score
+
+    meta_path = seed_dir / "meta.json"
+    eval_path = seed_dir / "eval.json"
+    if not meta_path.exists() or not eval_path.exists() or not bench_path.exists():
+        return
+    meta = json.loads(meta_path.read_text())
+    procedural = float((json.loads(eval_path.read_text()).get("overall") or {}).get("accuracy", 0.0))
+    bench = float(json.loads(bench_path.read_text()).get("macro_score") or 0.0)
+    mde = minimum_detectable_effect(int(n_items), int(n_seeds))
+    meta["benchmark_macro"] = bench
+    meta["selection_score"] = selection_score(procedural, bench, procedural_weight=pw, benchmark_weight=bw)
+    meta["benchmark_stage"] = int(stage)
+    meta["benchmark_n"] = int(n_items)
+    meta["benchmark_mde_80"] = mde["mde_80"]
+    meta["benchmark_note"] = f"stage{stage} n={n_items} mde80={mde['mde_80']:.3f}"
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+
+
+def _apply_benchmarks_and_power(config, out_dir, args, seeds, eval_cfg, data_cfg, run) -> None:
+    lm_cfg = config.get("lm_eval") or {}
+    sel_cfg = config.get("selection") or {}
+    from experiments.distill.metrics import items_for_mde, minimum_detectable_effect, power_report, rank_methods_for_stage2
+
+    tasks = lm_cfg.get("tasks") or ["gsm8k", "ifeval", "arc_easy", "arc_challenge"]
+    proc_n = int(eval_cfg.get("n", 80)) * max(1, len(eval_cfg.get("tasks") or data_cfg.get("tasks") or []))
+    stage1_n = int(lm_cfg.get("stage1_limit", lm_cfg.get("limit") or sel_cfg.get("benchmark_limit") or 32))
+    stage2_raw = lm_cfg.get("stage2_limit")
+    stage2_n = int(stage2_raw) if stage2_raw else 0
+    bench_n = stage2_n or stage1_n
+    mde_n = items_for_mde(0.1, n_seeds=max(1, len(seeds)))
+    if not args.dry_run:
+        report = power_report(
+            procedural_n=proc_n,
+            benchmark_n=bench_n,
+            n_seeds=len(seeds),
+            tasks=tasks,
+        )
+        (out_dir / "power.json").write_text(json.dumps({
+            "rows": report,
+            "items_for_mde_0.1": mde_n,
+            "stage1_limit": stage1_n,
+            "stage2_limit": stage2_n or None,
+            "stage2_mde_80": minimum_detectable_effect(stage2_n, len(seeds))["mde_80"] if stage2_n else None,
+        }, indent=2) + "\n")
+        print(f"wrote {out_dir / 'power.json'}")
+
+    if not (lm_cfg.get("enabled") and not args.skip_lm_eval and not args.dry_run):
+        return
+    checkpoints = _selection_checkpoints(out_dir)
     if lm_cfg.get("once", False):
         checkpoints = checkpoints[:1]
-    tasks = ",".join(lm_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"])
-    limit = lm_cfg.get("limit", sel_cfg.get("benchmark_limit", 100))
     offset = int(lm_cfg.get("offset", 0))
     pw = float(sel_cfg.get("procedural_weight", 0.35))
     bw = float(sel_cfg.get("benchmark_weight", 0.65))
+    # Stage 1: every checkpoint, medium slice. Stage 2 (optional): full slice on the top methods.
     for ckpt in checkpoints:
         seed_dir = ckpt.parent.parent if ckpt.parent.name == "train" else ckpt.parent
         out = seed_dir / "lm_eval.json"
-        cmd = [
-            sys.executable, "-m", "experiments.distill.harness",
-            "--model", str(ckpt),
-            "--tasks", tasks,
-            "--out", str(out),
-            "--offset", str(offset),
-        ]
-        if limit is not None:
-            cmd += ["--limit", str(limit)]
+        cmd = _harness_command(ckpt, lm_cfg, out, limit=stage1_n, offset=offset)
         try:
             run(cmd, out.with_suffix(".log"), False)
         except subprocess.CalledProcessError as exc:
-            print(f"lm-eval failed for {ckpt}: {exc}")
+            print(f"lm-eval stage 1 failed for {ckpt}: {exc}")
             continue
+        _record_benchmark(seed_dir, out, stage=1, n_items=stage1_n, n_seeds=len(seeds), pw=pw, bw=bw)
+
+    if not stage2_n or lm_cfg.get("once", False):
+        return
+    from collections import defaultdict
+
+    buckets: dict[str, list[float]] = defaultdict(list)
+    for ckpt in checkpoints:
+        seed_dir = ckpt.parent.parent if ckpt.parent.name == "train" else ckpt.parent
         meta_path = seed_dir / "meta.json"
-        eval_path = seed_dir / "eval.json"
-        if not meta_path.exists() or not eval_path.exists() or not out.exists():
+        if not meta_path.exists():
             continue
         meta = json.loads(meta_path.read_text())
-        procedural = float((json.loads(eval_path.read_text()).get("overall") or {}).get("accuracy", 0.0))
-        bench = float(json.loads(out.read_text()).get("macro_score") or 0.0)
-        meta["benchmark_macro"] = bench
-        meta["selection_score"] = selection_score(procedural, bench, procedural_weight=pw, benchmark_weight=bw)
-        meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+        if meta.get("selection_score") is None:
+            continue
+        method = str(meta.get("method") or ckpt.relative_to(out_dir).parts[0])
+        buckets[method].append(float(meta["selection_score"]))
+    means = {method: sum(vals) / len(vals) for method, vals in buckets.items() if vals}
+    chosen = set(rank_methods_for_stage2(means, int(lm_cfg.get("stage2_top_k", 4))))
+    print(f"benchmark stage 2 for {sorted(chosen)}")
+    for ckpt in checkpoints:
+        seed_dir = ckpt.parent.parent if ckpt.parent.name == "train" else ckpt.parent
+        meta_path = seed_dir / "meta.json"
+        if not meta_path.exists():
+            continue
+        meta = json.loads(meta_path.read_text())
+        method = str(meta.get("method") or ckpt.relative_to(out_dir).parts[0])
+        if method not in chosen:
+            continue
+        out = seed_dir / "lm_eval_stage2.json"
+        cmd = _harness_command(ckpt, lm_cfg, out, limit=stage2_n, offset=offset)
+        try:
+            run(cmd, seed_dir / "lm_eval_stage2.log", False)
+        except subprocess.CalledProcessError as exc:
+            print(f"lm-eval stage 2 failed for {ckpt}: {exc}")
+            continue
+        _record_benchmark(seed_dir, out, stage=2, n_items=stage2_n, n_seeds=len(seeds), pw=pw, bw=bw)
 
 
 if __name__ == "__main__":

@@ -66,6 +66,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="fixed disjoint pool: selection (dev) or test. Default n is 300 per task")
     ap.add_argument("--max-tokens", type=int, default=32)
     ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--batch-size", type=int, default=1, help="local HF generation batch; 1 matches the old loop")
     ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--device", default=None)
@@ -171,29 +172,64 @@ def local_completer(args: argparse.Namespace):
     model.eval()
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+    # Left padding keeps the new tokens aligned at the right edge of a batch.
+    tokenizer.padding_side = "left"
+    batch_size = max(1, int(getattr(args, "batch_size", 1) or 1))
 
-    def complete(prompt: str) -> str:
+    def render(prompt: str) -> str:
         if args.chat_template and getattr(tokenizer, "chat_template", None):
-            text = tokenizer.apply_chat_template(
+            return tokenizer.apply_chat_template(
                 [{"role": "user", "content": prompt}],
                 tokenize=False,
                 add_generation_prompt=True,
             )
-        else:
-            text = prompt
-        encoded = tokenizer(text, return_tensors="pt", truncation=True, max_length=2048).to(device)
-        with torch.inference_mode():
-            output = model.generate(
-                **encoded,
-                max_new_tokens=args.max_tokens,
-                do_sample=args.temperature > 0,
-                temperature=args.temperature if args.temperature > 0 else None,
-                pad_token_id=tokenizer.pad_token_id,
-            )
-        new_tokens = output[0, encoded["input_ids"].shape[1] :]
-        return tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+        return prompt
 
+    def complete_batch(prompts: list[str]) -> list[str]:
+        texts = [render(prompt) for prompt in prompts]
+        outputs: list[str] = []
+        for start in range(0, len(texts), batch_size):
+            chunk = texts[start : start + batch_size]
+            encoded = tokenizer(
+                chunk,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=2048,
+            ).to(device)
+            with torch.inference_mode():
+                generated = model.generate(
+                    **encoded,
+                    max_new_tokens=args.max_tokens,
+                    do_sample=args.temperature > 0,
+                    temperature=args.temperature if args.temperature > 0 else None,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+            prompt_width = int(encoded["input_ids"].shape[1])
+            for row in generated:
+                new_tokens = row[prompt_width:]
+                outputs.append(tokenizer.decode(new_tokens, skip_special_tokens=True).strip())
+        return outputs
+
+    def complete(prompt: str) -> str:
+        return complete_batch([prompt])[0]
+
+    complete.batch = complete_batch  # type: ignore[attr-defined]
     return complete
+
+
+def evaluate_local_items(items, complete, batch_size: int):
+    """Score items, generating in batches when the completer supports it."""
+    batch = getattr(complete, "batch", None)
+    if batch is None or batch_size <= 1:
+        return evaluate_items(items, complete)
+    predictions = batch([item.prompt for item in items])
+    cursor = iter(predictions)
+
+    def one(prompt: str) -> str:
+        return next(cursor)
+
+    return evaluate_items(items, one)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -225,7 +261,10 @@ def main(argv: list[str] | None = None) -> None:
         items = items[: args.limit]
 
     complete = endpoint_completer(args) if args.base_url else local_completer(args)
-    results = evaluate_items(items, complete)
+    if args.base_url:
+        results = evaluate_items(items, complete)
+    else:
+        results = evaluate_local_items(items, complete, int(args.batch_size or 1))
     rows = aggregate(results)
     overall_correct = sum(result.correct for result in results)
     overall_n = len(results)

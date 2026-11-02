@@ -79,6 +79,7 @@ def load_run(eval_path: Path) -> dict | None:
         "eval_gpu_seconds": meta.get("eval_gpu_seconds", 0),
         "selection_score": meta.get("selection_score", float(overall.get("accuracy", 0.0))),
         "benchmark_macro": meta.get("benchmark_macro", 0.0),
+        "benchmark_note": meta.get("benchmark_note", ""),
         "student_params": meta.get("student_params"),
         "teacher_samples": meta.get("teacher_samples", 0),
         "teacher_tokens": meta.get("teacher_tokens", 0),
@@ -110,6 +111,8 @@ def aggregate_runs(runs: list[dict]) -> list[dict]:
         scores = [_selection_value(item) for item in items]
         n_items = int(items[0].get("n") or 0)
         seed_ci = seed_mean_interval(scores, n_items=n_items)
+        notes = sorted({str(item.get("benchmark_note") or "") for item in items if item.get("benchmark_note")})
+        warning_text = "; ".join([*(seed_ci.get("warnings") or []), *notes])
         pooled = []
         for item in items:
             for row in item.get("items") or []:
@@ -123,7 +126,7 @@ def aggregate_runs(runs: list[dict]) -> list[dict]:
                 "accuracy_mean": mean(accuracies),
                 "selection_mean": seed_ci["mean"],
                 "accuracy_std": seed_ci["std"],
-                "ci_warnings": "; ".join(seed_ci.get("warnings") or []),
+                "ci_warnings": warning_text,
                 "accuracy_se": stderr(accuracies),
                 "ci_low": seed_ci["lo"],
                 "ci_high": seed_ci["hi"],

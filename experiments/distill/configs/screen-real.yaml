@@ -1,0 +1,194 @@
+# Recommended real screen. Not launched by the eval-speed change.
+# About 7 GPU hours (range 6-9) on the 4090 beside the Qwen server:
+# 400-step trains from the measured 200-step rates, one learning rate,
+# stage-1 benchmarks on every run, stage-2 (200 items) on the top 4.
+# A two-LR tune is omitted: 20-30 steps left every method tied at 0.20.
+name: screen-real
+base_model: HuggingFaceTB/SmolLM2-135M
+model_revision: unpinned
+
+student:
+  init: base
+  source_model: HuggingFaceTB/SmolLM2-360M
+  target_params: 135000000
+  calibration_limit: 32
+  lowrank_rank: 64
+
+teacher:
+  base_url: http://172.22.0.1:8080/v1
+  model: "Qwen 3.8 27B UD-Q3_K_XL"
+  api: chat
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 64
+  disable_thinking: true
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold, counterfactual]
+  n: 8
+  shots: 2
+  lengths: [3]
+  seed: 11
+  cache_dir: experiments/distill/cache
+
+methods:
+  - name: ground_truth
+    source: answer
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+    objective: sft
+
+  - name: teacher_sft
+    source: teacher
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+    objective: sft
+
+  - name: rejection
+    source: teacher
+    samples_per_prompt: 2
+    scoring: verifier
+    selection: best
+    objective: sft
+
+  - name: logit_kd
+    source: answer
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+    objective: logit_kd
+    kd_teacher_model: HuggingFaceTB/SmolLM2-360M
+    kd_alpha: 0.5
+
+  - name: on_policy
+    source: answer
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+    objective: on_policy
+    kd_teacher_model: HuggingFaceTB/SmolLM2-360M
+    on_policy_lambda: 0.5
+    on_policy_beta: 0.5
+
+  - name: gt_prune
+    source: answer
+    objective: sft
+    init: prune
+    student:
+      calibration_limit: 32
+
+  - name: gt_lowrank
+    source: answer
+    objective: sft
+    init: lowrank
+    student:
+      calibration_limit: 32
+      lowrank_rank: 64
+
+  - name: branch_specialists
+    kind: branch_train_merge
+    source: answer
+    skip_tune: true
+    reference_method: ground_truth
+    branches:
+      - name: seq
+        tasks: [copy, reverse]
+      - name: reason
+        tasks: [add, multihop, refusal]
+    merge:
+      strategy: ties
+      weights: [1.0, 1.0]
+
+  - name: merge_linear
+    kind: weight_merge
+    merge:
+      strategy: linear
+      sources:
+        - {method: ground_truth, budget: matched, seed: 0}
+        - {method: teacher_sft, budget: matched, seed: 0}
+      weights: [0.5, 0.5]
+
+  - name: merge_ties
+    kind: weight_merge
+    merge:
+      strategy: ties
+      reset_threshold: 0.05
+      sources:
+        - {method: ground_truth, budget: matched, seed: 0}
+        - {method: teacher_sft, budget: matched, seed: 0}
+      weights: [0.5, 0.5]
+
+# 400 steps * batch 2 * accum 2 * seq 512 = 819200 padded tokens.
+budgets:
+  - name: matched
+    max_steps: 400
+    max_tokens: 819200
+
+seeds: [0, 1, 2]
+
+compute:
+  train_token_cap: 819200
+  top_k: 1
+
+quality:
+  max_response_chars: 256
+  max_response_words: 48
+
+decontaminate:
+  ngram: 8
+  download_benchmarks: true
+  benchmark_limit: 200
+  tasks: [gsm8k, ifeval, arc_easy, arc_challenge]
+
+tune:
+  lrs: [1.0e-4]
+  steps: [20]
+
+train:
+  batch_size: 2
+  grad_accum: 2
+  lr: 1.0e-4
+  max_seq_length: 512
+  logging_steps: 20
+  save_steps: 100
+  merge_lora: true
+  gradient_checkpointing: true
+
+eval:
+  split: selection
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold, counterfactual]
+  lengths: [3]
+  n: 20
+  batch_size: 8
+  shots: 2
+  max_tokens: 48
+
+selection:
+  procedural_weight: 0.35
+  benchmark_weight: 0.65
+  benchmark_limit: 32
+
+baselines:
+  base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+  include_base: true
+  include_teacher: true
+  chat_template: false
+
+lm_eval:
+  enabled: true
+  once: false
+  backend: hf
+  batch_size: 8
+  gpu_memory_utilization: 0.12
+  stage1_limit: 32
+  stage2_limit: 200
+  stage2_top_k: 4
+  limit: 32
+  offset: 0
+  test_offset: 200
+  test_limit: 200
+  tasks: [gsm8k, ifeval, arc_easy, arc_challenge]

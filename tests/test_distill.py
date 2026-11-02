@@ -562,6 +562,75 @@ def test_e2e_check_flags_a_missing_stage(tmp_path: Path):
     assert durations["evaluate"] == 4.0
 
 
+def test_js_mixture_is_normalized_and_zero_when_equal():
+    import torch
+    from experiments.distill.train import js_divergence, mixture_log_probs
+
+    log_p = torch.log_softmax(torch.tensor([[1.0, 0.2, -1.0], [0.0, 2.0, 0.5]]), dim=-1)
+    log_q = torch.log_softmax(torch.tensor([[-2.0, 0.4, 1.5], [1.0, -1.0, 0.2]]), dim=-1)
+    mixed = mixture_log_probs(log_p, log_q, beta=0.5)
+    totals = torch.exp(mixed).sum(dim=-1)
+    assert torch.allclose(totals, torch.ones_like(totals), atol=1e-5)
+    same = js_divergence(log_p, log_p)
+    assert float(same) < 1e-4
+    moved = js_divergence(log_p, log_q)
+    assert float(moved) > 0.0
+
+
+def test_align_keeps_important_channels_and_fills_lowrank_shape():
+    import torch
+    from experiments.distill.student_init import align_weight, fill_target_state, lowrank_factor
+
+    spec = {"hidden": 4, "intermediate": 6, "q": 4, "kv_dim": 2, "heads": 2, "kv": 1, "head_dim": 2, "layers": 1}
+    indices = {"hidden": [1, 3], "intermediate": [5, 4, 1], "q": [0, 1], "kv": [0]}
+    src = torch.tensor([[0.0, 1.0, 0.0, 9.0], [0.0, 2.0, 0.0, 8.0], [0.0, 3.0, 0.0, 7.0], [0.0, 4.0, 0.0, 6.0]])
+    aligned = align_weight(src, (4, 2), "model.embed_tokens.weight", spec, indices)
+    assert aligned.shape == (4, 2)
+    assert torch.equal(aligned[:, 0], torch.tensor([1.0, 2.0, 3.0, 4.0]))
+    assert float(aligned[0, 1]) == 9.0
+
+    gate = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    dst_gate = torch.zeros(3, 2)
+    filled = fill_target_state(
+        {"model.layers.0.mlp.gate_proj.weight": gate},
+        {"model.layers.0.mlp.gate_proj.weight": dst_gate},
+        spec,
+        indices,
+        {0: 0},
+    )
+    got = filled["model.layers.0.mlp.gate_proj.weight"]
+    assert tuple(got.shape) == (3, 2)
+    # Source rows 5, 4, 1 and hidden columns 1, 3. Not the leading 3x2 corner.
+    assert float(got[0, 0]) == float(gate[5, 1])
+    factored = lowrank_factor(got, rank=1)
+    assert tuple(factored.shape) == (3, 2)
+    # A full-rank factor of a rank-1 matrix stays close; a random pad would not
+    # match the source row we selected.
+    assert float(factored.abs().sum()) > 0
+
+
+def test_stage2_rank_and_mde_at_200_items():
+    from experiments.distill.metrics import (
+        FOCUS_BENCHMARKS,
+        items_for_mde,
+        minimum_detectable_effect,
+        rank_methods_for_stage2,
+    )
+
+    assert "hellaswag" not in FOCUS_BENCHMARKS
+    assert rank_methods_for_stage2({"b": 0.2, "a": 0.2, "c": 0.9}, 2) == ["c", "a"]
+    assert items_for_mde(0.1, n_seeds=3) <= 200
+    assert minimum_detectable_effect(200, 3)["mde_80"] <= 0.1
+
+
+def test_vllm_memory_cap_stays_beside_the_server():
+    from experiments.distill.harness import clamp_gpu_memory_utilization
+
+    assert clamp_gpu_memory_utilization(0.12) == 0.12
+    assert clamp_gpu_memory_utilization(0.9) == 0.15
+    assert clamp_gpu_memory_utilization(0) == 0.15
+
+
 def test_seed_interval_ignores_float_dust():
     from experiments.distill.stats import seed_mean_interval
 

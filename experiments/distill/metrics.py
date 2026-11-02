@@ -7,7 +7,11 @@ from typing import Sequence
 
 from experiments.distill.stats import mean, wilson_half_width
 
-DEFAULT_BENCHMARKS = ("gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval")
+# HellaSwag acc_norm did not move across methods on the overnight screen
+# (8 items x 3 seeds: 0.125 for every SFT, KD, and merge run). GSM8K, IFEval,
+# and ARC are the selection tasks. HellaSwag stays available if a config asks.
+FOCUS_BENCHMARKS = ("gsm8k", "ifeval", "arc_easy", "arc_challenge")
+DEFAULT_BENCHMARKS = FOCUS_BENCHMARKS
 
 
 def lm_eval_task_score(blob: dict) -> float | None:
@@ -97,6 +101,22 @@ def minimum_detectable_effect(n_items: int, n_seeds: int, p: float = 0.5) -> dic
         "mde_80": mde,
         "warnings": warnings,
     }
+
+
+def items_for_mde(mde: float = 0.1, n_seeds: int = 3, p: float = 0.5) -> int:
+    """Smallest item count whose 80% power MDE is at most ``mde``."""
+    mde = float(mde)
+    if mde <= 0:
+        raise ValueError("mde must be positive")
+    factor = 2.8 * math.sqrt(2.0 / max(1, int(n_seeds))) / mde
+    n = p * (1.0 - p) * factor * factor
+    return max(1, int(math.ceil(n)))
+
+
+def rank_methods_for_stage2(scores: dict[str, float], top_k: int) -> list[str]:
+    """Highest stage-1 score first. Ties break by method name."""
+    ranked = sorted(scores, key=lambda name: (-float(scores[name]), str(name)))
+    return ranked[: max(0, int(top_k))]
 
 
 def power_report(

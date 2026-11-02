@@ -38,11 +38,27 @@ def kl_divergence(log_p, log_q, reduction="batchmean"):
     return loss
 
 
-def js_divergence(log_p, log_q, beta=0.5, reduction="batchmean"):
-    """Generalized JSD with beta."""
+def mixture_log_probs(log_p, log_q, beta: float = 0.5):
+    """Log of the arithmetic mixture beta*p + (1-beta)*q.
+
+    A weighted sum of log probabilities is not that mixture: it is not
+    normalized, and the KL against it can be negative.
+    """
     torch = _lazy_torch()
-    log_m = beta * log_p + (1 - beta) * log_q
-    return beta * kl_divergence(log_p, log_m, reduction="sum") + (1-beta) * kl_divergence(log_q, log_m, reduction="sum")
+    parts = []
+    if beta > 0:
+        parts.append(log_p + math.log(beta))
+    if beta < 1:
+        parts.append(log_q + math.log(1.0 - beta))
+    if not parts:
+        return log_p
+    return torch.logsumexp(torch.stack(parts, dim=0), dim=0)
+
+
+def js_divergence(log_p, log_q, beta=0.5, reduction="batchmean"):
+    """Generalized JSD with mixture weight beta."""
+    log_m = mixture_log_probs(log_p, log_q, beta=beta)
+    return beta * kl_divergence(log_p, log_m, reduction="sum") + (1 - beta) * kl_divergence(log_q, log_m, reduction="sum")
 
 
 def compute_kd_loss(student_logits, teacher_logits, labels, alpha=0.5, temperature=1.0, prompt_mask=None, prompt_lens=None):
