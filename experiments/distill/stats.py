@@ -55,6 +55,10 @@ def seed_mean_interval(values: Sequence[float], n_items: int = 0) -> dict:
         half = wilson_half_width(n_items) if n_items else 0.05
         return {"mean": mu, "std": 0.0, "lo": mu - half, "hi": mu + half, "n": 1, "warnings": warnings}
     t_crit = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262}.get(n - 1, 1.96)
+    # Identical floats can pick up ~1e-16 of dust when the mean is formed.
+    # That dust is not a measured seed difference.
+    if std < 1e-9:
+        std = 0.0
     half = t_crit * std / math.sqrt(n) if std > 0 else 0.0
     if half == 0.0:
         half = wilson_half_width(max(n_items, 1)) / math.sqrt(n)

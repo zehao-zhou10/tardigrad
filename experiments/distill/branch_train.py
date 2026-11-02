@@ -53,6 +53,29 @@ def resolve_branch_checkpoints(
     return paths
 
 
+def summarize_branch_compute(run_dir: Path) -> dict[str, Any]:
+    """Sum per-branch ``compute.json`` records. The padded budget is not FLOPs."""
+    flops = tokens = 0
+    gpu = wall = 0.0
+    found = 0
+    branch_root = run_dir / "branches"
+    if branch_root.is_dir():
+        for path in sorted(branch_root.glob("*/train/compute.json")):
+            rec = json.loads(path.read_text())
+            found += 1
+            flops += int(rec.get("train_flops_total") or 0)
+            tokens += int(rec.get("train_tokens_non_pad") or rec.get("train_tokens_seen") or 0)
+            gpu += float(rec.get("gpu_seconds") or 0.0)
+            wall += float(rec.get("wall_seconds") or 0.0)
+    return {
+        "branches_found": found,
+        "train_flops_total": flops,
+        "train_tokens": tokens,
+        "gpu_seconds": gpu,
+        "wall_seconds": wall,
+    }
+
+
 def branch_train_meta(
     *,
     branches: list[dict],

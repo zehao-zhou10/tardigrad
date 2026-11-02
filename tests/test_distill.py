@@ -561,3 +561,122 @@ def test_e2e_check_flags_a_missing_stage(tmp_path: Path):
     assert durations["train"] == 4.0
     assert durations["evaluate"] == 4.0
 
+
+def test_seed_interval_ignores_float_dust():
+    from experiments.distill.stats import seed_mean_interval
+
+    score = 0.3797499999999999
+    dusty = seed_mean_interval([score, score, score], n_items=100)
+    assert dusty["lo"] < dusty["mean"] < dusty["hi"]
+    assert any("identical" in w for w in dusty["warnings"])
+    assert dusty["hi"] - dusty["lo"] > 0.01
+
+
+def test_selection_score_zero_is_kept():
+    runs = [
+        {
+            "method": "dead",
+            "budget": "matched",
+            "seed": i,
+            "accuracy": 0.4,
+            "selection_score": 0.0,
+            "n": 10,
+            "context_delta": 0,
+            "counterfactual_delta": 0,
+            "paired_both_correct": 0,
+            "refusal_rate": 0,
+            "train_tokens": 1,
+            "teacher_samples": 0,
+            "teacher_tokens": 0,
+            "optimizer_steps": 1,
+            "wall_seconds": 0,
+            "train_flops": 0,
+            "eval_gpu_seconds": 0,
+            "benchmark_macro": 0,
+            "split": "selection",
+            "baseline": False,
+            "items": [],
+        }
+        for i in range(3)
+    ]
+    row = aggregate_runs(runs)[0]
+    assert row["selection_mean"] == 0.0
+
+
+def test_ties_merge_keeps_base_weight():
+    try:
+        import torch
+    except ImportError:
+        import pytest
+
+        pytest.skip("torch not available")
+    from experiments.distill.merge_weights import ties_merge
+
+    base = {"w": torch.zeros(2, 2)}
+    other = {"w": torch.tensor([[2.0, 0.0], [0.0, 4.0]])}
+    merged = ties_merge([base, other], [0.5, 0.5], reset_threshold=0.0)
+    assert float(merged["w"][0, 0]) == 1.0
+    assert float(merged["w"][1, 1]) == 2.0
+    trimmed = ties_merge([base, other], [0.5, 0.5], reset_threshold=3.0)
+    assert float(trimmed["w"][0, 0]) == 0.0
+    assert float(trimmed["w"][1, 1]) == 2.0
+
+
+def test_aligned_prompt_len_stops_at_boundary():
+    from experiments.distill.train import aligned_prompt_len
+
+    assert aligned_prompt_len([1, 2, 3, 4], [1, 2, 9]) == 2
+    assert aligned_prompt_len([1, 2, 3], [1, 2, 3, 4]) == 2
+
+
+def test_dpo_failure_is_not_sft():
+    import inspect
+    from experiments.distill import train as train_mod
+
+    source = inspect.getsource(train_mod.main)
+    assert "falling back to SFT" not in source
+    assert "not replaced with SFT" in source
+
+
+def test_branch_compute_sums_specialists(tmp_path: Path):
+    from experiments.distill.branch_train import summarize_branch_compute
+
+    for name, flops, tokens in (("seq", 10, 3), ("reason", 4, 5)):
+        path = tmp_path / "branches" / name / "train"
+        path.mkdir(parents=True)
+        (path / "compute.json").write_text(json.dumps({
+            "train_flops_total": flops,
+            "train_tokens_non_pad": tokens,
+            "gpu_seconds": 1.5,
+            "wall_seconds": 2.0,
+        }))
+    total = summarize_branch_compute(tmp_path)
+    assert total["train_flops_total"] == 14
+    assert total["train_tokens"] == 8
+    assert total["gpu_seconds"] == 3.0
+    assert total["branches_found"] == 2
+
+
+def test_pinned_merge_is_one_checkpoint():
+    from experiments.distill.screen_factors import merge_output_seeds
+
+    method = {"merge": {"sources": [{"method": "a", "seed": 0}, {"method": "b", "seed": 0}]}}
+    assert merge_output_seeds(method, [0, 1, 2]) == [0]
+    free = {"merge": {"sources": [{"method": "a"}, {"method": "b"}]}}
+    assert merge_output_seeds(free, [0, 1]) == [0, 1]
+
+
+def test_test_meta_drops_selection_score():
+    from experiments.distill.screen import test_meta_from_selection
+
+    meta = test_meta_from_selection({
+        "method": "ground_truth",
+        "selection_score": 0.37,
+        "benchmark_macro": 0.1,
+        "train_flops_total": 5,
+    })
+    assert meta["split"] == "test"
+    assert "selection_score" not in meta
+    assert "benchmark_macro" not in meta
+    assert meta["train_flops_total"] == 5
+

@@ -166,6 +166,24 @@ def load_records(path: Path, limit: int = 0) -> list[dict]:
     return records
 
 
+def aligned_prompt_len(input_ids: list[int], prompt_ids: list[int]) -> int:
+    """How many leading tokens of ``input_ids`` match ``prompt_ids``.
+
+    Tokenizing the prompt alone is not always a prefix of the full string
+    (the boundary token can merge with the response). The loss mask must
+    follow the shared prefix, and it must leave at least one response token.
+    """
+    n = 0
+    for left, right in zip(input_ids, prompt_ids):
+        if left != right:
+            break
+        n += 1
+    cap = max(1, len(input_ids) - 1)
+    if n == 0:
+        return min(len(prompt_ids), cap) if prompt_ids else 1
+    return min(n, cap)
+
+
 def format_text(tokenizer, record: dict, style: str) -> str:
     prompt = str(record["prompt"]).rstrip()
     response = str(record["response"]).strip()
@@ -213,7 +231,7 @@ class TextDataset:
                 prompt_ids = p_enc["input_ids"]
             except Exception:
                 prompt_ids = input_ids[: max(1, len(input_ids)//2) ]  # fallback
-            prompt_len = len(prompt_ids)
+            prompt_len = aligned_prompt_len(input_ids, prompt_ids)
             self.rows.append({"input_ids": input_ids, "prompt_ids": prompt_ids, "prompt_len": prompt_len})
 
     def __len__(self) -> int:
@@ -621,11 +639,8 @@ def main(argv: list[str] | None = None) -> None:
                 train_dataset=dpo_ds,
                 processing_class=tokenizer,
             )
-        except Exception as e:  # Import or other
-            print(f"TRL DPO not available or failed ({e}); falling back to SFT trainer. pip install -e '.[distill]' ")
-            if dataset is None:
-                dataset = TextDataset(records, tokenizer, args.format, args.max_seq_length)
-            trainer = Trainer(model=model, args=training_args, train_dataset=dataset, data_collator=collator, tokenizer=tokenizer)
+        except Exception as exc:
+            raise SystemExit(f"DPO training failed ({exc}). It is not replaced with SFT.") from exc
     else:
         trainer = Trainer(model=model, args=training_args, train_dataset=dataset, data_collator=collator, tokenizer=tokenizer)
 

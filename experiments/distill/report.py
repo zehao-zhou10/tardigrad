@@ -92,6 +92,14 @@ def load_run(eval_path: Path) -> dict | None:
     }
 
 
+def _selection_value(item: dict) -> float:
+    """Selection score, including a real zero. Missing falls back to accuracy."""
+    score = item.get("selection_score")
+    if score is None:
+        return float(item["accuracy"])
+    return float(score)
+
+
 def aggregate_runs(runs: list[dict]) -> list[dict]:
     groups: dict[tuple[str, str], list[dict]] = {}
     for run in runs:
@@ -99,7 +107,7 @@ def aggregate_runs(runs: list[dict]) -> list[dict]:
     rows = []
     for (method, budget), items in sorted(groups.items()):
         accuracies = [item["accuracy"] for item in items]
-        scores = [float(item.get("selection_score") or item["accuracy"]) for item in items]
+        scores = [_selection_value(item) for item in items]
         n_items = int(items[0].get("n") or 0)
         seed_ci = seed_mean_interval(scores, n_items=n_items)
         pooled = []

@@ -11,6 +11,7 @@ from experiments.distill.branch_train import (
     per_branch_token_budget,
     resolve_branch_checkpoints,
     split_jsonl_by_branches,
+    summarize_branch_compute,
 )
 from experiments.distill.merge_weights import merge_checkpoints
 from experiments.distill.student_init import resolve_student_init
@@ -52,6 +53,19 @@ def method_init_override(method: dict, default_path: str, default_meta: dict) ->
         dry_run=False,
     )
     return path, meta
+
+
+def merge_output_seeds(method: dict, seeds: list[int]) -> list[int]:
+    """Seeds to materialize for a weight merge.
+
+    Sources that all name a seed describe one checkpoint. Writing that
+    checkpoint once per screen seed copies the model and collapses the CI.
+    """
+    sources = (method.get("merge") or {}).get("sources") or (method.get("merge") or {}).get("checkpoints") or []
+    pinned = bool(sources) and all(isinstance(src, dict) and "seed" in src for src in sources)
+    if pinned:
+        return [int(seeds[0])] if seeds else [0]
+    return [int(s) for s in seeds]
 
 
 def resolve_checkpoint_spec(out_dir: Path, spec: dict) -> Path:
@@ -127,7 +141,9 @@ def run_weight_merge_method(
         "merge_strategy": strategy,
         "sources": [str(c) for c in ckpts],
         "train_tokens": 0,
+        "train_flops_total": 0,
         "optimizer_steps": 0,
+        "sources_pinned": all(isinstance(src, dict) and "seed" in src for src in sources),
         "split": "selection" if split_name in ("selection", "test") else "",
     }
     meta_path.write_text(json.dumps(meta, indent=2) + "\n")
@@ -218,12 +234,16 @@ def run_branch_train_merge_method(
     )
     from experiments.distill.readiness import file_sha256, git_hash
 
+    measured = summarize_branch_compute(run_dir) if not dry_run else {}
     meta.update(
         {
             "method": method["name"],
             "budget": budget_name,
             "seed": seed,
-            "train_tokens": sum(branch_budgets.values()),
+            "train_tokens": measured.get("train_tokens") or sum(branch_budgets.values()),
+            "train_flops_total": measured.get("train_flops_total", 0),
+            "gpu_seconds": measured.get("gpu_seconds", 0),
+            "wall_seconds": measured.get("wall_seconds", 0),
             "optimizer_steps": (per_steps or max_steps) * len(branches),
             "split": "selection" if split_name in ("selection", "test") else "",
             "git_hash": git_hash(),

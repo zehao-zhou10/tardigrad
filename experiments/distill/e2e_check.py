@@ -93,8 +93,13 @@ def check_run(root: Path, config: dict, log_text: str) -> list[str]:
     if not (root / "summary_test.md").exists():
         problems.append("missing summary_test.md")
 
+    from experiments.distill.screen_factors import merge_output_seeds
+
+    methods_by_name = {str(m.get("name")): m for m in (config.get("methods") or [])}
     for method in REQUIRED_METHODS:
-        for seed in seeds:
+        spec = methods_by_name.get(method) or {}
+        method_seeds = merge_output_seeds(spec, seeds) if spec.get("kind") == "weight_merge" else seeds
+        for seed in method_seeds:
             eval_path = root / method / budget / f"seed-{seed}" / "eval.json"
             if not eval_path.exists():
                 problems.append(f"missing {eval_path.relative_to(root)}")
@@ -111,6 +116,10 @@ def check_run(root: Path, config: dict, log_text: str) -> list[str]:
             problems.append("ground_truth meta has no train FLOPs")
         if gt.get("student_init") != "base":
             problems.append(f"ground_truth init is {gt.get('student_init')}")
+
+    branch = _read_json(root / "branch_specialists" / budget / "seed-0" / "meta.json")
+    if branch is not None and not branch.get("train_flops_total"):
+        problems.append("branch_specialists meta has no train FLOPs")
 
     for method, expect in (("gt_prune", "prune"), ("gt_lowrank", "lowrank")):
         meta = _read_json(root / method / budget / "seed-0" / "meta.json")

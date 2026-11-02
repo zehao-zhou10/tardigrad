@@ -64,8 +64,10 @@ def ties_merge(states: list[dict], weights: Sequence[float], reset_threshold: fl
             delta[k] = v * mask
         deltas.append(delta)
     merged = {k: base[k].float().clone() for k in base}
-    ws = list(weights)[1:] or [1.0]
-    total = sum(ws) or 1.0
+    # Convex mix: result = base + sum_i (w_i / sum_w) * trimmed(other_i - base).
+    # The base weight stays in the denominator. Dropping it adds each delta in full.
+    total = sum(float(w) for w in weights) or 1.0
+    ws = [float(w) for w in list(weights)[1:]] or [1.0]
     for delta, w in zip(deltas, ws):
         for k in merged:
             merged[k] = merged[k] + delta[k] * (float(w) / total)

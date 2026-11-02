@@ -44,6 +44,7 @@ from experiments.distill.readiness import (
 )
 from experiments.distill.stats import apply_compute_cap
 from experiments.distill.screen_factors import (
+    merge_output_seeds,
     run_branch_train_merge_method,
     run_weight_merge_method,
     student_model_for_config,
@@ -349,6 +350,15 @@ def method_list(config: dict, only: str | None) -> list[dict]:
     return methods
 
 
+def test_meta_from_selection(meta: dict) -> dict:
+    """Copy train meta onto the test split without the selection-set score."""
+    out = dict(meta)
+    out["split"] = "test"
+    out.pop("selection_score", None)
+    out.pop("benchmark_macro", None)
+    return out
+
+
 def _rank_methods(out_dir: Path) -> list[str]:
     """Rank trained methods by mean selection score (benchmarks + procedural)."""
     scores: dict[str, list[float]] = {}
@@ -370,7 +380,10 @@ def _rank_methods(out_dir: Path) -> list[str]:
             payload = json.loads(eval_path.read_text())
         except (OSError, json.JSONDecodeError):
             continue
-        acc = float(meta.get("selection_score") or (payload.get("overall") or {}).get("accuracy", 0.0))
+        if meta.get("selection_score") is not None:
+            acc = float(meta["selection_score"])
+        else:
+            acc = float((payload.get("overall") or {}).get("accuracy", 0.0))
         scores.setdefault(str(method), []).append(acc)
     return sorted(scores, key=lambda name: sum(scores[name]) / len(scores[name]), reverse=True)
 
@@ -610,7 +623,7 @@ def main(argv: list[str] | None = None) -> None:
 
         if kind == "weight_merge":
             for budget in budgets:
-                for seed in seeds:
+                for seed in merge_output_seeds(method, seeds):
                     run_weight_merge_method(
                         method=method,
                         out_dir=out_dir,
@@ -1148,8 +1161,7 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 run(cmd, sibling / "eval_test.log", args.dry_run)
                 if (run_dir / "meta.json").exists():
-                    test_meta = json.loads((run_dir / "meta.json").read_text())
-                    test_meta["split"] = "test"
+                    test_meta = test_meta_from_selection(json.loads((run_dir / "meta.json").read_text()))
                     (sibling / "meta.json").write_text(json.dumps(test_meta, indent=2) + "\n")
                 lm_cfg = config.get("lm_eval") or {}
                 if lm_cfg.get("enabled") and not args.skip_lm_eval and model_path.exists():
