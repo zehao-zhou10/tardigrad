@@ -42,7 +42,8 @@ def build_compute_record(
 ) -> dict[str, Any]:
     train_flops = estimate_train_flops(num_params, non_pad_tokens)
     kd_flops = 0
-    if objective in ("logit_kd", "on_policy") and kd_teacher_params > 0:
+    kd_objectives = ("logit_kd", "on_policy", "reverse_kl", "skew_kl", "seq_kd", "hidden_kd")
+    if objective in kd_objectives and kd_teacher_params > 0:
         kd_flops = estimate_infer_flops(kd_teacher_params, non_pad_tokens)
     gen_flops = 0
     if teacher_gen_tokens > 0 and teacher_served_params > 0:
