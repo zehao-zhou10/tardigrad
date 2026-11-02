@@ -359,7 +359,10 @@ def test_compute_flops_use_non_pad_tokens():
     assert rec["eval_gpu_seconds"] == 0
 
 
-def test_student_init_fingerprint_and_budget():
+def test_importance_indices_keeps_largest():
+    from experiments.distill.student_init import importance_indices
+
+    assert importance_indices([0.1, 0.9, 0.2, 0.8], 2) == [1, 3]
     from experiments.distill.student_init import config_fingerprint, estimate_init_budget_tokens, load_calibration_texts
 
     fp = config_fingerprint({"init": "prune", "source_model": "A"}, "B")

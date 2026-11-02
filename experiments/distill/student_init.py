@@ -80,6 +80,12 @@ def score_layers(model, tokenizer, texts: list[str], max_length: int = 128) -> l
     return scores
 
 
+def importance_indices(scores, keep: int) -> list[int]:
+    """Indices of the largest scores, returned in ascending order for slicing."""
+    ranked = sorted(range(len(scores)), key=lambda i: float(scores[i]), reverse=True)
+    return sorted(ranked[: max(1, min(keep, len(scores)))])
+
+
 def slice_tensor(t, target_dim: int, dim: int = 0):
     import torch
 
