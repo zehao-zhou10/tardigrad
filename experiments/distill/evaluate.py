@@ -75,6 +75,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--disable-thinking", action="store_true",
                     help="ask an OpenAI-compatible chat server to skip reasoning (Qwen3-style)")
     ap.add_argument("--trust-remote-code", action="store_true")
+    ap.add_argument("--test-time", choices=["majority", "best_of_n"], default=None,
+                    help="extra samples scored in their own column; greedy accuracy is unchanged")
+    ap.add_argument("--test-time-n", type=int, default=4)
+    ap.add_argument("--test-time-temperature", type=float, default=0.7)
     return ap.parse_args(argv)
 
 
@@ -211,11 +215,53 @@ def local_completer(args: argparse.Namespace):
                 outputs.append(tokenizer.decode(new_tokens, skip_special_tokens=True).strip())
         return outputs
 
+    def complete_samples(prompts: list[str], n: int, temperature: float) -> list[list[str]]:
+        """N sampled strings per prompt. Used only for the test-time column."""
+        import torch
+
+        sampled: list[list[str]] = []
+        for start in range(0, len(prompts), batch_size):
+            chunk = [render(prompt) for prompt in prompts[start : start + batch_size]]
+            encoded = tokenizer(
+                chunk, return_tensors="pt", padding=True, truncation=True, max_length=2048
+            ).to(device)
+            with torch.inference_mode():
+                generated = model.generate(
+                    **encoded,
+                    max_new_tokens=args.max_tokens,
+                    do_sample=temperature > 0,
+                    temperature=temperature if temperature > 0 else None,
+                    num_return_sequences=n,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+            width = int(encoded["input_ids"].shape[1])
+            flat = [
+                tokenizer.decode(row[width:], skip_special_tokens=True).strip()
+                for row in generated
+            ]
+            for offset in range(len(chunk)):
+                sampled.append(flat[offset * n : (offset + 1) * n])
+        return sampled
+
     def complete(prompt: str) -> str:
         return complete_batch([prompt])[0]
 
     complete.batch = complete_batch  # type: ignore[attr-defined]
+    complete.samples = complete_samples  # type: ignore[attr-defined]
     return complete
+
+
+def example_fields(item) -> tuple:
+    """Match fields for either an eval ``Item`` or a distill item."""
+    example = getattr(item, "example", None)
+    if example is not None:
+        return example.meta or {}, bool(example.expect_refusal), example.task, list(example.answers)
+    return (
+        getattr(item, "meta", None) or {},
+        bool(getattr(item, "expect_refusal", False)),
+        item.task,
+        list(item.answers),
+    )
 
 
 def evaluate_local_items(items, complete, batch_size: int):
@@ -265,6 +311,34 @@ def main(argv: list[str] | None = None) -> None:
         results = evaluate_items(items, complete)
     else:
         results = evaluate_local_items(items, complete, int(args.batch_size or 1))
+    test_time_accuracy = None
+    test_time_method = None
+    if getattr(args, "test_time", None) and not args.base_url and hasattr(complete, "samples"):
+        from tardigrad.eval import TASK_MATCH, score
+
+        from experiments.distill.test_time import best_of_n, majority_vote
+
+        groups = complete.samples(
+            [item.prompt for item in items],
+            max(1, int(args.test_time_n)),
+            float(args.test_time_temperature),
+        )
+        picked_correct = []
+        for item, preds in zip(items, groups):
+            meta, expect_refusal, task, answers = example_fields(item)
+            mode = (meta.get("match") if meta else None) or (
+                "refusal" if expect_refusal else TASK_MATCH.get(task, "contains")
+            )
+            grades = [bool(score(text, answers, mode)) for text in preds]
+            if args.test_time == "majority":
+                pick = majority_vote(preds)
+                picked_correct.append(bool(score(pick, answers, mode)))
+            else:
+                pick = best_of_n(preds, grades)
+                picked_correct.append(bool(score(pick, answers, mode)))
+        test_time_accuracy = sum(picked_correct) / len(picked_correct) if picked_correct else 0.0
+        test_time_method = args.test_time
+
     rows = aggregate(results)
     overall_correct = sum(result.correct for result in results)
     overall_n = len(results)
@@ -291,6 +365,8 @@ def main(argv: list[str] | None = None) -> None:
             "accuracy": overall_correct / overall_n if overall_n else 0.0,
             "ci_low": low,
             "ci_high": high,
+            "test_time_accuracy": test_time_accuracy,
+            "test_time_method": test_time_method,
         },
         "rows": rows,
         "context_utilization": context_utilization(rows),

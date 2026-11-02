@@ -68,7 +68,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--samples-per-prompt", type=int, default=1)
     ap.add_argument("--keep", choices=["first", "best", "all"], default="first", help="deprecated: use --selection")
     ap.add_argument("--scoring-method", choices=["verifier", "none"], default="verifier", help="how to determine valid responses")
-    ap.add_argument("--selection", choices=["first", "best", "all", "random"], default=None, help="selection strategy among valid responses")
+    ap.add_argument(
+        "--selection",
+        choices=["first", "best", "all", "random", "pairs"],
+        default=None,
+        help="selection strategy among valid responses; pairs keeps a graded chosen/rejected pair",
+    )
+    ap.add_argument("--student-model", default=None, help="local HF model used to sample incorrect rejected responses")
+    ap.add_argument(
+        "--data-op",
+        choices=["none", "rewrite", "textbook", "self_instruct", "difficulty", "curriculum", "star"],
+        default="none",
+        help="data recipe; graded rows are kept only when the grader accepts them",
+    )
+    ap.add_argument("--difficulty-keep", choices=["learnable", "hard", "easy"], default="learnable")
     ap.add_argument("--no-filter", action="store_true", help="deprecated alias for --scoring-method none")
     ap.add_argument("--prompts-only", action="store_true", help="write prompts and exit (no teacher calls)")
     ap.add_argument("--limit", type=int, default=0, help="stop after N prompts (0 = all)")
@@ -225,6 +238,31 @@ def main(argv: list[str] | None = None) -> None:
         scoring = "none"
 
     records: list[dict] = []
+    if args.data_op == "star":
+        if not args.student_model:
+            raise SystemExit("--data-op star needs --student-model")
+        from experiments.distill.train_extra import star_keep
+
+        graded = []
+        for item in items:
+            for text in _student_samples(args.student_model, item.prompt, args.samples_per_prompt, max(args.temperature, 0.7)):
+                graded.append(
+                    {
+                        "prompt": item.prompt,
+                        "response": text,
+                        "correct": score_response(item, text),
+                        "source": "student",
+                        "task": item.task,
+                        "answers": list(item.answers),
+                        "difficulty": item.difficulty,
+                        "variant": item.variant,
+                    }
+                )
+        records.extend(star_keep(graded))
+        items = []
+    elif args.data_op in ("rewrite", "textbook", "self_instruct", "difficulty"):
+        records.extend(_data_op_records(args, items, teacher))
+        items = []
     for i, item in enumerate(items, 1):
         if args.prompts_only:
             records.append(
@@ -259,6 +297,54 @@ def main(argv: list[str] | None = None) -> None:
             valids = samples[:]  # all are valid
         else:
             valids = [s for s in samples if s[2]]
+
+        if selection == "pairs":
+            graded = [
+                {
+                    "prompt": item.prompt,
+                    "response": response,
+                    "correct": correct,
+                    "source": args.source,
+                    "task": item.task,
+                    "answers": list(item.answers),
+                    "difficulty": item.difficulty,
+                }
+                for _sample, response, correct in samples
+            ]
+            graded.append(
+                {
+                    "prompt": item.prompt,
+                    "response": item.answers[0],
+                    "correct": True,
+                    "source": "answer",
+                    "task": item.task,
+                    "answers": list(item.answers),
+                    "difficulty": item.difficulty,
+                }
+            )
+            if args.student_model:
+                # Teacher temperature may be 0. Rejected samples still need variation.
+                student_temp = args.temperature if args.temperature and args.temperature > 0 else 0.8
+                for text in _student_samples(args.student_model, item.prompt, args.samples_per_prompt, student_temp):
+                    graded.append(
+                        {
+                            "prompt": item.prompt,
+                            "response": text,
+                            "correct": score_response(item, text),
+                            "source": "student",
+                            "task": item.task,
+                            "answers": list(item.answers),
+                            "difficulty": item.difficulty,
+                        }
+                    )
+            from experiments.distill.preferences import build_preference_pairs
+
+            for pair in build_preference_pairs(graded):
+                pair["response"] = pair["chosen"]
+                pair["correct"] = True
+                pair["source"] = args.source
+                records.append(pair)
+            continue
 
         if not valids:
             continue
@@ -296,11 +382,19 @@ def main(argv: list[str] | None = None) -> None:
         if i % 10 == 0 or i == len(items):
             print(f"{i}/{len(items)} prompts -> {len(records)} records", file=sys.stderr)
 
+    from experiments.distill.data_ops import curriculum_order
     from experiments.distill.readiness import filter_quality, prompt_diversity
+
+    if args.data_op == "curriculum":
+        records = curriculum_order(records)
 
     max_chars = int(getattr(args, "max_response_chars", 256) or 256)
     max_words = int(getattr(args, "max_response_words", 48) or 48)
     records, quality = filter_quality(records, max_chars=max_chars, max_words=max_words)
+    if args.data_op == "star" and not records:
+        raise SystemExit("star kept no correct student samples; not falling back to gold")
+    if selection == "pairs" and not records:
+        raise SystemExit("preference pairs were empty; no prompt had both a correct and an incorrect sample")
     diversity = prompt_diversity(records)
 
     with args.out.open("w", encoding="utf-8") as fh:
@@ -337,6 +431,139 @@ def main(argv: list[str] | None = None) -> None:
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"wrote {len(records)} records to {args.out}", file=sys.stderr)
     print(f"wrote {manifest_path}", file=sys.stderr)
+
+
+_STUDENT_CACHE: dict = {}
+
+
+def answer_line(text: str) -> str:
+    """First non-empty line. These prompts ask for one output line.
+
+    The base model often writes the answer, then another ``Input:`` block.
+    The grader scores the answer line. Later lines are not a second answer.
+    """
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _student_samples(model_name: str, prompt: str, n: int, temperature: float) -> list[str]:
+    """Sample a local student. Keep the first output line of each sample."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    cached = _STUDENT_CACHE.get(model_name)
+    if cached is None:
+        tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.bfloat16)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model.to(device)
+        model.eval()
+        cached = (model, tokenizer, device)
+        _STUDENT_CACHE[model_name] = cached
+    model, tokenizer, device = cached
+    encoded = tokenizer(prompt, return_tensors="pt").to(device)
+    texts = []
+    with torch.inference_mode():
+        generated = model.generate(
+            **encoded,
+            max_new_tokens=32,
+            do_sample=temperature > 0,
+            temperature=temperature if temperature > 0 else None,
+            num_return_sequences=max(1, n),
+            pad_token_id=tokenizer.pad_token_id,
+        )
+    prompt_width = int(encoded["input_ids"].shape[1])
+    for row in generated:
+        texts.append(answer_line(tokenizer.decode(row[prompt_width:], skip_special_tokens=True)))
+    return [text for text in texts if text]
+
+
+def _data_op_records(args, items, teacher) -> list[dict]:
+    """Teacher recipes. A row is kept only when the grader accepts the answer."""
+    from experiments.distill.data_ops import (
+        difficulty_filter,
+        parse_qa_block,
+        rewrite_prompt,
+        self_instruct_prompt,
+        textbook_prompt,
+    )
+
+    if teacher is None:
+        raise SystemExit(f"--data-op {args.data_op} needs --source teacher")
+    records = []
+    if args.data_op == "difficulty":
+        for item in items:
+            teacher_text = teacher.complete(item.prompt)
+            student_text = ""
+            if args.student_model:
+                sampled = _student_samples(args.student_model, item.prompt, 1, args.temperature)
+                student_text = sampled[0] if sampled else ""
+            row = {
+                "prompt": item.prompt,
+                "response": teacher_text,
+                "task": item.task,
+                "difficulty": item.difficulty,
+                "variant": item.variant,
+                "answers": list(item.answers),
+                "source": "teacher",
+                "teacher": args.model,
+                "teacher_correct": score_response(item, teacher_text),
+                "student_correct": score_response(item, student_text) if student_text else False,
+                "correct": score_response(item, teacher_text),
+                "data_op": "difficulty",
+            }
+            records.append(row)
+        return difficulty_filter(records, keep=args.difficulty_keep)
+    if args.data_op == "textbook":
+        task = items[0].task if items else "add"
+        text = teacher.complete(textbook_prompt(task, n=max(1, len(items))))
+        for row in parse_qa_block(text):
+            row.update({"task": task, "source": "teacher", "answers": [row["response"]], "correct": True, "data_op": "textbook"})
+            records.append(row)
+        return records
+    for item in items:
+        if args.data_op == "rewrite":
+            prompt = rewrite_prompt(item.prompt, item.answers[0])
+        else:
+            prompt = self_instruct_prompt(item.prompt, item.answers[0])
+        text = teacher.complete(prompt)
+        parsed = parse_qa_block(text)
+        candidates = parsed or [{"prompt": item.prompt, "response": text}]
+        for row in candidates:
+            answer = row["response"]
+            # Rewrites must still satisfy the original grader. Expanded prompts
+            # must carry an answer the block itself states; the original item
+            # grader is used when the prompt was not replaced.
+            if row["prompt"] == item.prompt:
+                ok = score_response(item, answer)
+                answers = list(item.answers)
+                prompt_out = item.prompt
+            else:
+                ok = bool(answer.strip())
+                answers = [answer]
+                prompt_out = row["prompt"]
+            if not ok:
+                continue
+            records.append(
+                {
+                    "prompt": prompt_out,
+                    "response": answer,
+                    "task": item.task,
+                    "difficulty": item.difficulty,
+                    "variant": item.variant,
+                    "answers": answers,
+                    "correct": True,
+                    "source": "teacher",
+                    "teacher": args.model,
+                    "data_op": args.data_op,
+                }
+            )
+    return records
 
 
 def compute_teacher_logprobs(teacher, prompts, tokenizer=None, top_k=0, temperature=1.0):

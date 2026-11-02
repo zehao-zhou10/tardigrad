@@ -5,7 +5,11 @@ Supports multiple objectives as independent factor:
 - sft: standard causal LM (default)
 - logit_kd: KL distillation (same-tokenizer HF teacher preferred; cross-tokenizer limited)
 - on_policy: student samples + teacher scoring + reverse KL / JSD
-- dpo: (optional) on pairs
+- dpo, kto: TRL trainers on graded pairs
+- orpo, simpo: pair losses (TRL 1.16 has no ORPO or SimPO trainer)
+- grpo: TRL GRPO with the existing grader as the reward
+- reverse_kl, skew_kl, seq_kd, hidden_kd: same-tokenizer teacher losses
+- ppo: not available in this TRL build
 
 See screen grid for combinatorial use with generation factors.
 Heavy imports (torch etc.) are lazy.
@@ -126,6 +130,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--lr-scheduler", default="cosine", choices=["cosine", "linear", "constant"])
     ap.add_argument("--weight-decay", type=float, default=0.0)
     ap.add_argument("--epochs", type=float, default=1.0)
     ap.add_argument("--max-steps", type=int, default=0)
@@ -146,7 +151,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--lora-alpha", type=int, default=32)
     ap.add_argument("--lora-dropout", type=float, default=0.05)
     ap.add_argument("--lora-target-modules", default="all-linear")
-    ap.add_argument("--objective", choices=["sft", "logit_kd", "on_policy", "dpo"], default="sft")
+    ap.add_argument(
+        "--objective",
+        choices=[
+            "sft", "logit_kd", "on_policy", "dpo", "kto", "orpo", "simpo", "grpo",
+            "reverse_kl", "skew_kl", "seq_kd", "hidden_kd",
+        ],
+        default="sft",
+    )
     # For logit_kd
     ap.add_argument("--kd-teacher-model", default=None, help="same-tokenizer HF teacher for full KD (e.g. HuggingFaceTB/SmolLM2-360M)")
     ap.add_argument("--kd-alpha", type=float, default=0.5, help="mix: alpha*CE + (1-alpha)*KD")
@@ -157,6 +169,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--on-policy-beta", type=float, default=0.5, help="for JSD or reverse KL weighting")
     # For dpo (optional)
     ap.add_argument("--dpo-beta", type=float, default=0.1)
+    ap.add_argument("--simpo-beta", type=float, default=2.0)
+    ap.add_argument("--simpo-gamma", type=float, default=1.0)
+    ap.add_argument("--orpo-beta", type=float, default=0.1)
+    ap.add_argument("--skew", type=float, default=0.1, help="DistiLLM skew toward the student")
+    ap.add_argument("--grpo-generations", type=int, default=4)
+    ap.add_argument("--grpo-max-tokens", type=int, default=32)
     ap.add_argument("--teacher-gen-tokens", type=int, default=0)
     return ap.parse_args(argv)
 
@@ -177,8 +195,10 @@ def load_records(path: Path, limit: int = 0) -> list[dict]:
     for r in records:
         if "prompt" not in r:
             raise SystemExit(f"record missing prompt: {r}")
-        if not ("response" in r or ("chosen" in r and "rejected" in r)):
-            raise SystemExit(f"record must have response or (chosen+rejected): {r}")
+        has_pair = "chosen" in r and "rejected" in r
+        has_answers = bool(r.get("answers"))
+        if not ("response" in r or has_pair or has_answers):
+            raise SystemExit(f"record must have response, answers, or chosen+rejected: {r}")
     return records
 
 
@@ -362,7 +382,8 @@ def main(argv: list[str] | None = None) -> None:
         model = model.to(device)
 
     dataset = None
-    if objective != "dpo":
+    pair_objectives = {"dpo", "kto", "orpo", "simpo"}
+    if objective not in pair_objectives and objective != "grpo":
         dataset = TextDataset(records, tokenizer, args.format, args.max_seq_length)
         if not len(dataset):
             raise SystemExit("no usable records after tokenization")
@@ -392,7 +413,7 @@ def main(argv: list[str] | None = None) -> None:
         num_train_epochs=num_epochs,
         max_steps=max_steps if max_steps > 0 else -1,
         warmup_ratio=args.warmup_ratio,
-        lr_scheduler_type="cosine",
+        lr_scheduler_type=args.lr_scheduler,
         logging_steps=args.logging_steps,
         save_strategy="steps",
         save_steps=args.save_steps,
@@ -633,7 +654,7 @@ def main(argv: list[str] | None = None) -> None:
                 num_train_epochs=num_epochs,
                 max_steps=max_steps if max_steps > 0 else -1,
                 warmup_ratio=args.warmup_ratio,
-                lr_scheduler_type="cosine",
+                lr_scheduler_type=args.lr_scheduler,
                 logging_steps=args.logging_steps,
                 save_strategy="steps",
                 save_steps=args.save_steps,
@@ -657,8 +678,199 @@ def main(argv: list[str] | None = None) -> None:
             )
         except Exception as exc:
             raise SystemExit(f"DPO training failed ({exc}). It is not replaced with SFT.") from exc
+    elif objective in ("orpo", "simpo"):
+        from torch.utils.data import Dataset as TorchDataset
+
+        from experiments.distill.train_extra import PairTrainer
+
+        beta = args.simpo_beta if objective == "simpo" else args.orpo_beta
+        gamma = args.simpo_gamma
+        rows = PairTrainer.dataset(records, tokenizer, args.max_seq_length)
+        if not rows:
+            raise SystemExit(f"{objective} needs prompt+chosen+rejected rows from graded pairs")
+
+        class _Rows(TorchDataset):
+            def __len__(self):
+                return len(rows)
+
+            def __getitem__(self, index):
+                return rows[index]
+
+        pad_id = tokenizer.pad_token_id
+        training_args.remove_unused_columns = False
+        trainer_cls = PairTrainer.make(Trainer, objective, beta=beta, gamma=gamma)
+        trainer = trainer_cls(
+            model=model,
+            args=training_args,
+            train_dataset=_Rows(),
+            data_collator=PairTrainer.collator(pad_id),
+            tokenizer=tokenizer,
+        )
+        trainer.pad_id = pad_id
+    elif objective == "kto":
+        from datasets import Dataset
+        from trl import KTOConfig, KTOTrainer
+
+        from experiments.distill.preferences import kto_rows_from_pairs
+
+        if records and "completion" in records[0] and "label" in records[0]:
+            kto_rows = records
+        else:
+            kto_rows = kto_rows_from_pairs(records)
+        if not kto_rows:
+            raise SystemExit("kto needs graded pairs or prompt+completion+label rows")
+        kto_config = KTOConfig(
+            output_dir=str(args.output_dir),
+            per_device_train_batch_size=args.batch_size,
+            gradient_accumulation_steps=args.grad_accum,
+            learning_rate=args.lr,
+            max_steps=max_steps if max_steps > 0 else -1,
+            warmup_ratio=args.warmup_ratio,
+            lr_scheduler_type=args.lr_scheduler,
+            logging_steps=args.logging_steps,
+            save_steps=args.save_steps,
+            bf16=use_bf16,
+            fp16=use_fp16,
+            gradient_checkpointing=args.gradient_checkpointing,
+            seed=args.seed,
+            beta=args.dpo_beta,
+            report_to=[],
+        )
+        trainer = KTOTrainer(
+            model=model,
+            args=kto_config,
+            train_dataset=Dataset.from_list(
+                [{"prompt": r["prompt"], "completion": r["completion"], "label": bool(r["label"])} for r in kto_rows]
+            ),
+            processing_class=tokenizer,
+        )
+    elif objective == "grpo":
+        from datasets import Dataset
+        from trl import GRPOConfig, GRPOTrainer
+
+        from experiments.distill.train_extra import grpo_reward
+
+        prompts = []
+        for record in records:
+            answers = record.get("answers") or ([record["response"]] if record.get("response") else [])
+            if not answers:
+                continue
+            prompts.append(
+                {
+                    "prompt": str(record["prompt"]),
+                    "answers": [str(a) for a in answers],
+                    "task": str(record.get("task") or ""),
+                }
+            )
+        if not prompts:
+            raise SystemExit("grpo needs prompts with answers from the train split")
+        grpo_config = GRPOConfig(
+            output_dir=str(args.output_dir),
+            per_device_train_batch_size=args.batch_size,
+            gradient_accumulation_steps=args.grad_accum,
+            learning_rate=args.lr,
+            max_steps=max_steps if max_steps > 0 else -1,
+            warmup_ratio=args.warmup_ratio,
+            lr_scheduler_type=args.lr_scheduler,
+            logging_steps=args.logging_steps,
+            save_steps=args.save_steps,
+            bf16=use_bf16,
+            fp16=use_fp16,
+            gradient_checkpointing=args.gradient_checkpointing,
+            seed=args.seed,
+            num_generations=max(2, int(args.grpo_generations)),
+            max_completion_length=int(args.grpo_max_tokens),
+            temperature=0.7,
+            beta=args.dpo_beta,
+            use_vllm=False,
+            report_to=[],
+        )
+        trainer = GRPOTrainer(
+            model=model,
+            reward_funcs=grpo_reward,
+            args=grpo_config,
+            train_dataset=Dataset.from_list(prompts),
+            processing_class=tokenizer,
+        )
+    elif objective in ("reverse_kl", "skew_kl", "seq_kd", "hidden_kd"):
+        torch = _lazy_torch()
+        kd_teacher_name = args.kd_teacher_model
+        if not kd_teacher_name:
+            raise SystemExit(f"{objective} needs --kd-teacher-model with the same tokenizer as the student")
+        teacher_model = AutoModelForCausalLM.from_pretrained(
+            kd_teacher_name, torch_dtype=dtype, trust_remote_code=args.trust_remote_code
+        )
+        teacher_model.eval()
+        for param in teacher_model.parameters():
+            param.requires_grad = False
+        if device == "cuda":
+            teacher_model = teacher_model.to(device)
+        want_attn = objective == "hidden_kd"
+        projection = None
+        if objective == "hidden_kd":
+            s_width = int(model.config.hidden_size)
+            t_width = int(teacher_model.config.hidden_size)
+            if s_width != t_width:
+                projection = torch.nn.Linear(s_width, t_width, bias=False)
+                if device == "cuda":
+                    projection = projection.to(device)
+                model.add_module("distill_proj", projection)
+                # Linear.weight is [teacher, student]. The match multiplies [..., student] @ [student, teacher].
+                projection = model.distill_proj.weight.t()
+
+        class VariantTrainer(Trainer):
+            def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+                torch = _lazy_torch()
+                from experiments.distill.train_extra import hidden_kd_loss, kd_variant_loss
+
+                device = next(model.parameters()).device
+                for key, value in list(inputs.items()):
+                    if torch.is_tensor(value):
+                        inputs[key] = value.to(device)
+                labels = inputs.get("labels")
+                prompt_lens = inputs.get("prompt_lens")
+                model_inputs = {k: v for k, v in inputs.items() if k in ("input_ids", "attention_mask")}
+                try:
+                    outputs = model(**model_inputs, output_hidden_states=want_attn, output_attentions=want_attn)
+                    with torch.no_grad():
+                        teacher_out = teacher_model(
+                            **model_inputs, output_hidden_states=want_attn, output_attentions=want_attn
+                        )
+                except Exception:
+                    outputs = model(**model_inputs, output_hidden_states=want_attn, output_attentions=False)
+                    with torch.no_grad():
+                        teacher_out = teacher_model(
+                            **model_inputs, output_hidden_states=want_attn, output_attentions=False
+                        )
+                if objective == "hidden_kd":
+                    weight = model.distill_proj.weight.t() if hasattr(model, "distill_proj") else None
+                    loss, _used_attn = hidden_kd_loss(
+                        outputs, teacher_out, labels, prompt_lens, weight, alpha=args.kd_alpha
+                    )
+                else:
+                    loss = kd_variant_loss(
+                        objective,
+                        outputs.logits,
+                        teacher_out.logits,
+                        labels,
+                        prompt_lens,
+                        alpha=args.kd_alpha,
+                        skew=args.skew,
+                    )
+                return (loss, outputs) if return_outputs else loss
+
+        trainer = VariantTrainer(
+            model=model,
+            args=training_args,
+            train_dataset=dataset,
+            data_collator=collator,
+            tokenizer=tokenizer,
+        )
     else:
-        trainer = Trainer(model=model, args=training_args, train_dataset=dataset, data_collator=collator, tokenizer=tokenizer)
+        raise SystemExit(
+            f"objective {objective} is not implemented. "
+            "PPO is not in the installed TRL; use grpo for verifiable rewards."
+        )
 
     if args.resume:
         # The image keeps torch 2.5.1 (CUDA base). transformers 4.57 blocks
@@ -674,6 +886,14 @@ def main(argv: list[str] | None = None) -> None:
     non_pad = 0
     if dataset is not None and len(dataset):
         mean_len = sum(len(row["input_ids"]) for row in dataset.rows) / len(dataset.rows)
+        non_pad = int(round(steps_done * args.batch_size * args.grad_accum * mean_len))
+    elif records and steps_done:
+        # Pair and GRPO rows have no TextDataset. Count response tokens we can see.
+        lengths = []
+        for record in records:
+            text = str(record.get("response") or record.get("chosen") or "")
+            lengths.append(max(1, len(text.split())))
+        mean_len = sum(lengths) / len(lengths)
         non_pad = int(round(steps_done * args.batch_size * args.grad_accum * mean_len))
     gpu_seconds = wall if torch.cuda.is_available() else 0.0
     kd_params = 0

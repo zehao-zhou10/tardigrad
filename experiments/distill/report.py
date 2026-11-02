@@ -78,6 +78,8 @@ def load_run(eval_path: Path) -> dict | None:
         "train_flops": meta.get("train_flops_total", meta.get("train_flops", 0)),
         "eval_gpu_seconds": meta.get("eval_gpu_seconds", 0),
         "selection_score": meta.get("selection_score", float(overall.get("accuracy", 0.0))),
+        "test_time_accuracy": overall.get("test_time_accuracy"),
+        "test_time_method": overall.get("test_time_method") or "",
         "benchmark_macro": meta.get("benchmark_macro", 0.0),
         "benchmark_note": meta.get("benchmark_note", ""),
         "student_params": meta.get("student_params"),
@@ -144,6 +146,10 @@ def aggregate_runs(runs: list[dict]) -> list[dict]:
                 "train_flops_mean": mean([float(item.get("train_flops") or 0) for item in items]),
                 "eval_gpu_seconds_mean": mean([float(item.get("eval_gpu_seconds") or 0) for item in items]),
                 "benchmark_macro_mean": mean([float(item.get("benchmark_macro") or 0) for item in items]),
+                "test_time_mean": mean(
+                    [float(item["test_time_accuracy"]) for item in items if item.get("test_time_accuracy") is not None]
+                ) if any(item.get("test_time_accuracy") is not None for item in items) else None,
+                "test_time_method": next((item.get("test_time_method") for item in items if item.get("test_time_method")), ""),
                 "split": items[0].get("split") or "",
                 "baseline": any(item.get("baseline") for item in items),
             }
@@ -214,17 +220,19 @@ def comparisons(runs: list[dict], n_boot: int = 2000) -> list[dict]:
 
 def render_markdown(rows: list[dict], paired: list[dict] | None = None) -> str:
     header = (
-        "| method | budget | seeds | selection | accuracy | 95% CI | train tokens | train FLOPs | steps | eval GPU s | warnings |"
+        "| method | budget | seeds | selection | accuracy | test-time | 95% CI | train tokens | train FLOPs | steps | eval GPU s | warnings |"
     )
     lines = [
         header,
-        "|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|",
+        "|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---|",
     ]
     for row in rows:
         seed_ci = f"[{row.get('ci_low', 0):.3f}, {row.get('ci_high', 0):.3f}]"
+        tt = row.get("test_time_mean")
+        tt_cell = f"{tt:.3f}" if isinstance(tt, float) else ""
         lines.append(
             f"| {row['method']} | {row['budget']} | {row['seeds']} | "
-            f"{row.get('selection_mean', row['accuracy_mean']):.3f} | {row['accuracy_mean']:.3f} | {seed_ci} | "
+            f"{row.get('selection_mean', row['accuracy_mean']):.3f} | {row['accuracy_mean']:.3f} | {tt_cell} | {seed_ci} | "
             f"{row['train_tokens_mean']:.0f} | {row.get('train_flops_mean', 0):.3g} | "
             f"{row.get('optimizer_steps_mean', 0):.0f} | {row.get('eval_gpu_seconds_mean', 0):.1f} | "
             f"{row.get('ci_warnings', '')} |"
