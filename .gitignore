@@ -20,4 +20,5 @@ experiments/distill/data/
 experiments/distill/cache/
 experiments/distill/runs/
 experiments/distill/results/
+experiments/distill/final_eval/
 .DS_Store

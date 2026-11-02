@@ -389,6 +389,24 @@ End-to-end smoke (about 15–30 minutes on one GPU). It generates teacher data w
 scripts/run_e2e_smoke.sh
 ```
 
+## Final evaluation
+
+`scripts/final_eval.sh` is a one-time comparison for a finalist checkpoint. It runs Hugging Face lighteval 0.11.0 in a side virtualenv (`/work/.venv-lighteval` on the distill volume). It does not change the distill image.
+
+Screen configs and `screen.py` must not call it. `screen.py` sets `TARDIGRAD_DISTILL_SCREEN=1`. The final-eval entry point exits when that variable is set.
+
+The suite matches the SmolLM2-135M-Instruct card: MMLU cloze, ARC-Easy, ARC-Challenge, HellaSwag, PIQA, Winogrande, OpenBookQA, CommonsenseQA, GSM8K (5-shot), and IFEval. MT-Bench is omitted. It needs an LLM judge. Every model uses the same prompts, the same few-shot counts, and the chat template. The SmolLM2-135M base card did not use the chat template. Those card numbers are a setup check only.
+
+```bash
+scripts/final_eval.sh \
+  --run finalist \
+  --model instruct=HuggingFaceTB/SmolLM2-135M-Instruct \
+  --model base=HuggingFaceTB/SmolLM2-135M \
+  --model tardigrad/seed-0=experiments/distill/runs/finalist/seed-0
+```
+
+A smoke run adds `--limit 20` and `--skip-decontam`. Reports land in `experiments/distill/final_eval/<run>/` (gitignored).
+
 ## Layout
 
 ```text
@@ -398,6 +416,8 @@ experiments/distill/
   train.py              LoRA/full SFT student training
   evaluate.py           local HF or OpenAI-compatible evaluation
   screen.py             config-driven method x budget x seed runner
+  final_eval.py         one-time lighteval comparison for finalists
+  smollm_tasks.py       SmolLM2 prompt and metric definitions for final_eval
   readiness.py          quality, decontamination, tune, resume, scaling
   report.py             seed aggregation and Pareto table
   configs/              screen definitions

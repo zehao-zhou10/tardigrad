@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -777,6 +778,8 @@ def data_manifest(path: Path) -> dict:
 
 
 def main(argv: list[str] | None = None) -> None:
+    # This runner is a distill screen. It must not start the one-time finalist benchmark.
+    os.environ["TARDIGRAD_DISTILL_SCREEN"] = "1"
     args = parse_args(argv)
     config = yaml.safe_load(args.config.read_text())
     name = str(config.get("name") or args.config.stem)
