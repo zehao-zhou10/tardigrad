@@ -15,12 +15,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Keep torch pinned to the CUDA runtime in the base image.  A loose
 # transformers/peft resolution can otherwise pull a newer torch + CUDA build.
-RUN printf 'torch==2.5.1\ntorchvision==0.20.1\ntorchaudio==2.5.1\ntransformers<5\n' \
-      > /tmp/constraints.txt
+COPY docker/constraints.distill.txt /tmp/constraints.txt
 
 RUN pip install --upgrade pip && \
     pip install -c /tmp/constraints.txt \
-      transformers peft accelerate safetensors pyyaml sentencepiece gguf pytest trl lm-eval
+      transformers peft accelerate safetensors pyyaml sentencepiece gguf pytest trl lm-eval datasets
 
 # IFEval (lm-eval) imports langdetect + immutabledict and needs NLTK punkt.
 RUN pip install -c /tmp/constraints.txt langdetect immutabledict && \

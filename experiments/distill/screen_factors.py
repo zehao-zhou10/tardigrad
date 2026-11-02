@@ -214,6 +214,8 @@ def run_branch_train_merge_method(
         merge_meta={"strategy": merge_cfg.get("strategy", "ties"), "sources": [str(c) for c in ckpts]},
         reference_method=str(method.get("reference_method", "")),
     )
+    from experiments.distill.readiness import file_sha256, git_hash
+
     meta.update(
         {
             "method": method["name"],
@@ -222,6 +224,8 @@ def run_branch_train_merge_method(
             "train_tokens": sum(branch_budgets.values()),
             "optimizer_steps": (per_steps or max_steps) * len(branches),
             "split": "selection" if split_name in ("selection", "test") else "",
+            "git_hash": git_hash(),
+            "data_sha256": file_sha256(train_data) if train_data.exists() else "",
         }
     )
     (run_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")

@@ -414,3 +414,124 @@ def test_screen_factors_smoke_dry_run():
     # dry-run should not raise
     main(argv)
 
+
+def test_quality_filter_and_pass_rates():
+    from experiments.distill.readiness import filter_quality, grade_records
+
+    rows = [
+        {"response": "4", "correct": True},
+        {"response": "wrong", "correct": False},
+        {"response": " ".join(["word"] * 50), "correct": True},
+    ]
+    kept, stats = filter_quality(rows, max_chars=32, max_words=8)
+    assert len(kept) == 1
+    assert stats["n"] == 3
+    assert stats["n_correct"] == 2
+    assert stats["dropped"] == 2
+    assert stats["pass_rate"] < 0.5
+    assert grade_records(kept)["pass_rate"] == 1.0
+
+
+def test_ngram_overlap_drops_shared_span(tmp_path: Path):
+    from experiments.distill.readiness import filter_overlap_file, overlap_stats
+
+    src = tmp_path / "train.jsonl"
+    prompt = "alpha bravo charlie delta echo foxtrot golf hotel"
+    src.write_text(
+        json.dumps({"prompt": prompt, "response": "1"}) + "\n"
+        + json.dumps({"prompt": "one two three", "response": "2"}) + "\n"
+    )
+    stats = filter_overlap_file(src, tmp_path / "out.jsonl", [prompt], n=4)
+    assert stats["exact_overlap"] == 1
+    assert stats["dropped"] == 1
+    assert "one two three" in (tmp_path / "out.jsonl").read_text()
+    partial = "alpha bravo charlie delta echo foxtrot extra words here now"
+    again = overlap_stats([partial], [prompt], n=4)
+    assert again["ngram_overlap"] == 1
+    assert again["exact_overlap"] == 0
+
+
+def test_shared_fewshot_prefix_is_not_query_overlap():
+    from experiments.distill.readiness import contaminated_indexes, overlap_stats
+
+    train = (
+        "Copy the input sequence.\n\n"
+        "Input: blim kivo\nOutput: blim kivo\n\n"
+        "Input: sarn rusk\nOutput:\n"
+    )
+    forbidden = (
+        "Copy the input sequence.\n\n"
+        "Input: blim kivo\nOutput: blim kivo\n\n"
+        "Input: other token\nOutput:\n"
+    )
+    assert contaminated_indexes([train], [forbidden], n=8) == set()
+    stats = overlap_stats([train], [forbidden], n=8)
+    assert stats["exact_overlap"] == 0
+    assert stats["ngram_overlap"] == 0
+    assert stats["ngram_overlap_full"] >= 1
+
+
+def test_tune_grid_respects_cap_and_tie_break():
+    from experiments.distill.readiness import choose_tune, tune_grid
+
+    grid = tune_grid([1e-4, 2e-4], [2, 100], token_cap=500, tokens_per_step=100)
+    assert {row["max_steps"] for row in grid} == {2}
+    assert len(grid) == 2
+    choice = choose_tune([
+        {"lr": 2e-4, "max_steps": 4, "score": 0.5},
+        {"lr": 1e-4, "max_steps": 2, "score": 0.5},
+    ])
+    assert choice is not None
+    assert choice["max_steps"] == 2
+    assert choice["lr"] == 1e-4
+
+
+def test_scaling_check_flags_flat_and_regression():
+    from experiments.distill.readiness import scaling_check, summarize_scaling
+
+    assert scaling_check(0.0, 0.0)["ok"] is False
+    assert scaling_check(0.4, 0.2)["ok"] is False
+    assert scaling_check(0.2, 0.4)["ok"] is True
+    report = summarize_scaling([
+        {"method": "gt", "max_steps": 2, "accuracy": 0.0},
+        {"method": "gt", "max_steps": 4, "accuracy": 0.0},
+    ])
+    assert report["gt"]["compared"] is True
+    assert report["gt"]["ok"] is False
+
+
+def test_resume_predicate_and_resolved_config(tmp_path: Path):
+    from experiments.distill.readiness import latest_checkpoint, should_resume, write_resolved
+
+    train = tmp_path / "train"
+    (train / "checkpoint-2").mkdir(parents=True)
+    assert should_resume(train, train / "merged") is True
+    (train / "merged").mkdir()
+    assert should_resume(train, train / "merged") is False
+    assert latest_checkpoint(train) is not None
+    assert latest_checkpoint(train).name == "checkpoint-2"
+    payload = write_resolved(tmp_path / "run", {"base_model": "x", "model_revision": "abc"})
+    assert payload["git_hash"]
+    assert payload["model_revision"] == "abc"
+    assert (tmp_path / "run" / "resolved.json").exists()
+
+
+def test_benchmark_prompts_report_missing_cache(tmp_path: Path):
+    from experiments.distill.readiness import load_benchmark_prompts
+
+    prompts, note = load_benchmark_prompts(
+        tmp_path / "missing.jsonl", download=False, limit=2, tasks=["gsm8k"]
+    )
+    assert prompts == []
+    assert note["benchmarks_unavailable"] is True
+
+
+def test_readiness_smoke_dry_run(tmp_path: Path):
+    from experiments.distill.screen import main
+
+    main([
+        "--config", "experiments/distill/configs/screen-readiness-smoke.yaml",
+        "--dry-run",
+        "--out-dir", str(tmp_path / "runs"),
+    ])
+

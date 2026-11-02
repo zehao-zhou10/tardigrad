@@ -30,6 +30,18 @@ from pathlib import Path
 
 import yaml
 
+from experiments.distill.readiness import (
+    apply_quality_file,
+    choose_tune,
+    file_sha256,
+    filter_overlap_file,
+    git_hash,
+    load_benchmark_prompts,
+    should_resume,
+    summarize_scaling,
+    tune_grid,
+    write_resolved,
+)
 from experiments.distill.stats import apply_compute_cap
 from experiments.distill.screen_factors import (
     run_branch_train_merge_method,
@@ -327,7 +339,7 @@ def _rank_methods(out_dir: Path) -> list[str]:
     """Rank trained methods by mean selection score (benchmarks + procedural)."""
     scores: dict[str, list[float]] = {}
     for eval_path in out_dir.rglob("eval.json"):
-        if "_baselines" in eval_path.parts or "test" in eval_path.parts:
+        if "_baselines" in eval_path.parts or "test" in eval_path.parts or "tune" in eval_path.parts:
             continue
         meta_path = eval_path.parent / "meta.json"
         method = eval_path.parent.parent.name
@@ -443,6 +455,19 @@ def eval_command(
     return cmd
 
 
+def _read_accuracy(path: Path) -> float:
+    if not path.exists():
+        return 0.0
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return 0.0
+    overall = payload.get("overall") or {}
+    if "accuracy" in overall:
+        return float(overall["accuracy"])
+    return float(payload.get("accuracy") or 0.0)
+
+
 def data_manifest(path: Path) -> dict:
     manifest = path.with_suffix(".manifest.json")
     if not manifest.exists():
@@ -459,6 +484,8 @@ def main(argv: list[str] | None = None) -> None:
     name = str(config.get("name") or args.config.stem)
     out_dir = args.out_dir or Path("experiments/distill/runs") / name
     out_dir.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        write_resolved(out_dir, config, extra={"screen": name})
 
     seeds = list(config.get("seeds") or [0])
     if args.seeds:
@@ -512,6 +539,18 @@ def main(argv: list[str] | None = None) -> None:
                 "tasks": list(eval_tasks),
                 "shots": eval_shots,
             }, indent=2) + "\n")
+
+    de_cfg = config.get("decontaminate") or {}
+    bench_prompts, bench_note = load_benchmark_prompts(
+        Path(data_cfg.get("cache_dir", "experiments/distill/cache")) / "benchmarks.jsonl",
+        download=bool(de_cfg.get("download_benchmarks", False)) and not args.dry_run,
+        limit=int(de_cfg.get("benchmark_limit", 200)),
+        tasks=list(de_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"]),
+    )
+    if bench_note.get("benchmarks_unavailable"):
+        print(f"benchmark decontamination unavailable: {bench_note.get('reason', bench_note)}")
+    overlap_rows: list[dict] = []
+    scaling_rows: list[dict] = []
 
     common_generate = [
         "--tasks", ",".join(data_cfg.get("tasks") or []),
@@ -602,6 +641,11 @@ def main(argv: list[str] | None = None) -> None:
                         cmd += ["--api-key", str(teacher_cfg["api_key"])]
                     if teacher_cfg.get("disable_thinking", True):
                         cmd.append("--disable-thinking")
+                    quality_cfg = config.get("quality") or {}
+                    cmd += [
+                        "--max-response-chars", str(quality_cfg.get("max_response_chars", 256)),
+                        "--max-response-words", str(quality_cfg.get("max_response_words", 48)),
+                    ]
                 if method.get("no_filter"):
                     cmd.append("--no-filter")
                 run(cmd, out_dir / "_data" / f"{method_name}-seed{seed}.log", args.dry_run)
@@ -614,9 +658,44 @@ def main(argv: list[str] | None = None) -> None:
                 if dropped["dropped"]:
                     print(f"contamination: dropped {dropped['dropped']} training rows from {data_path.name}")
             train_data = clean_path if clean_path.exists() else data_path
+            ngram_n = int(de_cfg.get("ngram", 8))
+            forbidden_texts = [item.prompt for item in (selection_items + test_items)]
+            forbidden_texts.extend(bench_prompts)
+            if de_cfg.get("extra_prompts"):
+                forbidden_texts.extend(str(p) for p in de_cfg["extra_prompts"])
+            overlap_path = data_path.with_suffix(".overlap.jsonl")
+            overlap = {"dropped": 0, "exact_overlap": 0, "ngram_overlap": 0, "kept": 0, "ngram": ngram_n}
+            if train_data.exists() and not args.dry_run and forbidden_texts:
+                overlap = filter_overlap_file(train_data, overlap_path, forbidden_texts, n=ngram_n)
+                overlap_rows.append({"method": method_name, "seed": seed, **overlap})
+                if overlap.get("dropped"):
+                    print(
+                        f"ngram/exact overlap: dropped {overlap['dropped']} "
+                        f"(exact={overlap.get('exact_overlap', 0)} ngram={overlap.get('ngram_overlap', 0)}) "
+                        f"from {train_data.name}"
+                    )
+                    train_data = overlap_path
+            quality_cfg = config.get("quality") or {}
+            q_chars = int(quality_cfg.get("max_response_chars", 256))
+            q_words = int(quality_cfg.get("max_response_words", 48))
+            quality_stats: dict = {}
+            if train_data.exists() and not args.dry_run:
+                quality_path = data_path.with_suffix(".quality.jsonl")
+                quality_stats = apply_quality_file(train_data, quality_path, max_chars=q_chars, max_words=q_words)
+                if quality_stats.get("dropped"):
+                    print(
+                        f"quality: kept {quality_stats.get('n_kept', 0)}/{quality_stats.get('n', 0)} "
+                        f"pass_rate={quality_stats.get('pass_rate', 0):.3f} from {train_data.name}"
+                    )
+                    train_data = quality_path
             teacher_tokens = teacher_token_estimate(data_path)
+            tune_choice: dict = {"lr": None, "max_steps": None, "train_dir": None}
 
-            def build_train_cmd(*, student_path: str, data: Path, train_dir: Path, max_tokens: int, max_steps: int):
+            def build_train_cmd(*, student_path: str, data: Path, train_dir: Path, max_tokens: int, max_steps: int, lr: float | None = None):
+                use_lr = lr if lr is not None else tune_choice["lr"]
+                if use_lr is None:
+                    use_lr = method.get("lr", train_cfg.get("lr", 2e-4))
+                finished_name = "final" if train_cfg.get("full_finetune") else "merged"
                 cmd = [
                     sys.executable, "-m", "experiments.distill.train",
                     "--base-model", str(student_path),
@@ -626,7 +705,7 @@ def main(argv: list[str] | None = None) -> None:
                     "--max-steps", str(max_steps),
                     "--batch-size", str(train_cfg.get("batch_size", 4)),
                     "--grad-accum", str(train_cfg.get("grad_accum", 4)),
-                    "--lr", str(method.get("lr", train_cfg.get("lr", 2e-4))),
+                    "--lr", str(use_lr),
                     "--max-seq-length", str(train_cfg.get("max_seq_length", 1024)),
                     "--logging-steps", str(train_cfg.get("logging_steps", 10)),
                     "--save-steps", str(train_cfg.get("save_steps", 100)),
@@ -634,6 +713,8 @@ def main(argv: list[str] | None = None) -> None:
                     "--objective", str(method.get("objective", "sft")),
                     "--teacher-gen-tokens", str(teacher_tokens),
                 ]
+                if should_resume(train_dir, train_dir / finished_name):
+                    cmd.append("--resume")
                 if train_cfg.get("limit"):
                     cmd += ["--limit", str(train_cfg["limit"])]
                 if train_cfg.get("gradient_checkpointing"):
@@ -655,6 +736,77 @@ def main(argv: list[str] | None = None) -> None:
                     if val is not None:
                         cmd += [flag, str(val)]
                 return cmd
+
+            tune_cfg = config.get("tune") or {}
+            if tune_cfg:
+                tokens_per_step = (
+                    int(train_cfg.get("batch_size", 4))
+                    * int(train_cfg.get("grad_accum", 4))
+                    * int(train_cfg.get("max_seq_length", 1024))
+                )
+                cap_value = int(token_cap) if token_cap else None
+                grid = tune_grid(
+                    list(tune_cfg.get("lrs") or []),
+                    list(tune_cfg.get("steps") or []),
+                    cap_value,
+                    tokens_per_step,
+                )
+                tune_results: list[dict] = []
+                tune_root = out_dir / method_name / "tune" / f"seed-{seed}"
+                finished_name = "final" if train_cfg.get("full_finetune") else "merged"
+                for cand in grid:
+                    tag = f"lr-{cand['lr']}-s{cand['max_steps']}"
+                    cand_dir = tune_root / tag
+                    cand_train = cand_dir / "train"
+                    cand_model = cand_train / finished_name
+                    cand_eval = cand_dir / "eval.json"
+                    if not args.skip_train and (args.dry_run or not cand_model.exists()):
+                        cmd = build_train_cmd(
+                            student_path=active_student,
+                            data=train_data,
+                            train_dir=cand_train,
+                            max_tokens=int(cand["max_tokens"]),
+                            max_steps=int(cand["max_steps"]),
+                            lr=float(cand["lr"]),
+                        )
+                        run(cmd, cand_dir / "train.log", args.dry_run)
+                    score = None
+                    if not args.dry_run and not args.skip_eval and cand_model.exists() and split_name in ("selection", "test"):
+                        run(
+                            eval_command(
+                                out=cand_eval,
+                                eval_cfg=eval_cfg,
+                                data_cfg=data_cfg,
+                                split="selection",
+                                model=str(cand_model),
+                                limit=args.limit,
+                            ),
+                            cand_dir / "eval.log",
+                            False,
+                        )
+                        score = _read_accuracy(cand_eval)
+                    row = dict(cand)
+                    row["train_dir"] = str(cand_train)
+                    if score is not None:
+                        row["score"] = score
+                    tune_results.append(row)
+                winner = choose_tune(tune_results) if not args.dry_run else None
+                if winner:
+                    tune_choice["lr"] = winner["lr"]
+                    tune_choice["max_steps"] = int(winner["max_steps"])
+                    tune_choice["train_dir"] = winner["train_dir"]
+                    print(
+                        f"tune {method_name} seed {seed}: lr={winner['lr']} "
+                        f"steps={winner['max_steps']} score={winner['score']}"
+                    )
+                if not args.dry_run:
+                    tune_root.mkdir(parents=True, exist_ok=True)
+                    (tune_root / "choice.json").write_text(json.dumps({
+                        "grid": tune_results,
+                        "choice": winner,
+                        "token_cap": token_cap,
+                        "tokens_per_step": tokens_per_step,
+                    }, indent=2) + "\n")
 
             if kind == "branch_train_merge":
                 cap_left = int(budgets[0].get("max_tokens") or 0) if budgets else 0
@@ -679,6 +831,15 @@ def main(argv: list[str] | None = None) -> None:
                         token_cap_remaining=int(budget.get("max_tokens") or cap_left),
                         limit=args.limit,
                     )
+                    eval_path = out_dir / method_name / str(budget["name"]) / f"seed-{seed}" / "eval.json"
+                    if eval_path.exists() and not args.dry_run:
+                        scaling_rows.append({
+                            "method": method_name,
+                            "budget": str(budget["name"]),
+                            "max_steps": int(budget.get("max_steps") or 0),
+                            "seed": seed,
+                            "accuracy": _read_accuracy(eval_path),
+                        })
                 continue
 
             for budget in budgets:
@@ -691,7 +852,20 @@ def main(argv: list[str] | None = None) -> None:
 
                 max_tokens = int(budget.get("max_tokens", 0))
                 max_steps = int(budget.get("max_steps", 0))
-                model_path = train_dir / ("final" if train_cfg.get("full_finetune") else "merged")
+                finished_name = "final" if train_cfg.get("full_finetune") else "merged"
+                model_path = train_dir / finished_name
+                reused_tune = False
+                if (
+                    tune_choice.get("train_dir")
+                    and int(tune_choice.get("max_steps") or -1) == max_steps
+                    and not model_path.exists()
+                ):
+                    reused = Path(str(tune_choice["train_dir"])) / finished_name
+                    if reused.exists():
+                        train_dir = Path(str(tune_choice["train_dir"]))
+                        model_path = reused
+                        reused_tune = True
+                resumed = should_resume(train_dir, model_path)
                 if not args.skip_train and not model_path.exists():
                     cmd = build_train_cmd(
                         student_path=active_student,
@@ -763,11 +937,28 @@ def main(argv: list[str] | None = None) -> None:
                     "gpu_seconds": compute.get("gpu_seconds", train_wall if not args.dry_run else 0),
                     "split": "selection" if split_name in ("selection", "test") else "",
                     "data": str(train_data),
+                    "data_sha256": file_sha256(train_data) if train_data.exists() else "",
+                    "git_hash": git_hash(),
+                    "overlap_dropped": overlap.get("dropped", 0),
+                    "overlap_exact": overlap.get("exact_overlap", 0),
+                    "overlap_ngram": overlap.get("ngram_overlap", 0),
+                    "quality": quality_stats,
+                    "tune_lr": tune_choice.get("lr"),
+                    "resumed": resumed,
+                    "reused_tune": reused_tune,
                     "train_dir": str(train_dir),
                     "eval": str(eval_path),
                 }
                 if not args.dry_run:
                     meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+                    if eval_path.exists():
+                        scaling_rows.append({
+                            "method": method_name,
+                            "budget": budget_name,
+                            "max_steps": max_steps,
+                            "seed": seed,
+                            "accuracy": _read_accuracy(eval_path),
+                        })
 
     # Baselines are eval-only (except ground-truth SFT, which is a real method
     # when present).  They share the selection split with every trained run.
@@ -861,6 +1052,19 @@ def main(argv: list[str] | None = None) -> None:
         (out_dir / "contamination.json").write_text(json.dumps(report, indent=2) + "\n")
         print(f"contamination overlap={report['n_overlap']} train={report['n_train']} eval={report['n_eval']}")
 
+    if not args.dry_run:
+        scaling = summarize_scaling(scaling_rows)
+        (out_dir / "scaling.json").write_text(json.dumps(scaling, indent=2) + "\n")
+        for flagged, row in scaling.items():
+            if row.get("compared") and not row.get("ok"):
+                print(f"FLAG scaling {flagged}: {row.get('reason')} gain={row.get('gain')}")
+        (out_dir / "overlap.json").write_text(json.dumps({
+            "benchmarks": bench_note,
+            "ngram": int(de_cfg.get("ngram", 8)),
+            "rows": overlap_rows,
+        }, indent=2) + "\n")
+        print(f"wrote {out_dir / 'scaling.json'} and {out_dir / 'overlap.json'}")
+
     _apply_benchmarks_and_power(config, out_dir, args, seeds, eval_cfg, data_cfg, run)
 
     if not args.no_report and not args.dry_run:
@@ -883,6 +1087,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"test split for top-{top_k}: {winners}")
         for method_name in winners:
             for eval_path in (out_dir / method_name).rglob("eval.json"):
+                if "tune" in eval_path.parts or "test" in eval_path.parts:
+                    continue
                 run_dir = eval_path.parent
                 meta = json.loads((run_dir / "meta.json").read_text()) if (run_dir / "meta.json").exists() else {}
                 model_path = Path(meta.get("train_dir", run_dir / "train")) / "merged"
@@ -992,7 +1198,10 @@ def _apply_benchmarks_and_power(config, out_dir, args, seeds, eval_cfg, data_cfg
 
     if not (lm_cfg.get("enabled") and not args.skip_lm_eval and not args.dry_run):
         return
-    checkpoints = sorted(p for p in out_dir.rglob("merged") if "test" not in p.parts and "_baselines" not in p.parts)
+    checkpoints = sorted(
+        p for p in out_dir.rglob("merged")
+        if "test" not in p.parts and "_baselines" not in p.parts and "tune" not in p.parts
+    )
     if lm_cfg.get("once", False):
         checkpoints = checkpoints[:1]
     tasks = ",".join(lm_cfg.get("tasks") or ["gsm8k", "arc_easy", "arc_challenge", "hellaswag", "ifeval"])

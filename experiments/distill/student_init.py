@@ -130,8 +130,8 @@ def build_pruned_model(source_name: str, target_name: str, texts: list[str], tru
     tokenizer = AutoTokenizer.from_pretrained(source_name, trust_remote_code=trust_remote_code)
     scores = score_layers(source, tokenizer, texts)
     n_keep = int(target_cfg.num_hidden_layers)
-    ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
-    keep = sorted(ranked[:n_keep])
+    ranked = importance_indices(scores, n_keep)
+    keep = ranked
 
     target = AutoModelForCausalLM.from_config(target_cfg, trust_remote_code=trust_remote_code)
     src_sd = source.state_dict()

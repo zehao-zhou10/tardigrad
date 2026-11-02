@@ -124,3 +124,16 @@ lm_eval:
   enabled: true
   once: true
   limit: 20
+
+quality:
+  max_response_chars: 256
+  max_response_words: 48
+
+decontaminate:
+  ngram: 8
+  download_benchmarks: true
+  benchmark_limit: 200
+
+tune:
+  lrs: [1.0e-4, 2.0e-4]
+  steps: [20, 40]

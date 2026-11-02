@@ -116,3 +116,20 @@ lm_eval:
   offset: 0
   test_offset: 100
   tasks: [gsm8k, arc_easy, arc_challenge, hellaswag, ifeval]
+
+quality:
+  max_response_chars: 256
+  max_response_words: 48
+
+decontaminate:
+  ngram: 8
+  download_benchmarks: true
+  benchmark_limit: 200
+  tasks: [gsm8k, arc_easy, arc_challenge, hellaswag, ifeval]
+
+# Same small grid for every method. Chosen on the selection set only.
+# Candidates over train_token_cap are dropped. Official budgets reuse a
+# candidate when the step count matches the winner.
+tune:
+  lrs: [1.0e-4, 2.0e-4]
+  steps: [20, 40]

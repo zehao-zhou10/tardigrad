@@ -330,6 +330,28 @@ Split JSONL by `task`, train one specialist per branch at `total_tokens / n_bran
 
 Keep the run contract: one data file, one training command, one `eval.json`, one `meta.json`.
 
+## Readiness
+
+These checks run before a method is ranked. They do not start a new screen by themselves.
+
+Teacher rows must be correct and short. `generate.py` grades each response and drops failures. The screen applies the same filter again to an existing JSONL, so an old file is filtered without a new teacher call. Defaults are 256 characters and 48 words (`quality` in the config). The manifest and `meta.json` store `correct_rate`, `length_pass_rate`, and `pass_rate`. Qwen thinking stays off (`chat_template_kwargs.enable_thinking=false`).
+
+Training prompts are checked against the procedural selection and test items. They are also checked against GSM8K, ARC-Easy, ARC-Challenge, HellaSwag, and IFEval when `decontaminate.download_benchmarks` is true or `experiments/distill/cache/benchmarks.jsonl` exists. A missing download is recorded as `benchmarks_unavailable` and does not stop the run. An exact prompt match drops the row. An n-gram overlap (default 8 words) drops the row when it hits the last `Input:` question, not the shared few-shot lines. Full-prompt n-gram counts are stored as `ngram_overlap_full` and do not drop rows. Counts go to `overlap.json`.
+
+`tune` is one shared grid of learning rates and step counts. The same grid is used for every method. A candidate whose token count exceeds `train_token_cap` is skipped. The winner is the highest selection-set procedural score. Ties keep the shorter run, then the lower learning rate. Official budgets use that learning rate. A budget with the same step count reuses the winning checkpoint. The search does not call lm-eval.
+
+Each run writes `resolved.json` (git hash, package versions, the config, model revision). `meta.json` adds `git_hash` and `data_sha256`. The host passes `TARDIGRAD_GIT_HASH` because the container sync omits `.git`. Package pins for the next image build are in `docker/constraints.distill.txt`.
+
+A finished `merged` or `final` directory is skipped. If `checkpoint-*` exists and the merged model does not, training gets `--resume`. After a WSL restart, start Docker and run:
+
+```bash
+scripts/distill-resume.sh experiments/distill/configs/screen.yaml
+```
+
+That script does not stop or reconfigure the llama-server container.
+
+`scaling.json` compares the lowest and highest step budget for each method. The run prints `FLAG scaling` when the longer run scores lower, or when both scores stay near zero.
+
 ## Layout
 
 ```text
@@ -339,6 +361,7 @@ experiments/distill/
   train.py              LoRA/full SFT student training
   evaluate.py           local HF or OpenAI-compatible evaluation
   screen.py             config-driven method x budget x seed runner
+  readiness.py          quality, decontamination, tune, resume, scaling
   report.py             seed aggregation and Pareto table
   configs/              screen definitions
   data/                 generated JSONL (gitignored)

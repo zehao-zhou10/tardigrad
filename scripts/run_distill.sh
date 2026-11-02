@@ -36,6 +36,9 @@ tar -C "$PWD" \
   | docker run --rm -i -v "$VOL":/work alpine \
       sh -c 'mkdir -p /work && tar -xf - -C /work'
 
+GIT_HASH="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+export TARDIGRAD_GIT_HASH="$GIT_HASH"
+
 TTY=()
 if [ -t 0 ]; then TTY=(-it); fi
 
@@ -48,6 +51,7 @@ docker run --rm "${TTY[@]}" \
   -w /work \
   -e HF_HOME=/work/.cache/huggingface \
   -e PYTHONUNBUFFERED=1 \
+  -e TARDIGRAD_GIT_HASH="${TARDIGRAD_GIT_HASH}" \
   "$IMAGE" "$@"
 rc=$?
 set -e

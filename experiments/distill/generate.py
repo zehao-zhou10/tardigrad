@@ -86,6 +86,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Qwen3 chat templates: set chat_template_kwargs.enable_thinking=false",
     )
+    ap.add_argument("--max-response-chars", type=int, default=256)
+    ap.add_argument("--max-response-words", type=int, default=48)
     return ap.parse_args(argv)
 
 
@@ -294,6 +296,13 @@ def main(argv: list[str] | None = None) -> None:
         if i % 10 == 0 or i == len(items):
             print(f"{i}/{len(items)} prompts -> {len(records)} records", file=sys.stderr)
 
+    from experiments.distill.readiness import filter_quality, prompt_diversity
+
+    max_chars = int(getattr(args, "max_response_chars", 256) or 256)
+    max_words = int(getattr(args, "max_response_words", 48) or 48)
+    records, quality = filter_quality(records, max_chars=max_chars, max_words=max_words)
+    diversity = prompt_diversity(records)
+
     with args.out.open("w", encoding="utf-8") as fh:
         for record in records:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -319,6 +328,8 @@ def main(argv: list[str] | None = None) -> None:
         "max_tokens": args.max_tokens,
         "prompts": len(items),
         "records": len(records),
+        "quality": quality,
+        "diversity": diversity,
         "task_counts": task_summary(items),
         "out": str(args.out),
     }

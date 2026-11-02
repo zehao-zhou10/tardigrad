@@ -237,6 +237,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     runs = []
     for eval_path in sorted(args.runs.rglob(args.eval_name)):
+        if "tune" in eval_path.parts:
+            continue
         run = load_run(eval_path)
         if run:
             runs.append(run)
