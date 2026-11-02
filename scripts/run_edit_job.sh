@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Run an edit-track job in the existing distill image.
+#
+# The worktree is bind-mounted. The shared tardigrad-distill volume is
+# not mounted. A private cache is seeded from that volume, read-only.
+# This script does not stop, start, load, or unload northlock-hq-llama-1.
+#
+#   scripts/run_edit_job.sh test
+#   scripts/run_edit_job.sh smoke
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+MODE="${1:-test}"
+IMAGE="${TARDIGRAD_DISTILL_IMAGE:-tardigrad-distill:latest}"
+CACHE_VOL="${TARDIGRAD_EDIT_CACHE:-tardigrad-edit-cache}"
+SRC_VOL="${TARDIGRAD_DISTILL_VOLUME:-tardigrad-distill}"
+NAME="${TARDIGRAD_EDIT_NAME:-tardigrad-edit-job}"
+
+refuse_llama() {
+  local label="$1"
+  case "$label" in
+    *llama*)
+      echo "refusing to touch container ${label}" >&2
+      exit 1
+      ;;
+  esac
+}
+refuse_llama "$NAME"
+refuse_llama "$IMAGE"
+refuse_llama "$CACHE_VOL"
+
+if ! docker info >/dev/null 2>&1; then
+  echo "Docker is not running." >&2
+  exit 1
+fi
+
+docker volume create "$CACHE_VOL" >/dev/null
+# Copy only the checkpoints and datasets this track reads. The source
+# volume stays read-only so the other agent's files are left in place.
+docker run --rm \
+  -v "${SRC_VOL}:/src:ro" \
+  -v "${CACHE_VOL}:/dst" \
+  alpine sh -c '
+    set -e
+    mkdir -p /dst/huggingface/hub /dst/huggingface/datasets
+    copy_if() {
+      if [ -e "$1" ] && [ ! -e "$2" ]; then
+        mkdir -p "$(dirname "$2")"
+        cp -a "$1" "$2"
+      fi
+    }
+    copy_if /src/.cache/huggingface/hub/models--HuggingFaceTB--SmolLM2-135M-Instruct \
+      /dst/huggingface/hub/models--HuggingFaceTB--SmolLM2-135M-Instruct
+    copy_if /src/.cache/huggingface/hub/models--HuggingFaceTB--SmolLM2-135M \
+      /dst/huggingface/hub/models--HuggingFaceTB--SmolLM2-135M
+    for name in \
+      datasets--gsm8k \
+      datasets--openai--gsm8k \
+      datasets--allenai--ai2_arc \
+      datasets--ai2_arc
+    do
+      copy_if "/src/.cache/huggingface/hub/${name}" "/dst/huggingface/hub/${name}"
+    done
+    if [ -d /src/.cache/huggingface/datasets ]; then
+      for name in gsm8k openai___gsm8k allenai___ai2_arc ai2_arc; do
+        if [ -d "/src/.cache/huggingface/datasets/${name}" ]; then
+          copy_if "/src/.cache/huggingface/datasets/${name}" "/dst/huggingface/datasets/${name}"
+        fi
+      done
+    fi
+  '
+
+GPU_ARGS=()
+ENV_ARGS=(-e CUDA_VISIBLE_DEVICES= -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e HF_DATASETS_OFFLINE=1)
+if [ "$MODE" = "smoke" ]; then
+  GPU_ARGS=(--gpus all --ipc=host --shm-size=16g)
+  ENV_ARGS=(-e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e HF_DATASETS_OFFLINE=1)
+fi
+
+if [ "$MODE" = "test" ]; then
+  CMD=(python -m pytest tests/test_edit.py -q)
+elif [ "$MODE" = "smoke" ]; then
+  CMD=(python -u -m experiments.distill.edit_factor --config experiments/distill/configs/screen-edit-smoke.yaml)
+else
+  echo "usage: scripts/run_edit_job.sh test|smoke" >&2
+  exit 2
+fi
+
+docker run --rm --name "$NAME" \
+  "${GPU_ARGS[@]}" \
+  -v "$PWD":/work \
+  -v "${CACHE_VOL}:/cache" \
+  -w /work \
+  -e HF_HOME=/cache/huggingface \
+  -e PYTHONUNBUFFERED=1 \
+  "${ENV_ARGS[@]}" \
+  "$IMAGE" "${CMD[@]}"
