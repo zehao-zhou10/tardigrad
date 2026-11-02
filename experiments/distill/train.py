@@ -315,6 +315,11 @@ def main(argv: list[str] | None = None) -> None:
             ),
         )
 
+    if args.gradient_checkpointing:
+        model.gradient_checkpointing_enable()
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
         model = model.to(device)

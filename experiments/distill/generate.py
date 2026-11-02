@@ -81,6 +81,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--timeout", type=float, default=120.0)
+    ap.add_argument(
+        "--disable-thinking",
+        action="store_true",
+        help="Qwen3 chat templates: set chat_template_kwargs.enable_thinking=false",
+    )
     return ap.parse_args(argv)
 
 
@@ -94,6 +99,7 @@ class Teacher:
         self.top_p = args.top_p
         self.max_tokens = args.max_tokens
         self.timeout = args.timeout
+        self.disable_thinking = bool(args.disable_thinking)
         if not self.base_url:
             raise SystemExit("--base-url is required for --source teacher")
         if not self.model:
@@ -109,6 +115,8 @@ class Teacher:
                 "top_p": self.top_p,
                 "max_tokens": self.max_tokens,
             }
+            if getattr(self, "disable_thinking", False):
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
         else:
             url = f"{self.base_url}/completions"
             payload = {

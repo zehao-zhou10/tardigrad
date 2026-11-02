@@ -553,6 +553,8 @@ def main(argv: list[str] | None = None) -> None:
                     ]
                     if teacher_cfg.get("api_key"):
                         cmd += ["--api-key", str(teacher_cfg["api_key"])]
+                    if teacher_cfg.get("disable_thinking", True):
+                        cmd.append("--disable-thinking")
                 if method.get("no_filter"):
                     cmd.append("--no-filter")
                 run(cmd, out_dir / "_data" / f"{method_name}-seed{seed}.log", args.dry_run)
@@ -602,6 +604,18 @@ def main(argv: list[str] | None = None) -> None:
                         cmd.append("--full-finetune")
                     else:
                         cmd.append("--merge-lora")
+                    kd_teacher = method.get("kd_teacher_model") or train_cfg.get("kd_teacher_model")
+                    if kd_teacher:
+                        cmd += ["--kd-teacher-model", str(kd_teacher)]
+                    for flag, key in (
+                        ("--kd-alpha", "kd_alpha"),
+                        ("--kd-temperature", "kd_temperature"),
+                        ("--on-policy-lambda", "on_policy_lambda"),
+                        ("--on-policy-beta", "on_policy_beta"),
+                    ):
+                        val = method.get(key, train_cfg.get(key))
+                        if val is not None:
+                            cmd += [flag, str(val)]
                     train_wall = run(cmd, run_dir / "train.log", args.dry_run)
                 else:
                     train_wall = 0.0
