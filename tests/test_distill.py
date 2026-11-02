@@ -623,6 +623,26 @@ def test_stage2_rank_and_mde_at_200_items():
     assert minimum_detectable_effect(200, 3)["mde_80"] <= 0.1
 
 
+def test_throughput_plan_keeps_two_workers():
+    from experiments.distill.throughput import SCREEN_PLAN
+
+    assert ("concurrent", 8, 2) in SCREEN_PLAN
+    assert all(workers <= 2 for _mode, _batch, workers in SCREEN_PLAN)
+
+
+def test_choose_eval_plan_respects_vram_budget():
+    from experiments.distill.throughput import choose_eval_plan
+
+    rows = [
+        {"mode": "concurrent-4", "items_per_s": 9.0, "peak_extra_mb": 4000, "error": ""},
+        {"mode": "sequential", "items_per_s": 3.0, "peak_extra_mb": 600, "error": ""},
+        {"mode": "concurrent-2", "items_per_s": 4.5, "peak_extra_mb": 1800, "error": ""},
+        {"mode": "offload", "items_per_s": 0.2, "peak_extra_mb": 200, "error": "boom"},
+    ]
+    chosen = choose_eval_plan(rows, memory_budget_mb=2800)
+    assert chosen["mode"] == "concurrent-2"
+
+
 def test_vllm_memory_cap_stays_beside_the_server():
     from experiments.distill.harness import clamp_gpu_memory_utilization
 

@@ -190,6 +190,12 @@ GSM8K, IFEval, ARC-Easy, and ARC-Challenge:
 HellaSwag is off that list. On the overnight screen its acc_norm stayed
 at 0.125 for the SFT, KD, and merge runs (8 items, 3 seeds).
 
+`screen-real` scores one checkpoint at a time with batch size 32.
+That plan had the highest throughput that still fit beside the Qwen
+server. Extra processes, a resident set of models, CPU offload, and a
+vLLM engine were slower on the same job, and four processes used enough
+VRAM to be stopped.
+
 Stage 1 scores every checkpoint on `stage1_limit` (or `limit`) items.
 Stage 2, when `stage2_limit` is set, rescores the top `stage2_top_k`
 methods on that many items. The test benchmark starts at `test_offset`

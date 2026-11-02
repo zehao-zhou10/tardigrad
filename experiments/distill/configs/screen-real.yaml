@@ -2,6 +2,8 @@
 # About 7 GPU hours (range 6-9) on the 4090 beside the Qwen server:
 # 400-step trains from the measured 200-step rates, one learning rate,
 # stage-1 benchmarks on every run, stage-2 (200 items) on the top 4.
+# Eval is one checkpoint at a time, batch 32. That beat concurrent
+# loads, CPU offload, and a single vLLM engine on the same GPU.
 # A two-LR tune is omitted: 20-30 steps left every method tied at 0.20.
 name: screen-real
 base_model: HuggingFaceTB/SmolLM2-135M
@@ -163,7 +165,7 @@ eval:
   variants: [gold, counterfactual]
   lengths: [3]
   n: 20
-  batch_size: 8
+  batch_size: 32
   shots: 2
   max_tokens: 48
 
@@ -182,7 +184,7 @@ lm_eval:
   enabled: true
   once: false
   backend: hf
-  batch_size: 8
+  batch_size: 32
   gpu_memory_utilization: 0.12
   stage1_limit: 32
   stage2_limit: 200
