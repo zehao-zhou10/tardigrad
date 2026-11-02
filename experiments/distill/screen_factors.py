@@ -122,6 +122,7 @@ def run_weight_merge_method(
         )
         (run_dir / "merge_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     eval_path = run_dir / "eval.json"
+    eval_wall = 0.0
     if not skip_eval and split_name in ("selection", "test") and not eval_path.exists():
         print(f"STAGE name=weight_merge method={method['name']} strategy={strategy}", flush=True)
         cmd = eval_command(
@@ -132,7 +133,7 @@ def run_weight_merge_method(
             model=str(merged_dir),
             limit=limit,
         )
-        run(cmd, run_dir / "eval.log", dry_run)
+        eval_wall = run(cmd, run_dir / "eval.log", dry_run)
     meta = {
         "method": method["name"],
         "kind": "weight_merge",
@@ -143,6 +144,7 @@ def run_weight_merge_method(
         "train_tokens": 0,
         "train_flops_total": 0,
         "optimizer_steps": 0,
+        "eval_gpu_seconds": eval_wall,
         "sources_pinned": all(isinstance(src, dict) and "seed" in src for src in sources),
         "split": "selection" if split_name in ("selection", "test") else "",
     }
@@ -215,6 +217,7 @@ def run_branch_train_merge_method(
             reset_threshold=float(merge_cfg.get("reset_threshold", 0.1)),
         )
     eval_path = run_dir / "eval.json"
+    eval_wall = 0.0
     if not skip_eval and split_name in ("selection", "test") and not eval_path.exists():
         print(f"STAGE name=branch_train_merge method={method['name']}", flush=True)
         cmd = eval_command(
@@ -225,7 +228,7 @@ def run_branch_train_merge_method(
             model=str(merged_dir),
             limit=limit,
         )
-        run(cmd, run_dir / "eval.log", dry_run)
+        eval_wall = run(cmd, run_dir / "eval.log", dry_run)
     meta = branch_train_meta(
         branches=branches,
         branch_budgets=branch_budgets,
@@ -244,6 +247,7 @@ def run_branch_train_merge_method(
             "train_flops_total": measured.get("train_flops_total", 0),
             "gpu_seconds": measured.get("gpu_seconds", 0),
             "wall_seconds": measured.get("wall_seconds", 0),
+            "eval_gpu_seconds": eval_wall,
             "optimizer_steps": (per_steps or max_steps) * len(branches),
             "split": "selection" if split_name in ("selection", "test") else "",
             "git_hash": git_hash(),

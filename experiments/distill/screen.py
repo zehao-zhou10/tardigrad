@@ -928,6 +928,7 @@ def main(argv: list[str] | None = None) -> None:
                 else:
                     train_wall = 0.0
 
+                eval_wall = 0.0
                 if not args.skip_eval and split_name in ("selection", "test") and not eval_path.exists():
                     cmd = eval_command(
                         out=eval_path,
@@ -937,7 +938,7 @@ def main(argv: list[str] | None = None) -> None:
                         model=str(model_path),
                         limit=args.limit,
                     )
-                    run(cmd, run_dir / "eval.log", args.dry_run)
+                    eval_wall = run(cmd, run_dir / "eval.log", args.dry_run)
                 elif not args.skip_eval and not eval_path.exists():
                     cmd = [
                         sys.executable, "-m", "experiments.distill.evaluate",
@@ -952,7 +953,7 @@ def main(argv: list[str] | None = None) -> None:
                     ]
                     if args.limit:
                         cmd += ["--limit", str(args.limit)]
-                    run(cmd, run_dir / "eval.log", args.dry_run)
+                    eval_wall = run(cmd, run_dir / "eval.log", args.dry_run)
 
                 compute = read_compute(train_dir)
                 meta = {
@@ -985,6 +986,7 @@ def main(argv: list[str] | None = None) -> None:
                     "optimizer_steps": compute.get("optimizer_steps", max_steps),
                     "wall_seconds": compute.get("wall_seconds", train_wall),
                     "gpu_seconds": compute.get("gpu_seconds", train_wall if not args.dry_run else 0),
+                    "eval_gpu_seconds": eval_wall,
                     "split": "selection" if split_name in ("selection", "test") else "",
                     "data": str(train_data),
                     "data_sha256": file_sha256(train_data) if train_data.exists() else "",
@@ -1048,6 +1050,7 @@ def main(argv: list[str] | None = None) -> None:
                     "teacher_tokens": 0,
                     "wall_seconds": wall,
                     "gpu_seconds": wall,
+                    "eval_gpu_seconds": wall,
                     "split": "selection",
                     "base_model": base_name,
                     "note": "untrained SmolLM2-135M-Instruct, same prompts as the students",
@@ -1085,6 +1088,7 @@ def main(argv: list[str] | None = None) -> None:
                     "teacher_tokens": 0,
                     "wall_seconds": wall,
                     "gpu_seconds": 0,
+                    "eval_gpu_seconds": wall,
                     "split": "selection",
                     "teacher": teacher_cfg.get("model"),
                     "note": "served teacher upper bound on the same items",
