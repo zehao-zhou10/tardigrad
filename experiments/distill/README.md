@@ -197,11 +197,16 @@ end. SmolLM2-135M-Instruct is left alone. With Qwen unloaded, about 22 GB
 is free. Full fine-tuning of the 135M student and a frozen SmolLM2-1.7B
 teacher fit there. PPO and the TRL ORPO trainer are not in TRL 1.16;
 ORPO and SimPO use the losses in `objectives.py`, and verifiable RL is GRPO.
-Textbook and self-instruct rows are parsed from the teacher reply. They are
-not checked against an independent answer key. GRPO uses the procedural
-train answers, not a separate GSM8K train download. `promote_init` decides
-whether a prune or low-rank init may enter a later pipeline. The screen
-does not apply that rule on its own.
+Textbook, self-instruct, and Magpie rows keep a `verified` flag.
+`verify_mode` is `auto`, `program`, `self_consistency`, `judge`, or `off`.
+`auto` re-solves a checkable question. Free-form rows need a majority
+of k teacher samples, or a yes/no judge pass with thinking off.
+GRPO uses the procedural train answers, not a separate GSM8K train download.
+Attention KD drops prompt and pad queries from the map match.
+Self-distillation trains on a frozen earlier checkpoint. The loss is
+CE plus KL from that checkpoint to the student, on response tokens.
+After recovery, the screen writes `promotion.json`. Stage 3 reads that
+file and refuses an init the file does not list.
 
 `screen-real` scores one checkpoint at a time with batch size 256, and
 trains LoRA at batch size 8. With Qwen unloaded, 256 prompts of 32 new
@@ -212,13 +217,25 @@ slower. LoRA at sequence length 512 does about 23k tokens/s at batch 8
 little room for a frozen 1.7B teacher. A 400-step LoRA step at batch 8
 is about 2.6x shorter than batch 2 with gradient accumulation 2, and it
 sees twice the tokens. `screen-real` is about 3 GPU hours (range 2-4).
-Stage 1 is about 8 GPU hours (range 6-11), stage 2 about 3 (range 2-4), stage 3
-about 2 (range 1-3), and the recovery check about 2 (range 1.5-3).
+This stage-1 file is about 8.5 GPU hours (range 6-12). The edit screen
+is 3.89 GPU hours (range 2.33-6.22). Combined stage 1 is 12.4 GPU hours
+(range 8-18). Stage 2 is about 3.5 (range 2.5-5), stage 3 about 2
+(range 1-3), and the recovery check about 2 (range 1.5-3).
+Launch the two stage-1 screens in order. Do not merge them. Their base
+models differ.
+
+```bash
+scripts/run_distill.sh python -u -m experiments.distill.screen --config experiments/distill/configs/screen-stage1.yaml
+scripts/run_distill.sh python -u -m experiments.distill.screen --config experiments/distill/configs/screen-stage1-edit.yaml
+```
+
 GRPO and the 1.7B hidden-state run still dominate the original stage-1
 set. Short traces, long thinking traces, multi-teacher selection, and
 Magpie add about 3 GPU hours. Long traces and the 1.7B local teacher
-dominate that addition. NEFTune, EMA, and replay each cost about one
-LoRA SFT run. Thinking stays off except for the long-trace teacher job.
+dominate that addition. NEFTune, EMA, replay, and self-distillation
+each cost about one LoRA SFT run. Answer checks add about 0.3 GPU hours.
+Thinking stays off except for the long-trace teacher job.
+Stage 2 can end a chain with a weight edit, for example `sft_then_deloop`.
 
 Stage 1 scores every checkpoint on `stage1_limit` (or `limit`) items.
 Stage 2, when `stage2_limit` is set, rescores the top `stage2_top_k`

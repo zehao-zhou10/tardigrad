@@ -1,5 +1,6 @@
-# Stage 3. Interaction of the best init (only if recovery promotes it)
-# with the top two stage-1 objectives. Not launched.
+# Stage 3. Interaction of a promoted init with the top two stage-1 objectives.
+# Not launched. Run the recovery screen first. It writes promotion.json.
+# This screen refuses an init that the file does not list.
 # Estimate: 2 GPU hours (range 1-3) at train batch 8 and eval batch 256,
 # once the two objectives are known.
 # The values below are the placeholders to edit after stage 1.
@@ -70,3 +71,7 @@ eval:
   batch_size: 256
   test_time: majority
   test_time_n: 4
+
+promotion:
+  require: true
+  file: experiments/distill/runs/screen-recovery/promotion.json

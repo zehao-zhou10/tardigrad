@@ -1,7 +1,8 @@
-# Stage 2. Three declared chains. Run after stage 1, on the methods that won.
+# Stage 2. Four declared chains. Run after stage 1, on the methods that won.
 # Not launched. Each chain is compute-accounted as the sum of its steps.
-# Estimate: 3 GPU hours (range 2-4) at 400 steps per step, 3 seeds,
-# train batch 8, and eval batch 256.
+# Estimate: 3.5 GPU hours (range 2.5-5) at 400 steps per train step, 3 seeds,
+# train batch 8, and eval batch 256. The extra half hour is one de-loop
+# edit after SFT. The edit uses the edit block below.
 name: screen-stage2
 free_teacher_vram: true
 stage: 2
@@ -38,6 +39,29 @@ chains:
     steps:
       - {objective: sft, source: answer}
       - {objective: sft, source: answer, data_op: star, samples_per_prompt: 4}
+  - name: sft_then_deloop
+    steps:
+      - {objective: sft, source: answer}
+      - kind: edit
+        edit:
+          op: direction_ablation
+          behavior: run_on
+          max_layers: 2
+          writers: [mlp]
+          relocalize: true
+
+edit:
+  device: cuda
+  dtype: bfloat16
+  skills: [procedural, gsm8k, ifeval, arc, general_ppl]
+  items_per_skill: 8
+  val_items: 8
+  max_length: 128
+  top_k_validate: 4
+  max_new: 16
+  min_free_mb: 4500
+  behaviors: [run_on]
+  focus_skill: procedural
 
 budgets:
   - name: matched

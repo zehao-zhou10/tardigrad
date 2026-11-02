@@ -47,6 +47,13 @@ REQUIRED_METHODS = (
     "replay",
     "lr_constant",
     "merge_arithmetic",
+    "self_distill",
+    "importance_map",
+    "deloop_ablation",
+    "steering_bakein",
+    "component_ablation",
+    "block_refit",
+    "targeted_ft",
 )
 
 
@@ -186,7 +193,47 @@ def check_run(root: Path, config: dict, log_text: str) -> list[str]:
     if not resume or not resume.get("killed"):
         problems.append("resume.json does not record a killed run")
 
+    compare = (config.get("recovery") or {}).get("compare") or []
+    if compare:
+        promo = _read_json(root / "promotion.json")
+        if not promo:
+            problems.append("missing promotion.json")
+        elif len(promo.get("decisions") or []) != len(compare):
+            problems.append("promotion.json decision count does not match recovery.compare")
+        if "STAGE name=promotion_done" not in log_text:
+            problems.append("promotion stage did not run")
+
+    data_cfg = config.get("data") or {}
+    for method in ("textbook", "self_instruct", "magpie"):
+        spec = methods_by_name.get(method)
+        if not spec:
+            continue
+        mode = str(spec.get("verify_mode") or data_cfg.get("verify_mode") or "auto")
+        if mode == "off":
+            continue
+        for seed in seeds:
+            path = root / "_data" / f"{method}-seed{seed}.jsonl"
+            rows = _jsonl(path)
+            if not rows:
+                problems.append(f"{method} seed {seed} kept no verified rows")
+            elif any(row.get("verified") is not True for row in rows):
+                problems.append(f"{method} seed {seed} has a row that is not verified")
+
     return problems
+
+
+def _jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            return []
+    return rows
 
 
 def main(argv: list[str] | None = None) -> None:

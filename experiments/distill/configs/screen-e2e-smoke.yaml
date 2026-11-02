@@ -33,6 +33,8 @@ data:
   lengths: [2]
   seed: 1
   cache_dir: experiments/distill/cache
+  verify_mode: auto
+  verify_k: 3
 
 methods:
   - name: ground_truth
@@ -233,6 +235,7 @@ methods:
     source: teacher
     objective: sft
     data_op: textbook
+    verify_mode: auto
     skip_tune: true
 
   - name: self_instruct
@@ -240,6 +243,7 @@ methods:
     objective: sft
     data_op: self_instruct
     max_tokens: 160
+    verify_mode: auto
     skip_tune: true
 
   - name: short_cot
@@ -280,6 +284,7 @@ methods:
     magpie_n: 2
     trace_max_chars: 400
     trace_max_words: 80
+    verify_mode: auto
     skip_tune: true
 
   - name: neftune
@@ -316,6 +321,60 @@ methods:
         - {method: ground_truth, budget: s2, seed: 0}
         - {method: teacher_sft, budget: s2, seed: 0}
       weights: [0.0, 0.5]
+
+  - name: self_distill
+    source: answer
+    objective: self_distill
+    skip_tune: true
+    kd_alpha: 0.5
+
+  - name: importance_map
+    kind: edit
+    edit:
+      op: localize
+
+  - name: deloop_ablation
+    kind: edit
+    edit:
+      op: direction_ablation
+      behavior: run_on
+      max_layers: 2
+      writers: [mlp]
+
+  - name: steering_bakein
+    kind: edit
+    edit:
+      op: steering_bakein
+      behavior: run_on
+      max_layers: 2
+
+  - name: component_ablation
+    kind: edit
+    edit:
+      op: component_ablation
+      focus_skill: procedural
+      top_k: 2
+
+  - name: block_refit
+    kind: edit
+    edit:
+      op: block_refit
+      behavior: success
+      focus_skill: procedural
+      lam: 1.0
+      preserve_weight: 1.0
+      max_relative_delta: 0.1
+
+  - name: targeted_ft
+    kind: edit
+    edit:
+      op: targeted_ft
+      focus_skill: procedural
+      top_k: 2
+      max_steps: 4
+      lr: 0.001
+      preserve_coef: 0.25
+      lr_mode: freeze
 
 budgets:
   - name: s2
@@ -376,3 +435,22 @@ lm_eval:
   offset: 0
   test_offset: 1
   tasks: [gsm8k, arc_easy]
+
+recovery:
+  rule: within_ci_or_better
+  compare:
+    - {init: gt_prune, base: ground_truth}
+
+edit:
+  device: cuda
+  dtype: bfloat16
+  skills: [procedural, gsm8k, ifeval, arc, general_ppl]
+  items_per_skill: 2
+  val_items: 2
+  max_length: 64
+  top_k_validate: 2
+  max_new: 8
+  min_free_mb: 4500
+  behaviors: [run_on]
+  focus_skill: procedural
+  eval_limit: 4
