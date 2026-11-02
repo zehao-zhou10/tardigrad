@@ -607,6 +607,12 @@ def build_generate_command(
         cmd += ["--mix-ratio", str(method["mix_ratio"])]
     if method.get("magpie_n"):
         cmd += ["--magpie-n", str(method["magpie_n"])]
+    if data_op in ("textbook", "self_instruct", "magpie"):
+        verify_mode = method.get("verify_mode") or data_cfg.get("verify_mode") or "auto"
+        cmd += ["--verify-mode", str(verify_mode)]
+        verify_k = method.get("verify_k", data_cfg.get("verify_k"))
+        if verify_k:
+            cmd += ["--verify-k", str(verify_k)]
     if data_cfg.get("forbidden_file"):
         cmd += ["--forbidden-file", str(data_cfg["forbidden_file"])]
     long_trace = trace == "long" or bool(method.get("enable_thinking"))
@@ -724,6 +730,7 @@ def run_chain_method(
     limit: int,
     forbidden_texts: list[str],
     ngram_n: int,
+    screen_edit: dict | None = None,
 ) -> None:
     """Train each declared step on the previous step's merged weights. Sum the FLOPs."""
     from experiments.distill.readiness import file_sha256, filter_overlap_file, should_resume
@@ -747,10 +754,12 @@ def run_chain_method(
                     continue
                 from experiments.distill.edit_factor import run_edit_on_checkpoint
 
+                edit_cfg = dict(screen_edit or {})
+                edit_cfg.update(step.get("edit") or {})
                 promoted, part = run_edit_on_checkpoint(
                     model_path=current_student,
                     out_dir=run_dir,
-                    edit_cfg=dict(step.get("edit") or {}),
+                    edit_cfg=edit_cfg,
                     seed=seed,
                     eval_cfg=eval_cfg,
                     data_cfg=data_cfg,
@@ -816,6 +825,9 @@ def run_chain_method(
                     kd_teacher = step_method.get("kd_teacher_model") or train_cfg.get("kd_teacher_model")
                     if kd_teacher:
                         cmd += ["--kd-teacher-model", str(kd_teacher)]
+                    earlier = step_method.get("self_distill_checkpoint") or train_cfg.get("self_distill_checkpoint")
+                    if earlier:
+                        cmd += ["--self-distill-checkpoint", str(earlier)]
                     if step_method.get("grpo_generations"):
                         cmd += ["--grpo-generations", str(step_method["grpo_generations"])]
                     cmd += extra_train_flags(step_method, train_cfg)
@@ -1005,6 +1017,9 @@ def main(argv: list[str] | None = None) -> None:
 
     design = args.design
     methods = expand_methods(config, design)
+    from experiments.distill.promotion import gate_promoted_inits
+
+    gate_promoted_inits(config, methods)
     if args.only:
         wanted = {part.strip() for part in args.only.split(",") if part.strip()}
         methods = [m for m in methods if m.get("name") in wanted]
@@ -1116,6 +1131,7 @@ def main(argv: list[str] | None = None) -> None:
                 limit=args.limit,
                 forbidden_texts=forbidden_texts,
                 ngram_n=int((config.get("decontaminate") or {}).get("ngram", 8)),
+                screen_edit=config.get("edit") or {},
             )
             continue
 
@@ -1262,6 +1278,9 @@ def main(argv: list[str] | None = None) -> None:
                 kd_teacher = method.get("kd_teacher_model") or train_cfg.get("kd_teacher_model")
                 if kd_teacher:
                     cmd += ["--kd-teacher-model", str(kd_teacher)]
+                earlier = method.get("self_distill_checkpoint") or train_cfg.get("self_distill_checkpoint")
+                if earlier:
+                    cmd += ["--self-distill-checkpoint", str(earlier)]
                 for flag, key in (
                     ("--kd-alpha", "kd_alpha"),
                     ("--kd-temperature", "kd_temperature"),
@@ -1621,6 +1640,12 @@ def main(argv: list[str] | None = None) -> None:
             "rows": overlap_rows,
         }, indent=2) + "\n")
         print(f"wrote {out_dir / 'scaling.json'} and {out_dir / 'overlap.json'}")
+        if (config.get("recovery") or {}).get("compare") and budgets:
+            from experiments.distill.promotion import write_promotion
+
+            decision = write_promotion(out_dir, config, str(budgets[0]["name"]))
+            promoted = (decision or {}).get("promoted_inits") or []
+            print(f"STAGE name=promotion_done inits={','.join(promoted) or 'none'}", flush=True)
 
     _apply_benchmarks_and_power(config, out_dir, args, seeds, eval_cfg, data_cfg, run)
 

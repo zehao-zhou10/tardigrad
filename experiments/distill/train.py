@@ -155,12 +155,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--objective",
         choices=[
             "sft", "logit_kd", "on_policy", "dpo", "kto", "orpo", "simpo", "grpo",
-            "reverse_kl", "skew_kl", "seq_kd", "hidden_kd",
+            "reverse_kl", "skew_kl", "seq_kd", "hidden_kd", "self_distill",
         ],
         default="sft",
     )
     # For logit_kd
     ap.add_argument("--kd-teacher-model", default=None, help="same-tokenizer HF teacher for full KD (e.g. HuggingFaceTB/SmolLM2-360M)")
+    ap.add_argument(
+        "--self-distill-checkpoint",
+        default=None,
+        help="frozen earlier checkpoint for self-distillation; default is the loaded base model",
+    )
     ap.add_argument("--kd-alpha", type=float, default=0.5, help="mix: alpha*CE + (1-alpha)*KD")
     ap.add_argument("--kd-temperature", type=float, default=1.0)
     ap.add_argument("--kd-top-k", type=int, default=0, help="for sparse if using API logprobs (limited support)")
@@ -965,9 +970,12 @@ def main(argv: list[str] | None = None) -> None:
             train_dataset=Dataset.from_list(prompts),
             processing_class=tokenizer,
         )
-    elif objective in ("reverse_kl", "skew_kl", "seq_kd", "hidden_kd"):
+    elif objective in ("reverse_kl", "skew_kl", "seq_kd", "hidden_kd", "self_distill"):
         torch = _lazy_torch()
-        kd_teacher_name = args.kd_teacher_model
+        if objective == "self_distill":
+            kd_teacher_name = args.self_distill_checkpoint or args.base_model
+        else:
+            kd_teacher_name = args.kd_teacher_model
         if not kd_teacher_name:
             raise SystemExit(f"{objective} needs --kd-teacher-model with the same tokenizer as the student")
         teacher_model = AutoModelForCausalLM.from_pretrained(
@@ -994,7 +1002,7 @@ def main(argv: list[str] | None = None) -> None:
         class VariantTrainer(Trainer):
             def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
                 torch = _lazy_torch()
-                from experiments.distill.train_extra import hidden_kd_loss, kd_variant_loss
+                from experiments.distill.train_extra import hidden_kd_loss, kd_variant_loss, self_distill_loss
 
                 device = next(model.parameters()).device
                 for key, value in list(inputs.items()):
@@ -1019,6 +1027,15 @@ def main(argv: list[str] | None = None) -> None:
                     weight = model.distill_proj.weight.t() if hasattr(model, "distill_proj") else None
                     loss, _used_attn = hidden_kd_loss(
                         outputs, teacher_out, labels, prompt_lens, weight, alpha=args.kd_alpha
+                    )
+                elif objective == "self_distill":
+                    loss = self_distill_loss(
+                        outputs.logits,
+                        teacher_out.logits,
+                        labels,
+                        prompt_lens,
+                        alpha=args.kd_alpha,
+                        temperature=args.kd_temperature,
                     )
                 else:
                     loss = kd_variant_loss(

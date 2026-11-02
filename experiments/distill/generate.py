@@ -116,6 +116,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--teacher-policy", choices=["mix", "correct", "closest"], default="mix")
     ap.add_argument("--mix-ratio", type=float, default=0.5)
     ap.add_argument("--magpie-n", type=int, default=0, help="how many empty-turn queries to ask for")
+    ap.add_argument(
+        "--verify-mode",
+        choices=["auto", "program", "self_consistency", "judge", "off"],
+        default="auto",
+        help="independent check for textbook, self-instruct, and magpie rows",
+    )
+    ap.add_argument("--verify-k", type=int, default=3, help="teacher samples for self-consistency")
     ap.add_argument("--forbidden-file", type=Path, default=None)
     ap.add_argument("--max-response-chars", type=int, default=256)
     ap.add_argument("--max-response-words", type=int, default=48)
@@ -755,7 +762,7 @@ def _magpie_records(args, teacher) -> list[dict]:
                 "data_op": "magpie",
             }
         )
-    return records
+    return _verify_generated(args, records, teacher)
 
 
 def answer_line(text: str) -> str:
@@ -847,7 +854,7 @@ def _data_op_records(args, items, teacher) -> list[dict]:
         for row in parse_qa_block(text):
             row.update({"task": task, "source": "teacher", "answers": [row["response"]], "correct": True, "data_op": "textbook"})
             records.append(row)
-        return records
+        return _verify_generated(args, records, teacher)
     for item in items:
         if args.data_op == "rewrite":
             prompt = rewrite_prompt(item.prompt, item.answers[0])
@@ -894,7 +901,19 @@ def _data_op_records(args, items, teacher) -> list[dict]:
                     "data_op": args.data_op,
                 }
             )
+    if args.data_op == "self_instruct":
+        return _verify_generated(args, records, teacher)
     return records
+
+
+def _verify_generated(args, records: list[dict], teacher) -> list[dict]:
+    """Drop textbook, self-instruct, and Magpie rows an independent check rejects."""
+    from experiments.distill.verify import filter_verified
+
+    mode = str(getattr(args, "verify_mode", "auto") or "auto")
+    k = int(getattr(args, "verify_k", 3) or 3)
+    temperature = float(getattr(args, "temperature", 0.0) or 0.0)
+    return filter_verified(records, mode, teacher, k=k, temperature=temperature)
 
 
 def compute_teacher_logprobs(teacher, prompts, tokenizer=None, top_k=0, temperature=1.0):

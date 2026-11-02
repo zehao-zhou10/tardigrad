@@ -141,7 +141,9 @@ def hidden_kd_loss(student_out, teacher_out, labels, prompt_lens, projection, al
         match = hidden_match(s_h[mask], t_h[mask], projection=projection)
     attn = None
     if getattr(student_out, "attentions", None) and getattr(teacher_out, "attentions", None):
-        attn = attention_match(student_out.attentions[-1], teacher_out.attentions[-1])
+        attn = attention_match(
+            student_out.attentions[-1], teacher_out.attentions[-1], query_mask=mask
+        )
         match = match + attn
     # Keep a CE term so the student still fits the response tokens.
     ce = compute_kd_loss(student_out.logits, teacher_out.logits, labels, alpha=1.0, prompt_lens=prompt_lens)
@@ -191,6 +193,30 @@ def _completion_text(completion) -> str:
         if isinstance(last, dict):
             return str(last.get("content") or "")
     return str(completion)
+
+
+def self_distill_loss(student_logits, ref_logits, labels, prompt_lens, alpha: float, temperature: float = 1.0):
+    """Born-again loss: CE plus KL(earlier || student) on response tokens.
+
+    The reference logits come from a frozen earlier checkpoint, not from a
+    separate teacher model. Temperature scales the soft targets. The KL term
+    is multiplied by temperature squared, the usual soft-label correction.
+    """
+    import torch
+    from experiments.distill.train import kl_divergence
+
+    temp = max(float(temperature), 1e-6)
+    mask = response_mask(labels, prompt_lens)
+    s_log = torch.nn.functional.log_softmax(student_logits[:, :-1, :] / temp, dim=-1)
+    r_log = torch.nn.functional.log_softmax(ref_logits[:, :-1, :] / temp, dim=-1)
+    if int(mask.sum().item()) == 0:
+        kd = s_log.sum() * 0.0
+        ce = s_log.sum() * 0.0
+    else:
+        kd = kl_divergence(r_log[mask], s_log[mask]) * (temp * temp)
+        shift_labels = labels[:, 1:]
+        ce = torch.nn.functional.cross_entropy(student_logits[:, :-1, :][mask], shift_labels[mask])
+    return float(alpha) * ce + (1.0 - float(alpha)) * kd
 
 
 def star_keep(records: list[dict]) -> list[dict]:

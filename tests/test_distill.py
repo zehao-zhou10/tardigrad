@@ -1149,7 +1149,13 @@ def test_stage_configs_are_load_on_demand():
         assert cfg.get("free_teacher_vram") is True
     stage2 = yaml.safe_load((root / "screen-stage2.yaml").read_text())
     chains = expand_methods(stage2, "explicit")
-    assert [row["name"] for row in chains] == ["sft_then_dpo", "sft_then_grpo", "sft_then_star"]
+    assert [row["name"] for row in chains] == [
+        "sft_then_dpo",
+        "sft_then_grpo",
+        "sft_then_star",
+        "sft_then_deloop",
+    ]
+    assert chains[-1]["steps"][1]["kind"] == "edit"
     assert all(row["kind"] == "chain" for row in chains)
     smoke = yaml.safe_load((root / "screen-e2e-smoke.yaml").read_text())
     methods = {row["name"]: row for row in expand_methods(smoke, "explicit")}
@@ -1445,6 +1451,190 @@ def test_grpo_reward_reads_the_answer_line():
         task=["add"],
     )
     assert traced == [1.0]
+
+
+def test_attention_match_ignores_prompt_positions():
+    import torch
+
+    from experiments.distill.objectives import attention_match
+    from experiments.distill.train_extra import hidden_kd_loss
+
+    labels = torch.tensor([[0, 1, 1, -100]])
+    mask = torch.tensor([[False, True, False]])
+    left = torch.zeros(1, 1, 4, 4)
+    prompt_only = torch.zeros(1, 1, 4, 4)
+    prompt_only[0, 0, 0, 0] = 5.0
+    assert float(attention_match(left, prompt_only, query_mask=mask)) == 0.0
+    response_only = torch.zeros(1, 1, 4, 4)
+    response_only[0, 0, 1, 0] = 5.0
+    assert float(attention_match(left, response_only, query_mask=mask)) > 0.0
+
+    class Out:
+        def __init__(self, attn):
+            self.hidden_states = (torch.zeros(1, 4, 2),)
+            self.logits = torch.zeros(1, 4, 2)
+            self.attentions = (attn,)
+
+    loss, used = hidden_kd_loss(Out(left), Out(prompt_only), labels, [2], None, alpha=0.0)
+    assert used is True
+    assert float(loss) == 0.0
+    loss_diff, _used = hidden_kd_loss(Out(left), Out(response_only), labels, [2], None, alpha=0.0)
+    assert float(loss_diff) > 0.0
+
+
+def test_self_distill_loss_matches_hand_kl():
+    import torch
+
+    from experiments.distill.train import kl_divergence
+    from experiments.distill.train_extra import self_distill_loss
+
+    student = torch.tensor([[[2.0, 0.0], [0.5, -0.5], [0.0, 0.0]]], requires_grad=True)
+    ref = torch.tensor([[[0.0, 2.0], [1.0, -1.0], [0.0, 0.0]]])
+    labels = torch.tensor([[0, 1, -100]])
+    loss = self_distill_loss(student, ref, labels, [1], alpha=0.0, temperature=1.0)
+    expect = kl_divergence(
+        torch.log_softmax(ref[:, :1, :], dim=-1),
+        torch.log_softmax(student[:, :1, :], dim=-1),
+    )
+    assert abs(float(loss.detach()) - float(expect.detach())) < 1e-5
+    before = float(loss.detach())
+    loss.backward()
+    with torch.no_grad():
+        student -= 0.1 * student.grad
+    after = float(self_distill_loss(student, ref, labels, [1], alpha=0.0, temperature=1.0).detach())
+    assert after < before
+
+
+def test_program_verify_keeps_agreeing_rows():
+    from experiments.distill.verify import filter_verified, infer_answer
+
+    assert infer_answer("Calculate the sum of the first 10 positive integers.") == "55"
+    assert infer_answer("Add 3 and 4.") == "7"
+
+    class Boom:
+        def complete(self, prompt: str) -> str:
+            raise AssertionError(prompt)
+
+    rows = filter_verified(
+        [
+            {"prompt": "Calculate the sum of the first 10 positive integers.", "response": "55"},
+            {"prompt": "Calculate the sum of the first 10 positive integers.", "response": "10"},
+            {"prompt": "Add 3 and 4.", "response": "7"},
+        ],
+        "auto",
+        Boom(),
+        k=3,
+        temperature=0.0,
+    )
+    assert [row["response"] for row in rows] == ["55", "7"]
+    assert all(row["verified"] is True and row["verify_mode"] == "program" and row["correct"] is True for row in rows)
+    free = filter_verified(
+        [{"prompt": "What is a tide?", "response": "a tide"}],
+        "auto",
+        Boom(),
+        temperature=0.0,
+    )
+    assert len(free) == 1
+    assert free[0]["verify_mode"] == "self_consistency"
+
+
+def test_self_consistency_and_judge():
+    from experiments.distill.verify import filter_verified
+
+    class Teacher:
+        def complete(self, prompt: str) -> str:
+            if prompt.startswith("Does the answer"):
+                return "Yes."
+            return "yes"
+
+    kept = filter_verified(
+        [{"prompt": "q", "response": "yes"}],
+        "self_consistency",
+        Teacher(),
+        k=3,
+        temperature=0.7,
+    )
+    assert len(kept) == 1
+    assert kept[0]["verify_votes"] == 3
+    dropped = filter_verified(
+        [{"prompt": "q", "response": "no"}],
+        "self_consistency",
+        Teacher(),
+        k=3,
+        temperature=0.7,
+    )
+    assert dropped == []
+    judged = filter_verified(
+        [{"prompt": "free form question", "response": "because"}],
+        "judge",
+        Teacher(),
+    )
+    assert judged[0]["verified"] is True
+    assert judged[0]["verify_mode"] == "judge"
+    unchanged = [{"prompt": "q", "response": "x", "correct": True}]
+    assert filter_verified(unchanged, "off", None) == unchanged
+
+
+def test_textbook_generate_command_sets_verify_mode():
+    from experiments.distill.screen import build_generate_command
+
+    textbook = build_generate_command(
+        {"name": "textbook", "source": "teacher", "data_op": "textbook", "verify_k": 3},
+        Path("out.jsonl"),
+        0,
+        {"base_url": "http://127.0.0.1:8080/v1", "model": "t", "temperature": 0.0},
+        {},
+        {},
+        [],
+        "base",
+    )
+    assert textbook[textbook.index("--verify-mode") + 1] == "auto"
+    assert textbook[textbook.index("--verify-k") + 1] == "3"
+    rewrite = build_generate_command(
+        {"name": "rewrite", "source": "teacher", "data_op": "rewrite"},
+        Path("out.jsonl"),
+        0,
+        {"base_url": "http://127.0.0.1:8080/v1", "model": "t"},
+        {},
+        {},
+        [],
+        "base",
+    )
+    assert "--verify-mode" not in rewrite
+
+
+def test_promotion_gate_refuses_unlisted_init(tmp_path: Path):
+    from experiments.distill.promotion import gate_promoted_inits, write_promotion
+
+    root = tmp_path / "recovery"
+    for method, init, correct in (("recovery_prune_x2", "prune", 2), ("recovery_base_x2", "base", 2)):
+        run = root / method / "matched" / "seed-0"
+        run.mkdir(parents=True)
+        (run / "eval.json").write_text(json.dumps({"overall": {"correct": correct, "n": 4, "accuracy": correct / 4}}))
+        (run / "meta.json").write_text(json.dumps({"student_init": init}))
+    payload = write_promotion(
+        root,
+        {"recovery": {"compare": [{"init": "recovery_prune_x2", "base": "recovery_base_x2"}]}},
+        "matched",
+    )
+    assert payload is not None
+    assert payload["promoted_inits"] == ["prune"]
+    promo = root / "promotion.json"
+    gate_promoted_inits({"promotion": {"require": False}}, [{"name": "x", "init": "lowrank"}])
+    gate_promoted_inits({"promotion": {"require": True, "file": str(promo)}}, [{"name": "ok", "init": "prune"}])
+    gate_promoted_inits({"promotion": {"require": True, "file": str(promo)}}, [{"name": "base", "init": "base"}])
+    try:
+        gate_promoted_inits({"promotion": {"require": True, "file": str(promo)}}, [{"name": "bad", "init": "lowrank"}])
+    except SystemExit as exc:
+        assert "lowrank" in str(exc)
+    else:
+        raise AssertionError("an unlisted init should be refused")
+    try:
+        gate_promoted_inits({"promotion": {"require": True, "file": str(tmp_path / "missing.json")}}, [{"name": "bad", "init": "prune"}])
+    except SystemExit as exc:
+        assert "missing" in str(exc)
+    else:
+        raise AssertionError("a missing promotion file should be refused")
 
 
 def test_task_arithmetic_adds_the_delta():

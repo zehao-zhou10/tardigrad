@@ -742,6 +742,9 @@ def run_edit_method(
     edit_cfg.update(method.get("edit") or {})
     for seed in seeds:
         for budget in budgets:
+            done = out_dir / str(method["name"]) / str(budget["name"]) / f"seed-{seed}" / "eval.json"
+            if done.exists() and not dry_run and not skip_eval:
+                continue
             run_edit_on_checkpoint(
                 model_path=str(method.get("student_path") or student_path),
                 out_dir=out_dir,

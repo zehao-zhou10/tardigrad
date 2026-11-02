@@ -54,14 +54,32 @@ def hidden_match(student_h, teacher_h, projection=None):
     return torch.nn.functional.mse_loss(student_h.float(), teacher_h.float())
 
 
-def attention_match(student_attn, teacher_attn):
-    """MSE of attention maps after averaging heads down to a shared head count."""
+def attention_match(student_attn, teacher_attn, query_mask=None):
+    """MSE of attention maps after averaging heads down to a shared head count.
+
+    ``query_mask`` is true on response positions. Prompt and pad queries are
+    indexed out of the mean. A mask one shorter than the sequence drops the
+    final query, which has no next-token label.
+    """
     torch = _torch()
     # Expect [B, H, T, T]
     heads = min(student_attn.size(1), teacher_attn.size(1))
     left = _pool_heads(student_attn, heads)
     right = _pool_heads(teacher_attn, heads)
-    return torch.nn.functional.mse_loss(left.float(), right.float())
+    if query_mask is None:
+        return torch.nn.functional.mse_loss(left.float(), right.float())
+    mask = query_mask.to(dtype=torch.bool)
+    queries = left.size(-2)
+    if mask.size(-1) == queries - 1:
+        left = left[:, :, :-1, :]
+        right = right[:, :, :-1, :]
+    elif mask.size(-1) != queries:
+        raise ValueError(f"attention query mask length {mask.size(-1)} does not match {queries}")
+    if int(mask.sum().item()) == 0:
+        return left.sum() * 0.0
+    left_q = left.permute(0, 2, 1, 3)[mask]
+    right_q = right.permute(0, 2, 1, 3)[mask]
+    return torch.nn.functional.mse_loss(left_q.float(), right_q.float())
 
 
 def _pool_heads(attn, heads: int):
