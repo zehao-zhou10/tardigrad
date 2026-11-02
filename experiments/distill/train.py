@@ -176,6 +176,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--grpo-generations", type=int, default=4)
     ap.add_argument("--grpo-max-tokens", type=int, default=32)
     ap.add_argument("--teacher-gen-tokens", type=int, default=0)
+    ap.add_argument("--neftune-alpha", type=float, default=0.0, help="NEFTune noise scale; 0 disables it")
+    ap.add_argument("--ema-decay", type=float, default=0.0, help="EMA decay on trainable weights; 0 disables it")
+    ap.add_argument("--average-last-k", type=int, default=0, help="average the last k checkpoints; 0 disables it")
+    ap.add_argument("--replay-ratio", type=float, default=0.0, help="share of mixed SFT rows taken from replay")
+    ap.add_argument("--replay-source", choices=["pretrain", "smoltalk"], default="pretrain")
+    ap.add_argument("--replay-path", type=Path, default=None)
+    ap.add_argument("--replay-forbidden", type=Path, default=None)
     return ap.parse_args(argv)
 
 
@@ -321,10 +328,115 @@ class CausalCollator:
         return batch
 
 
+def _mix_replay(args, records: list[dict]) -> list[dict]:
+    """Add a decontaminated replay slice. This runs for SFT only."""
+    ratio = float(getattr(args, "replay_ratio", 0) or 0)
+    if ratio <= 0 or args.objective != "sft":
+        return records
+    from experiments.distill.augment import decontaminate_rows, load_replay_rows, mix_replay, read_forbidden_file
+
+    extra = load_replay_rows(
+        args.replay_source,
+        n=max(1, len(records)),
+        seed=args.seed,
+        path=getattr(args, "replay_path", None),
+    )
+    forbidden = [str(row.get("prompt") or "") for row in records]
+    forbidden.extend(read_forbidden_file(getattr(args, "replay_forbidden", None)))
+    extra = decontaminate_rows(extra, [text for text in forbidden if text.strip()])
+    mixed = mix_replay(records, extra, ratio)
+    print(f"replay: {len(records)} train rows + {len(mixed) - len(records)} replay rows from {args.replay_source}")
+    return mixed
+
+
+def _attach_neftune(model, alpha: float) -> None:
+    if not alpha:
+        return
+    from experiments.distill.augment import neftune_noise
+
+    embed = model.get_input_embeddings()
+
+    def _hook(_module, _inputs, output):
+        if embed.training:
+            return neftune_noise(output, alpha)
+        return output
+
+    embed.register_forward_hook(_hook)
+
+
+def _load_checkpoint_state(path: Path) -> dict | None:
+    for name in ("adapter_model.safetensors", "model.safetensors"):
+        file = path / name
+        if file.exists():
+            from safetensors.torch import load_file
+
+            return load_file(str(file))
+    for name in ("adapter_model.bin", "pytorch_model.bin"):
+        file = path / name
+        if file.exists():
+            import torch
+
+            return torch.load(file, map_location="cpu", weights_only=True)
+    return None
+
+
+def _last_checkpoint_states(output_dir: Path, k: int) -> list[dict]:
+    found = []
+    for path in output_dir.glob("checkpoint-*"):
+        try:
+            step = int(path.name.split("-")[-1])
+        except ValueError:
+            continue
+        found.append((step, path))
+    found.sort()
+    states = []
+    for _step, path in found[-k:]:
+        state = _load_checkpoint_state(path)
+        if state:
+            states.append(state)
+    return states
+
+
+def _copy_state(model, state: dict) -> None:
+    import torch
+
+    params = dict(model.named_parameters())
+    with torch.no_grad():
+        for name, value in state.items():
+            if name not in params:
+                continue
+            dest = params[name]
+            dest.copy_(value.to(device=dest.device, dtype=dest.dtype))
+
+
+def _apply_saved_weights(args, model, ema_callback) -> None:
+    """Write EMA weights, or the mean of the last k snapshots, into the model."""
+    decay = float(getattr(args, "ema_decay", 0) or 0)
+    k = int(getattr(args, "average_last_k", 0) or 0)
+    if ema_callback is not None and decay > 0 and k > 1 and getattr(ema_callback, "snapshots", None):
+        from experiments.distill.augment import average_state_dicts
+
+        _copy_state(model, average_state_dicts(ema_callback.snapshots[-k:]))
+        print(f"saved the mean of the last {min(k, len(ema_callback.snapshots))} EMA snapshots")
+        return
+    if ema_callback is not None and decay > 0:
+        ema_callback.apply(model)
+        print(f"saved EMA weights decay={decay}")
+        return
+    if k > 1:
+        from experiments.distill.augment import average_state_dicts
+
+        states = _last_checkpoint_states(args.output_dir, k)
+        if states:
+            _copy_state(model, average_state_dicts(states))
+            print(f"saved the mean of {len(states)} checkpoints")
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     records = load_records(args.data, limit=args.limit)
     objective = args.objective
+    records = _mix_replay(args, records)
 
     # Lazy heavy imports only when needed
     if objective != "sft" or True:  # always need for now, but inside branches
@@ -544,6 +656,56 @@ def main(argv: list[str] | None = None) -> None:
                 return (on_policy_loss, outputs)
             return on_policy_loss
 
+    ema_callback = None
+    if objective == "sft" and float(getattr(args, "neftune_alpha", 0) or 0) > 0:
+        _attach_neftune(model, float(args.neftune_alpha))
+        print(f"neftune: alpha={args.neftune_alpha}")
+    if objective == "sft" and (
+        float(getattr(args, "ema_decay", 0) or 0) > 0 or int(getattr(args, "average_last_k", 0) or 0) > 1
+    ):
+        from transformers import TrainerCallback
+
+        class _EmaCallback(TrainerCallback):
+            def __init__(self, student, decay: float):
+                self.decay = float(decay)
+                self.shadow = {
+                    name: param.detach().clone()
+                    for name, param in student.named_parameters()
+                    if param.requires_grad
+                }
+                self.snapshots: list[dict] = []
+
+            def on_step_end(self, args, state, control, model=None, **kwargs):
+                if self.decay <= 0 or model is None:
+                    return
+                torch = _lazy_torch()
+                with torch.no_grad():
+                    named = list(model.named_parameters())
+                    matched = [name for name, _param in named if name in self.shadow]
+                    if matched:
+                        for name, param in named:
+                            if name not in self.shadow or not param.requires_grad:
+                                continue
+                            self.shadow[name].mul_(self.decay).add_(param.detach(), alpha=1.0 - self.decay)
+                        return
+                    live = [param for _name, param in named if param.requires_grad]
+                    shadow = [tensor for _name, tensor in self.shadow.items()]
+                    if len(live) != len(shadow):
+                        return
+                    for dest, param in zip(shadow, live):
+                        dest.mul_(self.decay).add_(param.detach(), alpha=1.0 - self.decay)
+
+            def on_save(self, args, state, control, model=None, **kwargs):
+                if self.decay <= 0:
+                    return
+                self.snapshots.append({name: tensor.detach().cpu().clone() for name, tensor in self.shadow.items()})
+
+            def apply(self, student) -> None:
+                _copy_state(student, self.shadow)
+
+        decay = float(getattr(args, "ema_decay", 0) or 0)
+        ema_callback = _EmaCallback(model, decay if decay > 0 else 0.0)
+
     if objective == "sft":
         trainer = Trainer(
             model=model,
@@ -551,6 +713,7 @@ def main(argv: list[str] | None = None) -> None:
             train_dataset=dataset,
             data_collator=collator,
             tokenizer=tokenizer,
+            callbacks=[ema_callback] if ema_callback is not None else None,
         )
     elif objective == "logit_kd":
         # Lazy
@@ -880,6 +1043,8 @@ def main(argv: list[str] | None = None) -> None:
         _trainer_mod.check_torch_load_is_safe = lambda: None
     t0 = time.perf_counter()
     trainer.train(resume_from_checkpoint=True if args.resume else None)
+    if objective == "sft":
+        _apply_saved_weights(args, model, ema_callback)
     wall = time.perf_counter() - t0
     steps_done = int(getattr(getattr(trainer, "state", None), "global_step", 0) or 0)
     padded_tokens = steps_done * args.batch_size * args.grad_accum * args.max_seq_length

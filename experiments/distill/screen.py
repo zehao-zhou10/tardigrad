@@ -535,8 +535,11 @@ def method_needs_teacher(method: dict) -> bool:
         return any(method_needs_teacher(step) for step in (method.get("steps") or []))
     if kind == "weight_merge":
         return False
-    if str(method.get("data_op") or "none") in ("rewrite", "textbook", "self_instruct", "difficulty"):
+    if str(method.get("data_op") or "none") in ("rewrite", "textbook", "self_instruct", "difficulty", "magpie"):
         return True
+    teachers = method.get("teachers") or []
+    if teachers:
+        return any("/" not in str(name) for name in teachers)
     return str(method.get("source", "teacher")) == "teacher"
 
 
@@ -581,7 +584,26 @@ def build_generate_command(
         cmd += ["--student-model", str(student_model)]
     elif selection == "pairs" or data_op == "star":
         cmd += ["--student-model", str(base_model)]
-    if source == "teacher" or data_op in ("rewrite", "textbook", "self_instruct", "difficulty"):
+    trace = str(method.get("trace") or "none")
+    if trace != "none":
+        cmd += ["--trace", trace]
+    if method.get("trace_max_chars") is not None:
+        cmd += ["--trace-max-chars", str(method["trace_max_chars"])]
+    if method.get("trace_max_tokens") is not None:
+        cmd += ["--trace-max-tokens", str(method["trace_max_tokens"])]
+    teachers = method.get("teachers") or []
+    if teachers:
+        cmd += ["--teachers", ",".join(str(name) for name in teachers)]
+    if method.get("teacher_policy"):
+        cmd += ["--teacher-policy", str(method["teacher_policy"])]
+    if method.get("mix_ratio") is not None:
+        cmd += ["--mix-ratio", str(method["mix_ratio"])]
+    if method.get("magpie_n"):
+        cmd += ["--magpie-n", str(method["magpie_n"])]
+    if data_cfg.get("forbidden_file"):
+        cmd += ["--forbidden-file", str(data_cfg["forbidden_file"])]
+    long_trace = trace == "long" or bool(method.get("enable_thinking"))
+    if source == "teacher" or data_op in ("rewrite", "textbook", "self_instruct", "difficulty", "magpie"):
         cmd += [
             "--base-url", str(teacher_cfg.get("base_url", "")),
             "--model", str(teacher_cfg.get("model", "")),
@@ -592,14 +614,83 @@ def build_generate_command(
         ]
         if teacher_cfg.get("api_key"):
             cmd += ["--api-key", str(teacher_cfg["api_key"])]
-        if teacher_cfg.get("disable_thinking", True):
+        # Long traces are the only teacher job that turns thinking on.
+        # Other jobs keep the teacher config, which defaults to off.
+        if long_trace:
+            cmd.append("--enable-thinking")
+        elif teacher_cfg.get("disable_thinking", True):
             cmd.append("--disable-thinking")
-        cmd += [
-            "--max-response-chars", str(quality_cfg.get("max_response_chars", 256)),
-            "--max-response-words", str(quality_cfg.get("max_response_words", 48)),
-        ]
+        if trace == "long":
+            chars = int(method.get("trace_max_chars") or 1200)
+            words = int(method.get("trace_max_words") or max(48, chars // 4))
+        elif trace == "short" or data_op == "magpie":
+            chars = int(method.get("trace_max_chars") or quality_cfg.get("max_response_chars", 512))
+            words = int(method.get("trace_max_words") or quality_cfg.get("max_response_words", 96))
+        else:
+            chars = int(quality_cfg.get("max_response_chars", 256))
+            words = int(quality_cfg.get("max_response_words", 48))
+        cmd += ["--max-response-chars", str(chars), "--max-response-words", str(words)]
     if method.get("no_filter"):
         cmd.append("--no-filter")
+    return cmd
+
+
+def quality_limits(method: dict, quality_cfg: dict) -> tuple[int, int]:
+    """Character and word caps for the second quality pass.
+
+    Long traces and Magpie rows use the method cap. Other rows keep the
+    screen default, which is 256 characters and 48 words.
+    """
+    chars = int((quality_cfg or {}).get("max_response_chars", 256))
+    words = int((quality_cfg or {}).get("max_response_words", 48))
+    if method.get("trace_max_chars") is not None:
+        chars = int(method["trace_max_chars"])
+    if method.get("trace_max_words") is not None:
+        words = int(method["trace_max_words"])
+    return chars, words
+
+
+def extra_train_flags(method: dict, train_cfg: dict) -> list[str]:
+    """NEFTune, EMA, checkpoint averaging, and replay flags for one method."""
+    cmd: list[str] = []
+    for flag, key in (
+        ("--neftune-alpha", "neftune_alpha"),
+        ("--ema-decay", "ema_decay"),
+        ("--average-last-k", "average_last_k"),
+        ("--replay-ratio", "replay_ratio"),
+    ):
+        val = method.get(key, train_cfg.get(key))
+        if val is None:
+            continue
+        try:
+            number = float(val)
+        except (TypeError, ValueError):
+            continue
+        if number == 0:
+            continue
+        cmd += [flag, str(val)]
+    ratio = method.get("replay_ratio", train_cfg.get("replay_ratio", 0)) or 0
+    try:
+        replay = float(ratio) > 0
+    except (TypeError, ValueError):
+        replay = False
+    if replay:
+        source = method.get("replay_source", train_cfg.get("replay_source", "pretrain"))
+        cmd += ["--replay-source", str(source or "pretrain")]
+        path = method.get("replay_path", train_cfg.get("replay_path"))
+        if path:
+            cmd += ["--replay-path", str(path)]
+        forbidden = method.get("replay_forbidden", train_cfg.get("replay_forbidden"))
+        if forbidden:
+            cmd += ["--replay-forbidden", str(forbidden)]
+    k = method.get("average_last_k", train_cfg.get("average_last_k", 0)) or 0
+    try:
+        keep = int(k)
+    except (TypeError, ValueError):
+        keep = 0
+    if keep > 1:
+        limit = max(keep, int(train_cfg.get("save_total_limit", 2) or 2))
+        cmd += ["--save-total-limit", str(limit)]
     return cmd
 
 
@@ -693,6 +784,7 @@ def run_chain_method(
                         cmd += ["--kd-teacher-model", str(kd_teacher)]
                     if step_method.get("grpo_generations"):
                         cmd += ["--grpo-generations", str(step_method["grpo_generations"])]
+                    cmd += extra_train_flags(step_method, train_cfg)
                     run(cmd, run_dir / "train.log", dry_run)
                 part_computes.append(read_compute(train_dir))
                 if model_path.exists():
@@ -854,6 +946,14 @@ def main(argv: list[str] | None = None) -> None:
     scaling_rows: list[dict] = []
     forbidden_texts = [item.prompt for item in (selection_items + test_items)]
     forbidden_texts.extend(bench_prompts)
+    if de_cfg.get("extra_prompts"):
+        forbidden_texts.extend(str(prompt) for prompt in de_cfg["extra_prompts"])
+    forbidden_path = out_dir / "_data" / "forbidden.txt"
+    if not args.dry_run:
+        forbidden_path.parent.mkdir(parents=True, exist_ok=True)
+        forbidden_path.write_text("\n".join(forbidden_texts) + ("\n" if forbidden_texts else ""))
+    data_cfg["forbidden_file"] = str(forbidden_path)
+    train_cfg["replay_forbidden"] = str(forbidden_path)
 
     common_generate = [
         "--tasks", ",".join(data_cfg.get("tasks") or []),
@@ -1040,8 +1140,7 @@ def main(argv: list[str] | None = None) -> None:
                     )
                     train_data = overlap_path
             quality_cfg = config.get("quality") or {}
-            q_chars = int(quality_cfg.get("max_response_chars", 256))
-            q_words = int(quality_cfg.get("max_response_words", 48))
+            q_chars, q_words = quality_limits(method, quality_cfg)
             quality_stats: dict = {}
             if train_data.exists() and not args.dry_run:
                 quality_path = data_path.with_suffix(".quality.jsonl")
@@ -1117,6 +1216,7 @@ def main(argv: list[str] | None = None) -> None:
                     val = method.get(key, train_cfg.get(key))
                     if val is not None:
                         cmd += [flag, str(val)]
+                cmd += extra_train_flags(method, train_cfg)
                 return cmd
 
             tune_cfg = config.get("tune") or {}

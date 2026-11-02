@@ -212,10 +212,13 @@ slower. LoRA at sequence length 512 does about 23k tokens/s at batch 8
 little room for a frozen 1.7B teacher. A 400-step LoRA step at batch 8
 is about 2.6x shorter than batch 2 with gradient accumulation 2, and it
 sees twice the tokens. `screen-real` is about 3 GPU hours (range 2-4).
-Stage 1 is about 5 (range 4-7), stage 2 about 3 (range 2-4), stage 3
+Stage 1 is about 8 GPU hours (range 6-11), stage 2 about 3 (range 2-4), stage 3
 about 2 (range 1-3), and the recovery check about 2 (range 1.5-3).
-Teacher generation time does not change. GRPO and the 1.7B hidden-state
-run still dominate stage 1.
+GRPO and the 1.7B hidden-state run still dominate the original stage-1
+set. Short traces, long thinking traces, multi-teacher selection, and
+Magpie add about 3 GPU hours. Long traces and the 1.7B local teacher
+dominate that addition. NEFTune, EMA, and replay each cost about one
+LoRA SFT run. Thinking stays off except for the long-trace teacher job.
 
 Stage 1 scores every checkpoint on `stage1_limit` (or `limit`) items.
 Stage 2, when `stage2_limit` is set, rescores the top `stage2_top_k`
@@ -365,7 +368,9 @@ Keep the run contract: one data file, one training command, one `eval.json`, one
 
 These checks run before a method is ranked. They do not start a new screen by themselves.
 
-Teacher rows must be correct and short. `generate.py` grades each response and drops failures. The screen applies the same filter again to an existing JSONL, so an old file is filtered without a new teacher call. Defaults are 256 characters and 48 words (`quality` in the config). The manifest and `meta.json` store `correct_rate`, `length_pass_rate`, and `pass_rate`. Qwen thinking stays off (`chat_template_kwargs.enable_thinking=false`).
+Teacher rows must be correct and short. `generate.py` grades each response and drops failures. The screen applies the same filter again to an existing JSONL, so an old file is filtered without a new teacher call. Defaults are 256 characters and 48 words (`quality` in the config). The manifest and `meta.json` store `correct_rate`, `length_pass_rate`, and `pass_rate`. Qwen thinking stays off (`chat_template_kwargs.enable_thinking=false`) for normal teacher answers and for baselines. The long-trace method is the one job that turns thinking on.
+
+Short traces ask for a few steps and a final `Answer:` line. The student trains on the steps and the answer. The grader reads the answer line. Long traces are kept when that answer is correct and the trace is under the length cap, then trimmed to the cap. `max_tokens` is the token budget. `trace_max_chars` is the length cap. Multi-teacher selection mixes Qwen with SmolLM2-1.7B-Instruct and SmolLM2-360M-Instruct. The policy is `mix`, `correct`, or `closest`. Magpie asks the teacher for user queries from an empty user turn, drops duplicates and n-gram overlaps with the eval splits, then answers the queries that remain. NEFTune adds noise to SFT embeddings (`neftune_alpha`). EMA tracks trainable weights (`ema_decay`). `average_last_k` saves the mean of the last k EMA snapshots, or the last k checkpoints when EMA is off. Replay mixes decontaminated pretrain text, or SmolTalk when `replay_source` is `smoltalk`, into SFT at `replay_ratio`.
 
 Training prompts are checked against the procedural selection and test items. They are also checked against GSM8K, ARC-Easy, ARC-Challenge, HellaSwag, and IFEval when `decontaminate.download_benchmarks` is true or `experiments/distill/cache/benchmarks.jsonl` exists. A missing download is recorded as `benchmarks_unavailable` and does not stop the run. An exact prompt match drops the row. An n-gram overlap (default 8 words) drops the row when it hits the last `Input:` question, not the shared few-shot lines. Full-prompt n-gram counts are stored as `ngram_overlap_full` and do not drop rows. Counts go to `overlap.json`.
 
@@ -413,6 +418,7 @@ A smoke run adds `--limit 20` and `--skip-decontam`. Reports land in `experiment
 experiments/distill/
   tasks.py              prompt/answer generation and verification
   generate.py           teacher calls, cache, rejection sampling
+  augment.py            traces, multi-teacher, Magpie, NEFTune, EMA, replay
   train.py              LoRA/full SFT student training
   evaluate.py           local HF or OpenAI-compatible evaluation
   screen.py             config-driven method x budget x seed runner

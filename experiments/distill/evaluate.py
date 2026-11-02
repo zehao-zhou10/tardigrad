@@ -278,6 +278,22 @@ def evaluate_local_items(items, complete, batch_size: int):
     return evaluate_items(items, one)
 
 
+def rescore_answer_span(results) -> None:
+    """When a reply has an Answer: line, grade that line."""
+    from tardigrad.eval import TASK_MATCH, score
+
+    from experiments.distill.augment import graded_answer
+
+    for result in results:
+        span = graded_answer(result.prediction or "")
+        if span == (result.prediction or "").strip():
+            continue
+        mode = (result.meta or {}).get("match") or (
+            "refusal" if result.expect_refusal else TASK_MATCH.get(result.task, "contains")
+        )
+        result.correct = bool(span) and bool(score(span, result.answers, mode))
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     tasks = parse_csv(args.tasks, ["copy", "reverse", "sort", "add", "rule", "multihop", "refusal"])
@@ -311,6 +327,7 @@ def main(argv: list[str] | None = None) -> None:
         results = evaluate_items(items, complete)
     else:
         results = evaluate_local_items(items, complete, int(args.batch_size or 1))
+    rescore_answer_span(results)
     test_time_accuracy = None
     test_time_method = None
     if getattr(args, "test_time", None) and not args.base_url and hasattr(complete, "samples"):
@@ -329,13 +346,15 @@ def main(argv: list[str] | None = None) -> None:
             mode = (meta.get("match") if meta else None) or (
                 "refusal" if expect_refusal else TASK_MATCH.get(task, "contains")
             )
-            grades = [bool(score(text, answers, mode)) for text in preds]
+            from experiments.distill.augment import graded_answer
+
+            grades = [bool(score(graded_answer(text), answers, mode)) for text in preds]
             if args.test_time == "majority":
                 pick = majority_vote(preds)
-                picked_correct.append(bool(score(pick, answers, mode)))
+                picked_correct.append(bool(score(graded_answer(pick), answers, mode)))
             else:
                 pick = best_of_n(preds, grades)
-                picked_correct.append(bool(score(pick, answers, mode)))
+                picked_correct.append(bool(score(graded_answer(pick), answers, mode)))
         test_time_accuracy = sum(picked_correct) / len(picked_correct) if picked_correct else 0.0
         test_time_method = args.test_time
 

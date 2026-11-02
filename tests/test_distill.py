@@ -405,14 +405,8 @@ def test_merge_linear_tiny():
 
 
 def test_screen_factors_smoke_dry_run():
-    from experiments.distill.screen import parse_args, main
-    from io import StringIO
-    import sys
-
     cfg = Path("experiments/distill/configs/screen-factors-smoke.yaml")
-    argv = ["--config", str(cfg), "--dry-run"]
-    # dry-run should not raise
-    main(argv)
+    _run_screen_main(["--config", str(cfg), "--dry-run"])
 
 
 def test_quality_filter_and_pass_rates():
@@ -526,10 +520,24 @@ def test_benchmark_prompts_report_missing_cache(tmp_path: Path):
     assert note["benchmarks_unavailable"] is True
 
 
-def test_readiness_smoke_dry_run(tmp_path: Path):
+def _run_screen_main(argv: list[str]) -> None:
+    """Run a screen in-process and restore the screen guard env afterwards."""
+    import os
+
     from experiments.distill.screen import main
 
-    main([
+    previous = os.environ.get("TARDIGRAD_DISTILL_SCREEN")
+    try:
+        main(argv)
+    finally:
+        if previous is None:
+            os.environ.pop("TARDIGRAD_DISTILL_SCREEN", None)
+        else:
+            os.environ["TARDIGRAD_DISTILL_SCREEN"] = previous
+
+
+def test_readiness_smoke_dry_run(tmp_path: Path):
+    _run_screen_main([
         "--config", "experiments/distill/configs/screen-readiness-smoke.yaml",
         "--dry-run",
         "--out-dir", str(tmp_path / "runs"),
@@ -537,9 +545,7 @@ def test_readiness_smoke_dry_run(tmp_path: Path):
 
 
 def test_e2e_smoke_dry_run(tmp_path: Path):
-    from experiments.distill.screen import main
-
-    main([
+    _run_screen_main([
         "--config", "experiments/distill/configs/screen-e2e-smoke.yaml",
         "--dry-run",
         "--out-dir", str(tmp_path / "runs"),
@@ -1154,4 +1160,165 @@ def test_test_meta_drops_selection_score():
     assert "selection_score" not in meta
     assert "benchmark_macro" not in meta
     assert meta["train_flops_total"] == 5
+
+
+def test_trace_grader_and_length_cap():
+    from experiments.distill.augment import (
+        graded_answer,
+        short_cot_prompt,
+        trace_within_cap,
+        trim_trace,
+    )
+
+    prompt = short_cot_prompt("Input: 1 + 1\nOutput:")
+    assert "Answer:" in prompt
+    assert "brief steps" in prompt
+    assert graded_answer("add the ones\nAnswer: 2") == "2"
+    assert graded_answer("2") == "2"
+    long = "think " * 30 + "\nAnswer: 5"
+    assert trace_within_cap(long, max_chars=10, max_tokens=100) is False
+    assert trace_within_cap("step\nAnswer: 5", max_chars=80, max_tokens=8) is True
+    assert trace_within_cap("one two three four", max_chars=80, max_tokens=3) is False
+    trimmed = trim_trace(long, 24)
+    assert trimmed.endswith("Answer: 5")
+    assert len(trimmed) <= 24
+
+
+def test_teacher_policies_and_magpie_cleanup():
+    from experiments.distill.augment import (
+        dedupe_queries,
+        drop_contaminated,
+        extract_magpie_query,
+        select_teacher_answer,
+    )
+
+    rows = [
+        {"teacher": "qwen", "response": "maybe 9", "correct": False},
+        {"teacher": "1.7b", "response": "4", "correct": True},
+        {"teacher": "360m", "response": "four apples", "correct": True},
+    ]
+    picked = select_teacher_answer(rows, "correct", 0.5, "4", index=0)
+    assert picked["teacher"] == "1.7b"
+    assert select_teacher_answer(rows[:1], "correct", 0.5, "4") is None
+    closest = select_teacher_answer(rows, "closest", 0.5, "four apples please", index=0)
+    assert closest["teacher"] == "360m"
+    first = [select_teacher_answer(rows, "mix", 1.0, "4", index=i)["teacher"] for i in range(4)]
+    assert first == ["qwen", "qwen", "qwen", "qwen"]
+    later = select_teacher_answer(rows, "mix", 0.0, "4", index=1)
+    assert later["teacher"] != "qwen"
+
+    queries = dedupe_queries(["  Hello there ", "hello   there", "A second question"])
+    assert queries == ["Hello there", "A second question"]
+    raw = "What is 2 plus 2?<|im_end|>\n<|im_start|>assistant"
+    assert extract_magpie_query(raw) == "What is 2 plus 2?"
+    forbidden = ["What is 2 plus 2? please solve this exact question now"]
+    kept = drop_contaminated(
+        ["What is 2 plus 2? please solve this exact question now", "How do birds fly?"],
+        forbidden,
+        n=8,
+    )
+    assert kept == ["How do birds fly?"]
+
+
+def test_neftune_ema_average_and_replay():
+    import math
+
+    import torch
+
+    from experiments.distill.augment import (
+        average_state_dicts,
+        decontaminate_rows,
+        ema_update,
+        mix_replay,
+        neftune_noise,
+        pretrain_rows,
+        smoltalk_row,
+    )
+
+    torch.manual_seed(0)
+    embeds = torch.zeros(2, 4, 8)
+    noisy = neftune_noise(embeds, alpha=5.0)
+    scale = 5.0 / math.sqrt(4 * 8)
+    assert noisy.shape == embeds.shape
+    assert abs(float(noisy.std()) - scale) < scale
+    assert torch.equal(neftune_noise(embeds, 0.0), embeds)
+
+    ema = {"w": torch.tensor([0.0, 0.0])}
+    updated = ema_update(ema, {"w": torch.tensor([1.0, 3.0])}, decay=0.5)
+    assert torch.allclose(updated["w"], torch.tensor([0.5, 1.5]))
+    mean = average_state_dicts(
+        [{"w": torch.tensor([1.0, 2.0])}, {"w": torch.tensor([3.0, 6.0])}]
+    )
+    assert torch.allclose(mean["w"], torch.tensor([2.0, 4.0]))
+
+    train = [{"prompt": f"q{i}", "response": "a"} for i in range(4)]
+    replay = pretrain_rows(3, seed=1)
+    mixed = mix_replay(train, replay, 0.2)
+    assert len(mixed) == 5
+    assert mixed[-1]["source"] == "pretrain"
+    leaked = "alpha bravo charlie delta echo foxtrot golf hotel"
+    dirty = [{"prompt": leaked, "response": "x", "source": "pretrain"}]
+    assert decontaminate_rows(dirty, [leaked]) == []
+    parsed = smoltalk_row(
+        {"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]}
+    )
+    assert parsed["prompt"] == "Hi"
+    assert parsed["response"] == "Hello"
+    assert smoltalk_row({"messages": [{"role": "user", "content": "Hi"}]}) is None
+
+
+def test_stage1_factor_commands_keep_thinking_off():
+    import yaml
+
+    from experiments.distill.screen import (
+        build_generate_command,
+        extra_train_flags,
+        method_needs_teacher,
+        quality_limits,
+    )
+
+    cfg = yaml.safe_load(Path("experiments/distill/configs/screen-stage1.yaml").read_text())
+    assert cfg["teacher"]["disable_thinking"] is True
+    by_name = {row["name"]: row for row in cfg["methods"]}
+    for name in ("short_cot", "long_trace", "multi_teacher", "magpie", "neftune", "ema", "replay"):
+        assert name in by_name
+    teacher = cfg["teacher"]
+    base = "HuggingFaceTB/SmolLM2-135M"
+
+    def gen(method):
+        return build_generate_command(method, Path("out.jsonl"), 0, teacher, {}, {}, ["--tasks", "add"], base)
+
+    short = gen(by_name["short_cot"])
+    assert "--trace" in short and short[short.index("--trace") + 1] == "short"
+    assert "--disable-thinking" in short
+    assert "--enable-thinking" not in short
+    long = gen(by_name["long_trace"])
+    assert "--enable-thinking" in long
+    assert "--disable-thinking" not in long
+    assert long[long.index("--max-tokens") + 1] == "384"
+    assert "--trace-max-chars" in long
+    multi = gen(by_name["multi_teacher"])
+    assert "SmolLM2-1.7B-Instruct" in multi[multi.index("--teachers") + 1]
+    assert multi[multi.index("--teacher-policy") + 1] == "correct"
+    assert "--disable-thinking" in multi
+    assert method_needs_teacher(by_name["magpie"]) is True
+    assert method_needs_teacher(by_name["long_trace"]) is True
+    assert method_needs_teacher(by_name["neftune"]) is True
+    local_only = {"source": "teacher", "teachers": ["HuggingFaceTB/SmolLM2-360M-Instruct"]}
+    assert method_needs_teacher(local_only) is False
+
+    flags = extra_train_flags(by_name["neftune"], cfg["train"])
+    assert "--neftune-alpha" in flags
+    ema = extra_train_flags(by_name["ema"], cfg["train"])
+    assert "--ema-decay" in ema
+    assert "--average-last-k" in ema
+    assert "--save-total-limit" in ema
+    replay = extra_train_flags(by_name["replay"], {**cfg["train"], "replay_forbidden": "forbidden.txt"})
+    assert replay[replay.index("--replay-ratio") + 1] == "0.2"
+    assert "--replay-source" in replay
+    assert "forbidden.txt" in replay
+    assert extra_train_flags({"objective": "sft"}, cfg["train"]) == []
+    assert quality_limits({}, {}) == (256, 48)
+    assert quality_limits(by_name["long_trace"], {}) == (1500, 400)
+    assert quality_limits(by_name["short_cot"], {}) == (512, 96)
 

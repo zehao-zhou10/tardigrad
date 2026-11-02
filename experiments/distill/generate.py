@@ -77,7 +77,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--student-model", default=None, help="local HF model used to sample incorrect rejected responses")
     ap.add_argument(
         "--data-op",
-        choices=["none", "rewrite", "textbook", "self_instruct", "difficulty", "curriculum", "star"],
+        choices=["none", "rewrite", "textbook", "self_instruct", "difficulty", "curriculum", "star", "magpie"],
         default="none",
         help="data recipe; graded rows are kept only when the grader accepts them",
     )
@@ -99,6 +99,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Qwen3 chat templates: set chat_template_kwargs.enable_thinking=false",
     )
+    ap.add_argument(
+        "--enable-thinking",
+        action="store_true",
+        help="turn thinking on for this teacher job only",
+    )
+    ap.add_argument("--trace", choices=["none", "short", "long"], default="none")
+    ap.add_argument("--trace-max-chars", type=int, default=1200)
+    ap.add_argument(
+        "--trace-max-tokens",
+        type=int,
+        default=0,
+        help="drop a long trace with more words than this; 0 uses --max-tokens",
+    )
+    ap.add_argument("--teachers", default="", help="comma-separated teacher ids; the first is the mix anchor")
+    ap.add_argument("--teacher-policy", choices=["mix", "correct", "closest"], default="mix")
+    ap.add_argument("--mix-ratio", type=float, default=0.5)
+    ap.add_argument("--magpie-n", type=int, default=0, help="how many empty-turn queries to ask for")
+    ap.add_argument("--forbidden-file", type=Path, default=None)
     ap.add_argument("--max-response-chars", type=int, default=256)
     ap.add_argument("--max-response-words", type=int, default=48)
     return ap.parse_args(argv)
@@ -114,39 +132,68 @@ class Teacher:
         self.top_p = args.top_p
         self.max_tokens = args.max_tokens
         self.timeout = args.timeout
-        self.disable_thinking = bool(args.disable_thinking)
+        # Thinking stays off unless this job passes --enable-thinking.
+        self.thinking_on = bool(getattr(args, "enable_thinking", False))
+        self.disable_thinking = bool(args.disable_thinking) and not self.thinking_on
         if not self.base_url:
             raise SystemExit("--base-url is required for --source teacher")
         if not self.model:
             raise SystemExit("--model is required for --source teacher")
 
+    def _thinking_payload(self, payload: dict) -> dict:
+        if self.thinking_on:
+            payload["chat_template_kwargs"] = {"enable_thinking": True}
+        elif self.disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        return payload
+
     def complete(self, prompt: str) -> str:
         if self.api == "chat":
             url = f"{self.base_url}/chat/completions"
-            payload = {
-                "model": self.model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": self.temperature,
-                "top_p": self.top_p,
-                "max_tokens": self.max_tokens,
-            }
-            if getattr(self, "disable_thinking", False):
-                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            payload = self._thinking_payload(
+                {
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": self.temperature,
+                    "top_p": self.top_p,
+                    "max_tokens": self.max_tokens,
+                }
+            )
         else:
             url = f"{self.base_url}/completions"
-            payload = {
+            payload = self._thinking_payload(
+                {
+                    "model": self.model,
+                    "prompt": prompt,
+                    "temperature": self.temperature,
+                    "top_p": self.top_p,
+                    "max_tokens": self.max_tokens,
+                }
+            )
+
+        return self._post_text(url, payload, chat=self.api == "chat")
+
+    def complete_prefill(self, prompt: str) -> str:
+        """Completion on a raw prefix. Magpie uses this for an empty user turn."""
+        url = f"{self.base_url}/completions"
+        payload = self._thinking_payload(
+            {
                 "model": self.model,
                 "prompt": prompt,
                 "temperature": self.temperature,
                 "top_p": self.top_p,
                 "max_tokens": self.max_tokens,
             }
+        )
+        # The prefix is the empty user turn. Do not send a thinking flag.
+        payload.pop("chat_template_kwargs", None)
+        return self._post_text(url, payload, chat=False)
 
+    def _post_text(self, url: str, payload: dict, chat: bool) -> str:
         data = json.dumps(payload).encode()
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-
         last_error: Exception | None = None
         for attempt in range(3):
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
@@ -154,8 +201,8 @@ class Teacher:
                 with urllib.request.urlopen(req, timeout=self.timeout) as response:
                     body = json.load(response)
                 choice = body["choices"][0]
-                if self.api == "chat":
-                    return (choice.get("message", {}).get("content") or "").strip()
+                if chat:
+                    return _chat_message_text(choice, keep_reasoning=self.thinking_on)
                 return (choice.get("text") or "").strip()
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode(errors="replace")[:300]
@@ -168,16 +215,32 @@ class Teacher:
         raise RuntimeError(str(last_error) if last_error else "teacher request failed")
 
 
-def cache_key(args: argparse.Namespace, item: DistillItem, sample: int) -> str:
+def _chat_message_text(choice: dict, keep_reasoning: bool) -> str:
+    """Join thinking text and the answer when this job asked for a long trace."""
+    message = choice.get("message") or {}
+    content = (message.get("content") or "").strip()
+    if not keep_reasoning:
+        return content
+    reasoning = (message.get("reasoning_content") or message.get("reasoning") or "").strip()
+    if reasoning and content:
+        if content.lower().startswith("answer:"):
+            return f"{reasoning}\n{content}"
+        return f"{reasoning}\nAnswer: {content}"
+    return content or reasoning
+
+
+def cache_key(args: argparse.Namespace, item: DistillItem, sample: int, prompt: str | None = None) -> str:
     payload = {
         "source": args.source,
         "teacher": args.model,
         "api": args.api,
-        "prompt": item.prompt,
+        "prompt": prompt if prompt is not None else item.prompt,
         "sample": sample,
         "temperature": args.temperature,
         "top_p": args.top_p,
         "max_tokens": args.max_tokens,
+        "trace": getattr(args, "trace", "none"),
+        "thinking": bool(getattr(args, "enable_thinking", False)),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -263,6 +326,9 @@ def main(argv: list[str] | None = None) -> None:
     elif args.data_op in ("rewrite", "textbook", "self_instruct", "difficulty"):
         records.extend(_data_op_records(args, items, teacher))
         items = []
+    elif args.data_op == "magpie":
+        records.extend(_magpie_records(args, teacher))
+        items = []
     for i, item in enumerate(items, 1):
         if args.prompts_only:
             records.append(
@@ -282,15 +348,7 @@ def main(argv: list[str] | None = None) -> None:
             samples = [(0, response, True)]
         else:
             assert teacher is not None
-            samples = []
-            for sample_idx in range(args.samples_per_prompt):
-                key = cache_key(args, item, sample_idx)
-                response = cached_response(args.cache_dir, key)
-                if response is None:
-                    response = teacher.complete(item.prompt)
-                    store_cache(args.cache_dir, key, response)
-                is_correct = score_response(item, response)
-                samples.append((sample_idx, response, is_correct))
+            samples = _teacher_samples(args, teacher, item)
 
         # Determine valid responses based on scoring
         if scoring == "none":
@@ -420,6 +478,9 @@ def main(argv: list[str] | None = None) -> None:
         "temperature": args.temperature,
         "top_p": args.top_p,
         "max_tokens": args.max_tokens,
+        "trace": getattr(args, "trace", "none"),
+        "thinking": bool(getattr(args, "enable_thinking", False)),
+        "teacher_policy": getattr(args, "teacher_policy", "mix"),
         "prompts": len(items),
         "records": len(records),
         "quality": quality,
@@ -434,6 +495,249 @@ def main(argv: list[str] | None = None) -> None:
 
 
 _STUDENT_CACHE: dict = {}
+
+
+def _teacher_names(args) -> list[str]:
+    names = [part.strip() for part in str(getattr(args, "teachers", "") or "").split(",") if part.strip()]
+    if names:
+        return names
+    return [str(args.model)]
+
+
+def _sent_prompt(args, item: DistillItem) -> str:
+    if getattr(args, "trace", "none") == "short":
+        from experiments.distill.augment import short_cot_prompt
+
+        return short_cot_prompt(item.prompt)
+    return item.prompt
+
+
+def _grade_generated(args, item: DistillItem, response: str) -> bool:
+    if getattr(args, "trace", "none") == "none":
+        return score_response(item, response)
+    from experiments.distill.augment import graded_answer
+
+    return score_response(item, graded_answer(response))
+
+
+def _keep_trace(args, response: str, correct: bool) -> str | None:
+    """Long traces stay only when the final answer is correct and under the cap."""
+    if getattr(args, "trace", "none") != "long":
+        return response
+    from experiments.distill.augment import trace_within_cap, trim_trace
+
+    cap = int(getattr(args, "trace_max_chars", 1200) or 0)
+    budget = int(getattr(args, "trace_max_tokens", 0) or 0)
+    if budget <= 0:
+        budget = int(getattr(args, "max_tokens", 0) or 0)
+    if not correct or not trace_within_cap(response, cap, budget):
+        return None
+    return trim_trace(response, cap)
+
+
+def _cached_complete(args, teacher, item: DistillItem, sample_idx: int, model_name: str, prompt: str) -> str:
+    from experiments.distill.augment import is_router_teacher
+
+    key = cache_key(args, item, sample_idx, prompt=f"{model_name}\n{prompt}")
+    response = cached_response(args.cache_dir, key)
+    if response is not None:
+        return response
+    if is_router_teacher(model_name):
+        response = teacher.complete(prompt)
+    else:
+        response = _local_complete(model_name, prompt, float(args.temperature or 0.0), int(args.max_tokens))
+    store_cache(args.cache_dir, key, response)
+    return response
+
+
+def _finish_sample(args, sample_idx: int, response: str, correct: bool) -> tuple[int, str, bool] | None:
+    kept = _keep_trace(args, response, correct)
+    if kept is None:
+        return None
+    graded = True if args.trace == "long" else correct
+    return (sample_idx, kept, graded)
+
+
+def _teacher_samples(args, teacher, item: DistillItem) -> list[tuple[int, str, bool]]:
+    from experiments.distill.augment import is_router_teacher, select_teacher_answer
+
+    prompt = _sent_prompt(args, item)
+    names = _teacher_names(args)
+    if len(names) == 1:
+        samples = []
+        for sample_idx in range(args.samples_per_prompt):
+            response = _cached_complete(args, teacher, item, sample_idx, names[0], prompt)
+            correct = _grade_generated(args, item, response)
+            row = _finish_sample(args, sample_idx, response, correct)
+            if row is not None:
+                samples.append(row)
+        return samples
+
+    router = [name for name in names if is_router_teacher(name)]
+    local = [name for name in names if not is_router_teacher(name)]
+    by_sample: dict[int, list[dict]] = {i: [] for i in range(args.samples_per_prompt)}
+    for sample_idx in by_sample:
+        for name in router:
+            text = _cached_complete(args, teacher, item, sample_idx, name, prompt)
+            by_sample[sample_idx].append(
+                {"teacher": name, "response": text, "correct": _grade_generated(args, item, text)}
+            )
+
+    def _fill_local() -> None:
+        for sample_idx in by_sample:
+            for name in local:
+                text = _cached_complete(args, teacher, item, sample_idx, name, prompt)
+                by_sample[sample_idx].append(
+                    {"teacher": name, "response": text, "correct": _grade_generated(args, item, text)}
+                )
+
+    if local:
+        _with_router_freed(args, _fill_local)
+    samples = []
+    for sample_idx, candidates in by_sample.items():
+        chosen = select_teacher_answer(
+            candidates,
+            str(getattr(args, "teacher_policy", "mix")),
+            float(getattr(args, "mix_ratio", 0.5)),
+            item.answers[0] if item.answers else "",
+            index=sample_idx,
+        )
+        if chosen is None:
+            continue
+        row = _finish_sample(args, sample_idx, str(chosen["response"]), bool(chosen.get("correct")))
+        if row is not None:
+            samples.append(row)
+    return samples
+
+
+def _with_router_freed(args, fn):
+    """Unload Qwen while a local teacher runs, then load it again for later jobs.
+
+    The screen window still unloads Qwen when teacher generation ends.
+    """
+    from experiments.distill.teacher_vram import load_model, model_status, router_root, unload_model
+
+    root = ""
+    model_id = str(getattr(args, "model", "") or "")
+    base = str(getattr(args, "base_url", "") or "")
+    was_loaded = False
+    if base and model_id and "/" not in model_id:
+        root = router_root(base)
+        try:
+            was_loaded = model_status(root, model_id) == "loaded"
+        except Exception:
+            was_loaded = False
+        if was_loaded:
+            unload_model(root, model_id)
+    try:
+        return fn()
+    finally:
+        _release_local_teachers()
+        if was_loaded and root:
+            load_model(root, model_id)
+
+
+def _release_local_teachers() -> None:
+    _STUDENT_CACHE.clear()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _local_complete(model_name: str, prompt: str, temperature: float, max_new: int) -> str:
+    """One full reply from a local HF teacher. The reply is not cut to the first line."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    cached = _STUDENT_CACHE.get(model_name)
+    if cached is None:
+        tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=dtype)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model.to(device)
+        model.eval()
+        cached = (model, tokenizer, device)
+        _STUDENT_CACHE[model_name] = cached
+    model, tokenizer, device = cached
+    if getattr(tokenizer, "chat_template", None):
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+    else:
+        rendered = prompt
+    encoded = tokenizer(rendered, return_tensors="pt").to(device)
+    with torch.inference_mode():
+        generated = model.generate(
+            **encoded,
+            max_new_tokens=max(1, int(max_new)),
+            do_sample=temperature > 0,
+            temperature=temperature if temperature > 0 else None,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+    width = int(encoded["input_ids"].shape[1])
+    return tokenizer.decode(generated[0][width:], skip_special_tokens=True).strip()
+
+
+def _magpie_records(args, teacher) -> list[dict]:
+    """Ask for user queries from an empty user turn, then answer the ones we keep."""
+    from experiments.distill.augment import (
+        MAGPIE_USER_PREFIX,
+        dedupe_queries,
+        drop_contaminated,
+        extract_magpie_query,
+        read_forbidden_file,
+    )
+
+    if teacher is None:
+        raise SystemExit("--data-op magpie needs --source teacher")
+    count = int(getattr(args, "magpie_n", 0) or 0) or int(args.n or 0) or 8
+    queries = []
+    for index in range(count):
+        key = cache_key(
+            args,
+            DistillItem(prompt="magpie", answers=(), task="magpie", difficulty=0, variant="gold"),
+            index,
+            prompt=f"magpie\n{MAGPIE_USER_PREFIX}\n{index}",
+        )
+        text = cached_response(args.cache_dir, key)
+        if text is None:
+            text = teacher.complete_prefill(MAGPIE_USER_PREFIX)
+            store_cache(args.cache_dir, key, text)
+        query = extract_magpie_query(text)
+        if query:
+            queries.append(query)
+    queries = dedupe_queries(queries)
+    forbidden = read_forbidden_file(getattr(args, "forbidden_file", None))
+    queries = drop_contaminated(queries, forbidden, n=8)
+    records = []
+    for query in queries:
+        answer = teacher.complete(query)
+        if not answer.strip():
+            continue
+        records.append(
+            {
+                "prompt": query,
+                "response": answer,
+                "task": "magpie",
+                "difficulty": 0,
+                "variant": "gold",
+                "answers": [answer],
+                "correct": True,
+                "source": "teacher",
+                "teacher": args.model,
+                "data_op": "magpie",
+            }
+        )
+    return records
 
 
 def answer_line(text: str) -> str:
