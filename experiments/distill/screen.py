@@ -31,6 +31,11 @@ from pathlib import Path
 import yaml
 
 from experiments.distill.stats import apply_compute_cap
+from experiments.distill.screen_factors import (
+    run_branch_train_merge_method,
+    run_weight_merge_method,
+    student_model_for_config,
+)
 from tardigrad.eval import build_disjoint_splits, contamination_report, prompt_hash
 
 # Generation factors that can be gridded (for cartesian/OFAT/pairwise)
@@ -466,8 +471,14 @@ def main(argv: list[str] | None = None) -> None:
     if not base_model:
         raise SystemExit("config needs base_model")
 
+    student_path, student_init_meta, init_overhead = student_model_for_config(
+        config, out_dir, dry_run=args.dry_run
+    )
+
     compute_cfg = config.get("compute") or {}
     token_cap = args.token_cap if args.token_cap is not None else compute_cfg.get("train_token_cap")
+    if token_cap is not None and int(token_cap) > 0 and init_overhead:
+        token_cap = max(1, int(token_cap) - int(init_overhead))
     step_cap = compute_cfg.get("step_cap")
     top_k = args.top_k if args.top_k is not None else int(compute_cfg.get("top_k", 1))
     budgets = [apply_compute_cap(b, token_cap=token_cap, step_cap=step_cap) for b in budget_list(config)]
@@ -519,6 +530,39 @@ def main(argv: list[str] | None = None) -> None:
 
     for method in methods:
         method_name = str(method["name"])
+        kind = str(method.get("kind", "distill")).lower()
+        active_student = str(method.get("student_path") or student_path)
+        if method.get("init"):
+            from experiments.distill.student_init import resolve_student_init
+
+            active_student, init_meta = resolve_student_init(
+                base_model=base_model,
+                student_cfg={"init": method["init"], **(method.get("student") or {})},
+                cache_dir=Path(data_cfg.get("cache_dir", "experiments/distill/cache")) / "students",
+                dry_run=args.dry_run,
+            )
+        else:
+            init_meta = student_init_meta
+
+        if kind == "weight_merge":
+            for budget in budgets:
+                for seed in seeds:
+                    run_weight_merge_method(
+                        method=method,
+                        out_dir=out_dir,
+                        budget=budget,
+                        seed=seed,
+                        eval_command=eval_command,
+                        eval_cfg=eval_cfg,
+                        data_cfg=data_cfg,
+                        split_name=split_name,
+                        run=run,
+                        dry_run=args.dry_run,
+                        skip_eval=args.skip_eval,
+                        limit=args.limit,
+                    )
+            continue
+
         source = method.get("source", "teacher")
         samples = int(method.get("samples_per_prompt", 1))
         keep = method.get("keep", method.get("selection", "first"))
@@ -568,6 +612,71 @@ def main(argv: list[str] | None = None) -> None:
                     print(f"contamination: dropped {dropped['dropped']} training rows from {data_path.name}")
             train_data = clean_path if clean_path.exists() else data_path
             teacher_tokens = teacher_token_estimate(data_path)
+
+            def build_train_cmd(*, student_path: str, data: Path, train_dir: Path, max_tokens: int, max_steps: int):
+                cmd = [
+                    sys.executable, "-m", "experiments.distill.train",
+                    "--base-model", str(student_path),
+                    "--data", str(data),
+                    "--output-dir", str(train_dir),
+                    "--max-tokens", str(max_tokens),
+                    "--max-steps", str(max_steps),
+                    "--batch-size", str(train_cfg.get("batch_size", 4)),
+                    "--grad-accum", str(train_cfg.get("grad_accum", 4)),
+                    "--lr", str(method.get("lr", train_cfg.get("lr", 2e-4))),
+                    "--max-seq-length", str(train_cfg.get("max_seq_length", 1024)),
+                    "--logging-steps", str(train_cfg.get("logging_steps", 10)),
+                    "--save-steps", str(train_cfg.get("save_steps", 100)),
+                    "--seed", str(seed),
+                    "--objective", str(method.get("objective", "sft")),
+                ]
+                if train_cfg.get("limit"):
+                    cmd += ["--limit", str(train_cfg["limit"])]
+                if train_cfg.get("gradient_checkpointing"):
+                    cmd.append("--gradient-checkpointing")
+                if train_cfg.get("full_finetune"):
+                    cmd.append("--full-finetune")
+                else:
+                    cmd.append("--merge-lora")
+                kd_teacher = method.get("kd_teacher_model") or train_cfg.get("kd_teacher_model")
+                if kd_teacher:
+                    cmd += ["--kd-teacher-model", str(kd_teacher)]
+                for flag, key in (
+                    ("--kd-alpha", "kd_alpha"),
+                    ("--kd-temperature", "kd_temperature"),
+                    ("--on-policy-lambda", "on_policy_lambda"),
+                    ("--on-policy-beta", "on_policy_beta"),
+                ):
+                    val = method.get(key, train_cfg.get(key))
+                    if val is not None:
+                        cmd += [flag, str(val)]
+                return cmd
+
+            if kind == "branch_train_merge":
+                cap_left = int(budgets[0].get("max_tokens") or 0) if budgets else 0
+                for budget in budgets:
+                    run_branch_train_merge_method(
+                        method=method,
+                        out_dir=out_dir,
+                        budget=budget,
+                        seed=seed,
+                        train_data=train_data,
+                        student_path=active_student,
+                        train_cfg=train_cfg,
+                        method_train_cmd_builder=build_train_cmd,
+                        eval_command=eval_command,
+                        eval_cfg=eval_cfg,
+                        data_cfg=data_cfg,
+                        split_name=split_name,
+                        run=run,
+                        dry_run=args.dry_run,
+                        skip_train=args.skip_train,
+                        skip_eval=args.skip_eval,
+                        token_cap_remaining=int(budget.get("max_tokens") or cap_left),
+                        limit=args.limit,
+                    )
+                continue
+
             for budget in budgets:
                 budget_name = str(budget["name"])
                 run_dir = out_dir / method_name / budget_name / f"seed-{seed}"
@@ -580,42 +689,13 @@ def main(argv: list[str] | None = None) -> None:
                 max_steps = int(budget.get("max_steps", 0))
                 model_path = train_dir / ("final" if train_cfg.get("full_finetune") else "merged")
                 if not args.skip_train and not model_path.exists():
-                    cmd = [
-                        sys.executable, "-m", "experiments.distill.train",
-                        "--base-model", str(base_model),
-                        "--data", str(train_data),
-                        "--output-dir", str(train_dir),
-                        "--max-tokens", str(max_tokens),
-                        "--max-steps", str(max_steps),
-                        "--batch-size", str(train_cfg.get("batch_size", 4)),
-                        "--grad-accum", str(train_cfg.get("grad_accum", 4)),
-                        "--lr", str(method.get("lr", train_cfg.get("lr", 2e-4))),
-                        "--max-seq-length", str(train_cfg.get("max_seq_length", 1024)),
-                        "--logging-steps", str(train_cfg.get("logging_steps", 10)),
-                        "--save-steps", str(train_cfg.get("save_steps", 100)),
-                        "--seed", str(seed),
-                        "--objective", str(method.get("objective", "sft")),
-                    ]
-                    if train_cfg.get("limit"):
-                        cmd += ["--limit", str(train_cfg["limit"])]
-                    if train_cfg.get("gradient_checkpointing"):
-                        cmd.append("--gradient-checkpointing")
-                    if train_cfg.get("full_finetune"):
-                        cmd.append("--full-finetune")
-                    else:
-                        cmd.append("--merge-lora")
-                    kd_teacher = method.get("kd_teacher_model") or train_cfg.get("kd_teacher_model")
-                    if kd_teacher:
-                        cmd += ["--kd-teacher-model", str(kd_teacher)]
-                    for flag, key in (
-                        ("--kd-alpha", "kd_alpha"),
-                        ("--kd-temperature", "kd_temperature"),
-                        ("--on-policy-lambda", "on_policy_lambda"),
-                        ("--on-policy-beta", "on_policy_beta"),
-                    ):
-                        val = method.get(key, train_cfg.get(key))
-                        if val is not None:
-                            cmd += [flag, str(val)]
+                    cmd = build_train_cmd(
+                        student_path=active_student,
+                        data=train_data,
+                        train_dir=train_dir,
+                        max_tokens=max_tokens,
+                        max_steps=max_steps,
+                    )
                     train_wall = run(cmd, run_dir / "train.log", args.dry_run)
                 else:
                     train_wall = 0.0
@@ -661,6 +741,11 @@ def main(argv: list[str] | None = None) -> None:
                     "max_steps": max_steps,
                     "token_cap": token_cap,
                     "base_model": base_model,
+                    "student_init": init_meta.get("init", "base"),
+                    "student_path": active_student,
+                    "student_params": init_meta.get("student_params"),
+                    "init_budget_tokens": init_meta.get("init_budget_tokens", 0),
+                    "init_wall_seconds": init_meta.get("init_wall_seconds", 0),
                     "teacher": teacher_cfg.get("model"),
                     "records": manifest.get("records", dropped.get("kept") or 0),
                     "contaminated_dropped": dropped.get("dropped", 0),

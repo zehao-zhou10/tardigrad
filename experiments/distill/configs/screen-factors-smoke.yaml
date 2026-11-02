@@ -1,0 +1,113 @@
+# Smoke validation for init / merge / branch-train-merge factors.
+# Order matters: train methods first, then weight_merge sources.
+name: screen-factors-smoke
+base_model: HuggingFaceTB/SmolLM2-135M
+
+student:
+  init: base
+  source_model: HuggingFaceTB/SmolLM2-360M
+  target_params: 135000000
+  calibration_limit: 8
+  lowrank_rank: 32
+
+teacher:
+  base_url: http://172.22.0.1:8080/v1
+  model: "Qwen 3.8 27B UD-Q3_K_XL"
+  api: chat
+  temperature: 0.0
+  max_tokens: 32
+  disable_thinking: true
+
+data:
+  tasks: [copy, add]
+  variants: [gold]
+  n: 4
+  shots: 1
+  lengths: [2]
+  seed: 1
+  cache_dir: experiments/distill/cache
+
+methods:
+  - name: ground_truth_base
+    source: answer
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+
+  - name: ground_truth_prune
+    source: answer
+    init: prune
+    student:
+      calibration_limit: 8
+
+  - name: ground_truth_lowrank
+    source: answer
+    init: lowrank
+    student:
+      calibration_limit: 8
+      lowrank_rank: 32
+
+  - name: joint_gt
+    source: answer
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+
+  - name: branch_specialists
+    kind: branch_train_merge
+    source: answer
+    reference_method: joint_gt
+    branches:
+      - name: seq
+        tasks: [copy]
+      - name: math
+        tasks: [add]
+    merge:
+      strategy: ties
+      weights: [1.0, 1.0]
+
+  - name: merge_linear_gt
+    kind: weight_merge
+    merge:
+      strategy: linear
+      sources:
+        - {method: ground_truth_base, budget: tiny, seed: 0}
+        - {method: ground_truth_prune, budget: tiny, seed: 0}
+      weights: [0.5, 0.5]
+
+budgets:
+  - name: tiny
+    max_steps: 8
+    max_tokens: 16384
+
+seeds: [0]
+
+compute:
+  train_token_cap: 16384
+  top_k: 1
+
+train:
+  batch_size: 2
+  grad_accum: 1
+  lr: 1.0e-4
+  max_seq_length: 128
+  logging_steps: 2
+  save_steps: 100
+  merge_lora: true
+  gradient_checkpointing: true
+
+eval:
+  split: selection
+  tasks: [copy, add]
+  variants: [gold]
+  lengths: [2]
+  n: 20
+  shots: 1
+  max_tokens: 32
+
+baselines:
+  include_base: false
+  include_teacher: false
+
+lm_eval:
+  enabled: false

@@ -1,0 +1,126 @@
+# Example screen layout with student init axis and post-hoc merges.
+# Not intended to run as-is without a long GPU window.
+name: screen-factors-example
+base_model: HuggingFaceTB/SmolLM2-135M
+
+student:
+  init: base
+  source_model: HuggingFaceTB/SmolLM2-360M
+  target_params: 135000000
+  calibration_limit: 64
+  lowrank_rank: 64
+
+teacher:
+  base_url: http://172.22.0.1:8080/v1
+  model: "Qwen 3.8 27B UD-Q3_K_XL"
+  api: chat
+  temperature: 0.7
+  max_tokens: 128
+  disable_thinking: true
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold, counterfactual, none]
+  n: 12
+  shots: 2
+  seed: 1
+  cache_dir: experiments/distill/cache
+
+methods:
+  - name: ground_truth
+    source: answer
+
+  - name: teacher_sft
+    source: teacher
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+
+  - name: ground_truth_pruned_student
+    source: answer
+    init: prune
+
+  - name: teacher_sft_lowrank_student
+    source: teacher
+    init: lowrank
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+
+  - name: joint_all_tasks
+    source: teacher
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+
+  - name: branch_by_task_family
+    kind: branch_train_merge
+    source: teacher
+    reference_method: joint_all_tasks
+    samples_per_prompt: 1
+    scoring: verifier
+    selection: first
+    branches:
+      - name: seq
+        tasks: [copy, reverse]
+      - name: reasoning
+        tasks: [multihop, refusal]
+      - name: math
+        tasks: [add]
+    merge:
+      strategy: ties
+
+  - name: merge_top_linear
+    kind: weight_merge
+    merge:
+      strategy: linear
+      sources:
+        - {method: ground_truth, budget: 1m, seed: 0}
+        - {method: teacher_sft, budget: 1m, seed: 0}
+        - {method: teacher_sft, budget: 1m, seed: 1}
+      weights: [0.34, 0.33, 0.33]
+
+  - name: merge_top_ties
+    kind: weight_merge
+    merge:
+      strategy: ties
+      reset_threshold: 0.05
+      sources:
+        - {method: rejection, budget: 1m, seed: 0}
+        - {method: rejection, budget: 1m, seed: 1}
+
+budgets:
+  - name: 1m
+    max_tokens: 1000000
+
+seeds: [0, 1, 2]
+
+compute:
+  train_token_cap: 1000000
+  top_k: 2
+
+train:
+  batch_size: 2
+  grad_accum: 2
+  lr: 2.0e-4
+  max_seq_length: 512
+  merge_lora: true
+  gradient_checkpointing: true
+
+eval:
+  split: selection
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold, counterfactual, none]
+  n: 80
+  shots: 2
+  max_tokens: 32
+
+baselines:
+  base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+  include_base: true
+  include_teacher: true
+
+lm_eval:
+  enabled: true
+  once: true
+  limit: 20

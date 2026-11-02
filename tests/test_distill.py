@@ -309,3 +309,57 @@ def test_compute_budget_cap_never_raises():
     assert filled["max_steps"] == 6
     steps = apply_compute_cap({"max_steps": 100}, step_cap=6)
     assert steps["max_steps"] == 6
+
+
+def test_student_init_fingerprint_and_budget():
+    from experiments.distill.student_init import config_fingerprint, estimate_init_budget_tokens, load_calibration_texts
+
+    fp = config_fingerprint({"init": "prune", "source_model": "A"}, "B")
+    assert len(fp) == 16
+    texts = load_calibration_texts(None, 2)
+    assert len(texts) == 2
+    tok = estimate_init_budget_tokens(texts, 360_000_000, passes=2)
+    assert tok > 0
+
+
+def test_branch_split_jsonl(tmp_path: Path):
+    from experiments.distill.branch_train import per_branch_token_budget, split_jsonl_by_branches
+
+    src = tmp_path / "data.jsonl"
+    src.write_text(
+        json.dumps({"prompt": "p1", "response": "r1", "task": "copy"}) + "\n"
+        + json.dumps({"prompt": "p2", "response": "r2", "task": "add"}) + "\n"
+    )
+    branches = [{"name": "seq", "tasks": ["copy"]}, {"name": "math", "tasks": ["add"]}]
+    parts = split_jsonl_by_branches(src, branches)
+    assert "copy" in parts["seq"].read_text()
+    assert "add" in parts["math"].read_text()
+    budgets = per_branch_token_budget(1000, branches)
+    assert budgets["seq"] == budgets["math"] == 500
+
+
+def test_merge_linear_tiny():
+    try:
+        import torch
+    except ImportError:
+        import pytest
+
+        pytest.skip("torch not available")
+    from experiments.distill.merge_weights import linear_merge
+
+    a = {"w": torch.tensor([[1.0, 0.0], [0.0, 1.0]])}
+    b = {"w": torch.tensor([[3.0, 0.0], [0.0, 3.0]])}
+    m = linear_merge([a, b], [0.5, 0.5])
+    assert float(m["w"][0, 0]) == 2.0
+
+
+def test_screen_factors_smoke_dry_run():
+    from experiments.distill.screen import parse_args, main
+    from io import StringIO
+    import sys
+
+    cfg = Path("experiments/distill/configs/screen-factors-smoke.yaml")
+    argv = ["--config", str(cfg), "--dry-run"]
+    # dry-run should not raise
+    main(argv)
+
