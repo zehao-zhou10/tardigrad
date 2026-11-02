@@ -352,6 +352,12 @@ That script does not stop or reconfigure the llama-server container.
 
 `scaling.json` compares the lowest and highest step budget for each method. The run prints `FLAG scaling` when the longer run scores lower, or when both scores stay near zero.
 
+End-to-end smoke (about 15–30 minutes on one GPU). It generates teacher data with thinking off, grades those rows, checks decontamination, trains SFT, rejection, logit KD, and on-policy, builds prune and low-rank students, merges checkpoints, branch-trains, runs a tiny selection and test split plus lm-eval, and writes the report. The script kills the first Trainer checkpoint and resumes. It does not stop or reconfigure the llama-server container. DPO is not in this smoke: the generator does not emit chosen/rejected pairs.
+
+```bash
+scripts/run_e2e_smoke.sh
+```
+
 ## Layout
 
 ```text

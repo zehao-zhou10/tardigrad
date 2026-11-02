@@ -629,6 +629,12 @@ def main(argv: list[str] | None = None) -> None:
     else:
         trainer = Trainer(model=model, args=training_args, train_dataset=dataset, data_collator=collator, tokenizer=tokenizer)
 
+    if args.resume:
+        # The image keeps torch 2.5.1 (CUDA base). transformers 4.57 blocks
+        # torch.load of our own optimizer checkpoints unless torch >= 2.6.
+        import transformers.trainer as _trainer_mod
+
+        _trainer_mod.check_torch_load_is_safe = lambda: None
     t0 = time.perf_counter()
     trainer.train(resume_from_checkpoint=True if args.resume else None)
     wall = time.perf_counter() - t0

@@ -303,9 +303,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def _command_module(cmd: list[str]) -> str:
+    for i, part in enumerate(cmd):
+        if part == "-m" and i + 1 < len(cmd):
+            return cmd[i + 1].rsplit(".", 1)[-1]
+    return "other"
+
+
 def run(cmd: list[str], log_path: Path, dry_run: bool) -> float:
     printable = " ".join(shlex.quote(part) for part in cmd)
+    module = _command_module(cmd)
     print(printable)
+    print(f"STAGE name=command_start t={time.time():.3f} module={module}", flush=True)
     if dry_run:
         return 0.0
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -314,7 +323,12 @@ def run(cmd: list[str], log_path: Path, dry_run: bool) -> float:
         log.write(f"\n$ {printable}\n")
         log.flush()
         subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT, cwd=Path.cwd())
-    return time.perf_counter() - t0
+    elapsed = time.perf_counter() - t0
+    print(
+        f"STAGE name=command_done t={time.time():.3f} seconds={elapsed:.3f} module={module}",
+        flush=True,
+    )
+    return elapsed
 
 
 def config_value(config: dict, section: str, key: str, default=None):
@@ -577,12 +591,20 @@ def main(argv: list[str] | None = None) -> None:
         if method.get("init"):
             from experiments.distill.student_init import resolve_student_init
 
+            init_t0 = time.perf_counter()
             active_student, init_meta = resolve_student_init(
                 base_model=base_model,
                 student_cfg={"init": method["init"], **(method.get("student") or {})},
                 cache_dir=Path(data_cfg.get("cache_dir", "experiments/distill/cache")) / "students",
                 dry_run=args.dry_run,
             )
+            if not args.dry_run:
+                print(
+                    f"STAGE name=init_done t={time.time():.3f} "
+                    f"seconds={time.perf_counter() - init_t0:.3f} "
+                    f"init={method['init']} method={method_name}",
+                    flush=True,
+                )
         else:
             init_meta = student_init_meta
 
@@ -668,6 +690,13 @@ def main(argv: list[str] | None = None) -> None:
             if train_data.exists() and not args.dry_run and forbidden_texts:
                 overlap = filter_overlap_file(train_data, overlap_path, forbidden_texts, n=ngram_n)
                 overlap_rows.append({"method": method_name, "seed": seed, **overlap})
+                print(
+                    f"STAGE name=decontaminate_done t={time.time():.3f} method={method_name} "
+                    f"seed={seed} dropped={overlap.get('dropped', 0)} "
+                    f"exact={overlap.get('exact_overlap', 0)} ngram={overlap.get('ngram_overlap', 0)} "
+                    f"ngram_full={overlap.get('ngram_overlap_full', 0)}",
+                    flush=True,
+                )
                 if overlap.get("dropped"):
                     print(
                         f"ngram/exact overlap: dropped {overlap['dropped']} "
@@ -738,6 +767,8 @@ def main(argv: list[str] | None = None) -> None:
                 return cmd
 
             tune_cfg = config.get("tune") or {}
+            if method.get("skip_tune"):
+                tune_cfg = {}
             if tune_cfg:
                 tokens_per_step = (
                     int(train_cfg.get("batch_size", 4))
@@ -772,18 +803,19 @@ def main(argv: list[str] | None = None) -> None:
                         run(cmd, cand_dir / "train.log", args.dry_run)
                     score = None
                     if not args.dry_run and not args.skip_eval and cand_model.exists() and split_name in ("selection", "test"):
-                        run(
-                            eval_command(
-                                out=cand_eval,
-                                eval_cfg=eval_cfg,
-                                data_cfg=data_cfg,
-                                split="selection",
-                                model=str(cand_model),
-                                limit=args.limit,
-                            ),
-                            cand_dir / "eval.log",
-                            False,
-                        )
+                        if not cand_eval.exists():
+                            run(
+                                eval_command(
+                                    out=cand_eval,
+                                    eval_cfg=eval_cfg,
+                                    data_cfg=data_cfg,
+                                    split="selection",
+                                    model=str(cand_model),
+                                    limit=args.limit,
+                                ),
+                                cand_dir / "eval.log",
+                                False,
+                            )
                         score = _read_accuracy(cand_eval)
                     row = dict(cand)
                     row["train_dir"] = str(cand_train)
@@ -861,10 +893,15 @@ def main(argv: list[str] | None = None) -> None:
                     and not model_path.exists()
                 ):
                     reused = Path(str(tune_choice["train_dir"])) / finished_name
-                    if reused.exists():
-                        train_dir = Path(str(tune_choice["train_dir"]))
-                        model_path = reused
-                        reused_tune = True
+                    if reused.exists() and not args.dry_run:
+                        official = run_dir / "train"
+                        target = Path(str(tune_choice["train_dir"])).resolve()
+                        if not official.exists():
+                            official.symlink_to(target, target_is_directory=True)
+                        if (official / finished_name).exists():
+                            train_dir = official
+                            model_path = official / finished_name
+                            reused_tune = True
                 resumed = should_resume(train_dir, model_path)
                 if not args.skip_train and not model_path.exists():
                     cmd = build_train_cmd(
@@ -878,7 +915,7 @@ def main(argv: list[str] | None = None) -> None:
                 else:
                     train_wall = 0.0
 
-                if not args.skip_eval and split_name in ("selection", "test"):
+                if not args.skip_eval and split_name in ("selection", "test") and not eval_path.exists():
                     cmd = eval_command(
                         out=eval_path,
                         eval_cfg=eval_cfg,
@@ -888,7 +925,7 @@ def main(argv: list[str] | None = None) -> None:
                         limit=args.limit,
                     )
                     run(cmd, run_dir / "eval.log", args.dry_run)
-                elif not args.skip_eval:
+                elif not args.skip_eval and not eval_path.exists():
                     cmd = [
                         sys.executable, "-m", "experiments.distill.evaluate",
                         "--model", str(model_path),
@@ -1200,7 +1237,7 @@ def _apply_benchmarks_and_power(config, out_dir, args, seeds, eval_cfg, data_cfg
         return
     checkpoints = sorted(
         p for p in out_dir.rglob("merged")
-        if "test" not in p.parts and "_baselines" not in p.parts and "tune" not in p.parts
+        if "test" not in p.parts and "_baselines" not in p.parts and "tune" not in p.parts and "branches" not in p.parts
     )
     if lm_cfg.get("once", False):
         checkpoints = checkpoints[:1]

@@ -535,3 +535,29 @@ def test_readiness_smoke_dry_run(tmp_path: Path):
         "--out-dir", str(tmp_path / "runs"),
     ])
 
+
+def test_e2e_smoke_dry_run(tmp_path: Path):
+    from experiments.distill.screen import main
+
+    main([
+        "--config", "experiments/distill/configs/screen-e2e-smoke.yaml",
+        "--dry-run",
+        "--out-dir", str(tmp_path / "runs"),
+    ])
+
+
+def test_e2e_check_flags_a_missing_stage(tmp_path: Path):
+    import yaml
+    from experiments.distill.e2e_check import check_run, command_durations
+
+    cfg = yaml.safe_load(Path("experiments/distill/configs/screen-e2e-smoke.yaml").read_text())
+    problems = check_run(tmp_path, cfg, "")
+    assert any("resolved.json" in item for item in problems)
+    durations = command_durations(
+        "STAGE name=command_done t=1 seconds=2.5 module=train\n"
+        "STAGE name=command_done t=2 seconds=1.5 module=train\n"
+        "STAGE name=command_done t=3 seconds=4 module=evaluate\n"
+    )
+    assert durations["train"] == 4.0
+    assert durations["evaluate"] == 4.0
+

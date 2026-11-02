@@ -108,7 +108,8 @@ def run_weight_merge_method(
         )
         (run_dir / "merge_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     eval_path = run_dir / "eval.json"
-    if not skip_eval and split_name in ("selection", "test"):
+    if not skip_eval and split_name in ("selection", "test") and not eval_path.exists():
+        print(f"STAGE name=weight_merge method={method['name']} strategy={strategy}", flush=True)
         cmd = eval_command(
             out=eval_path,
             eval_cfg=eval_cfg,
@@ -198,7 +199,8 @@ def run_branch_train_merge_method(
             reset_threshold=float(merge_cfg.get("reset_threshold", 0.1)),
         )
     eval_path = run_dir / "eval.json"
-    if not skip_eval and split_name in ("selection", "test"):
+    if not skip_eval and split_name in ("selection", "test") and not eval_path.exists():
+        print(f"STAGE name=branch_train_merge method={method['name']}", flush=True)
         cmd = eval_command(
             out=eval_path,
             eval_cfg=eval_cfg,

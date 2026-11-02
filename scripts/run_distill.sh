@@ -57,9 +57,11 @@ rc=$?
 set -e
 
 # Results -> host.  Best-effort: a failed copy should not hide the run status.
+# TARDIGRAD_DISTILL_SYNC_RUNS limits the copy. The volume also holds older runs.
 mkdir -p experiments/distill
+SYNC_RUNS="${TARDIGRAD_DISTILL_SYNC_RUNS:-experiments/distill/runs}"
 docker run --rm -v "$VOL":/work alpine \
-  sh -c 'cd /work && tar -cf - experiments/distill/runs experiments/distill/data 2>/dev/null' 2>/dev/null \
+  sh -c "cd /work && tar -cf - ${SYNC_RUNS} experiments/distill/data 2>/dev/null" 2>/dev/null \
   | tar -C "$PWD" -xf - 2>/dev/null || true
 
 exit "$rc"
