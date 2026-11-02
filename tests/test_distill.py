@@ -913,6 +913,27 @@ def test_difficulty_curriculum_and_parse():
     assert block == [{"prompt": "Input: 45 + 28\nOutput:", "response": "73"}]
 
 
+def test_run_config_stringifies_paths():
+    import argparse
+    import json
+
+    from experiments.distill.train import jsonable_config
+
+    args = argparse.Namespace(
+        data=Path("rows.jsonl"),
+        output_dir=Path("out"),
+        replay_forbidden=Path("forbidden.txt"),
+        replay_path=None,
+        lr=0.0001,
+    )
+    payload = jsonable_config(args, {"records": 4})
+    json.dumps(payload)
+    assert payload["replay_forbidden"] == "forbidden.txt"
+    assert payload["data"] == "rows.jsonl"
+    assert payload["replay_path"] is None
+    assert payload["records"] == 4
+
+
 def test_self_instruct_drops_unparsed_replies():
     from experiments.distill.generate import _data_op_records
     from experiments.distill.tasks import DistillItem

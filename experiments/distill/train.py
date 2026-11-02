@@ -186,6 +186,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def jsonable_config(args: argparse.Namespace, extra: dict | None = None) -> dict:
+    """Copy CLI args into a JSON object. Path values become strings."""
+    config = {}
+    for key, value in vars(args).items():
+        config[key] = str(value) if isinstance(value, Path) else value
+    if extra:
+        config.update(extra)
+    return config
+
+
 def load_records(path: Path, limit: int = 0) -> list[dict]:
     records = []
     with path.open(encoding="utf-8") as fh:
@@ -1095,12 +1105,16 @@ def main(argv: list[str] | None = None) -> None:
         merged.save_pretrained(str(merged_dir), safe_serialization=True)
         tokenizer.save_pretrained(str(merged_dir))
 
-    config = vars(args).copy()
-    config["data"] = str(args.data)
-    config["output_dir"] = str(args.output_dir)
-    config["records"] = len(records)
-    config["usable_records"] = len(dataset) if dataset is not None else len(records)
-    config["derived_max_steps"] = max_steps
+    config = jsonable_config(
+        args,
+        {
+            "data": str(args.data),
+            "output_dir": str(args.output_dir),
+            "records": len(records),
+            "usable_records": len(dataset) if dataset is not None else len(records),
+            "derived_max_steps": max_steps,
+        },
+    )
     (args.output_dir / "run_config.json").write_text(json.dumps(config, indent=2) + "\n")
     print(f"saved to {final_dir}")
 
