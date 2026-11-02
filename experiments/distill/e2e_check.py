@@ -21,6 +21,12 @@ REQUIRED_METHODS = (
     "branch_specialists",
     "merge_linear",
     "merge_ties",
+    "dpo",
+    "grpo",
+    "reverse_kl",
+    "star",
+    "full_ft",
+    "chain_sft",
 )
 
 
@@ -141,6 +147,8 @@ def check_run(root: Path, config: dict, log_text: str) -> list[str]:
         problems.append("log never passed --resume")
     if "STAGE name=decontaminate_done" not in log_text:
         problems.append("decontamination stage did not run")
+    if "STAGE name=teacher_unloaded" not in log_text:
+        problems.append("teacher was not unloaded through the router")
 
     lm_ok = False
     for path in root.rglob("lm_eval.json"):

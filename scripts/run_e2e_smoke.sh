@@ -20,6 +20,15 @@ STAGES="experiments/distill/runs/${RUN_NAME}-stages.txt"
 
 mkdir -p experiments/distill/runs
 : > "$STAGES"
+
+# The screen also unloads in finally. This trap covers a killed container,
+# which does not get to run that finally. It never reloads Qwen.
+unload_qwen() {
+  curl -sS -m 30 -X POST http://127.0.0.1:8080/models/unload \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"Qwen 3.8 27B UD-Q3_K_XL"}' >/dev/null || true
+}
+trap unload_qwen EXIT
 stage() { echo "$(date +%s) STAGE name=$1 ${2:-}" | tee -a "$STAGES"; }
 
 if ! docker info >/dev/null 2>&1; then

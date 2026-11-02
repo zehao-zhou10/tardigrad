@@ -1,0 +1,72 @@
+# Stage 3. Interaction of the best init (only if recovery promotes it)
+# with the top two stage-1 objectives. Not launched.
+# Estimate: 2 GPU hours (range 1-3) at train batch 8 and eval batch 256,
+# once the two objectives are known.
+# The values below are the placeholders to edit after stage 1.
+name: screen-stage3
+free_teacher_vram: true
+stage: 3
+base_model: HuggingFaceTB/SmolLM2-135M
+model_revision: unpinned
+
+teacher:
+  base_url: http://172.22.0.1:8080/v1
+  model: "Qwen 3.8 27B UD-Q3_K_XL"
+  api: chat
+  temperature: 0.7
+  max_tokens: 64
+  disable_thinking: true
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 8
+  shots: 2
+  lengths: [3]
+  seed: 11
+  cache_dir: experiments/distill/cache
+
+baseline:
+  name: ix
+  source: answer
+  objective: sft
+  init: base
+  scoring: verifier
+  selection: first
+  samples_per_prompt: 1
+
+interaction:
+  factor_a: init
+  values_a: [base, prune]
+  factor_b: objective
+  values_b: [sft, dpo]
+
+budgets:
+  - name: matched
+    max_steps: 400
+    max_tokens: 819200
+
+seeds: [0, 1, 2]
+compute:
+  train_token_cap: 819200
+  top_k: 1
+
+decontaminate:
+  ngram: 8
+  download_benchmarks: true
+  benchmark_limit: 200
+  tasks: [gsm8k, ifeval, arc_easy, arc_challenge]
+
+train:
+  batch_size: 8
+  grad_accum: 1
+  lr: 1.0e-4
+  max_seq_length: 512
+  gradient_checkpointing: true
+
+eval:
+  split: selection
+  n: 20
+  batch_size: 256
+  test_time: majority
+  test_time_n: 4

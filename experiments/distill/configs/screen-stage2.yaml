@@ -1,0 +1,79 @@
+# Stage 2. Three declared chains. Run after stage 1, on the methods that won.
+# Not launched. Each chain is compute-accounted as the sum of its steps.
+# Estimate: 3 GPU hours (range 2-4) at 400 steps per step, 3 seeds,
+# train batch 8, and eval batch 256.
+name: screen-stage2
+free_teacher_vram: true
+stage: 2
+base_model: HuggingFaceTB/SmolLM2-135M
+model_revision: unpinned
+
+teacher:
+  base_url: http://172.22.0.1:8080/v1
+  model: "Qwen 3.8 27B UD-Q3_K_XL"
+  api: chat
+  temperature: 0.7
+  max_tokens: 64
+  disable_thinking: true
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold, counterfactual]
+  n: 8
+  shots: 2
+  lengths: [3]
+  seed: 11
+  cache_dir: experiments/distill/cache
+
+chains:
+  - name: sft_then_dpo
+    steps:
+      - {objective: sft, source: teacher, samples_per_prompt: 1, selection: first}
+      - {objective: dpo, source: teacher, samples_per_prompt: 4, selection: pairs}
+  - name: sft_then_grpo
+    steps:
+      - {objective: sft, source: teacher, samples_per_prompt: 1, selection: first}
+      - {objective: grpo, source: answer, grpo_generations: 4}
+  - name: sft_then_star
+    steps:
+      - {objective: sft, source: answer}
+      - {objective: sft, source: answer, data_op: star, samples_per_prompt: 4}
+
+budgets:
+  - name: matched
+    max_steps: 400
+    max_tokens: 819200
+
+seeds: [0, 1, 2]
+
+compute:
+  train_token_cap: 819200
+  top_k: 1
+
+decontaminate:
+  ngram: 8
+  download_benchmarks: true
+  benchmark_limit: 200
+  tasks: [gsm8k, ifeval, arc_easy, arc_challenge]
+
+train:
+  batch_size: 8
+  grad_accum: 1
+  lr: 1.0e-4
+  max_seq_length: 512
+  gradient_checkpointing: true
+
+eval:
+  split: selection
+  n: 20
+  batch_size: 256
+  test_time: best_of_n
+  test_time_n: 4
+
+lm_eval:
+  enabled: true
+  batch_size: 256
+  stage1_limit: 32
+  stage2_limit: 200
+  stage2_top_k: 3
+  tasks: [gsm8k, ifeval, arc_easy, arc_challenge]

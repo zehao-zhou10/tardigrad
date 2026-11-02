@@ -626,8 +626,49 @@ def test_stage2_rank_and_mde_at_200_items():
 def test_throughput_plan_keeps_two_workers():
     from experiments.distill.throughput import SCREEN_PLAN
 
-    assert ("concurrent", 8, 2) in SCREEN_PLAN
+    assert ("sequential", 256, 1) in SCREEN_PLAN
+    assert ("concurrent", 64, 2) in SCREEN_PLAN
     assert all(workers <= 2 for _mode, _batch, workers in SCREEN_PLAN)
+
+
+def test_example_fields_reads_eval_items():
+    from tardigrad.eval import build_suite
+
+    from experiments.distill.evaluate import example_fields
+
+    item = build_suite(tasks=["copy"], lengths=[2], variants=["gold"], n=1, shots=1)[0]
+    meta, refusal, task, answers = example_fields(item)
+    assert task == "copy"
+    assert refusal is False
+    assert answers
+    assert isinstance(meta, dict)
+
+
+def test_pairs_command_does_not_pass_keep_pairs():
+    from experiments.distill.screen import build_generate_command
+
+    cmd = build_generate_command(
+        {"name": "dpo", "source": "teacher", "selection": "pairs", "samples_per_prompt": 2},
+        Path("out.jsonl"),
+        0,
+        {"base_url": "http://127.0.0.1:8080/v1", "model": "Qwen", "temperature": 0.0, "api": "chat"},
+        {},
+        {},
+        ["--tasks", "copy"],
+        "HuggingFaceTB/SmolLM2-135M",
+    )
+    assert "--selection" in cmd
+    assert cmd[cmd.index("--selection") + 1] == "pairs"
+    if "--keep" in cmd:
+        assert cmd[cmd.index("--keep") + 1] in ("first", "best", "all")
+
+
+def test_answer_line_drops_the_next_prompt():
+    from experiments.distill.generate import answer_line
+
+    assert answer_line("fex ulm\n\nInput: kiva kiva\nOutput: kiva kiva") == "fex ulm"
+    assert answer_line("\n  98 \nInput: 1 + 1") == "98"
+    assert answer_line("   ") == ""
 
 
 def test_choose_eval_plan_respects_vram_budget():
@@ -753,6 +794,351 @@ def test_pinned_merge_is_one_checkpoint():
     assert merge_output_seeds(method, [0, 1, 2]) == [0]
     free = {"merge": {"sources": [{"method": "a"}, {"method": "b"}]}}
     assert merge_output_seeds(free, [0, 1]) == [0, 1]
+
+
+def test_preference_pairs_need_a_graded_failure():
+    from experiments.distill.preferences import build_preference_pairs, kto_rows_from_pairs
+
+    samples = [
+        {"prompt": "q", "response": "gold", "correct": True, "source": "answer", "task": "add", "answers": ["gold"]},
+        {"prompt": "q", "response": "teach", "correct": True, "source": "teacher", "task": "add", "answers": ["gold"]},
+        {"prompt": "q", "response": "bad", "correct": False, "source": "student", "task": "add", "answers": ["gold"]},
+        {"prompt": "only-good", "response": "ok", "correct": True, "source": "teacher"},
+        {"prompt": "only-bad", "response": "no", "correct": False, "source": "student"},
+    ]
+    pairs = build_preference_pairs(samples)
+    assert len(pairs) == 1
+    assert pairs[0]["chosen"] == "teach"
+    assert pairs[0]["rejected"] == "bad"
+    assert pairs[0]["chosen_source"] == "teacher"
+    assert pairs[0]["rejected_source"] == "student"
+    rows = kto_rows_from_pairs(pairs)
+    assert [row["label"] for row in rows] == [True, False]
+    assert rows[0]["completion"] == "teach"
+    assert rows[1]["completion"] == "bad"
+    try:
+        build_preference_pairs([{"prompt": "q", "response": "x"}])
+    except ValueError as exc:
+        assert "correctness" in str(exc)
+    else:
+        raise AssertionError("ungraded sample should fail")
+
+
+def test_new_losses_and_masks():
+    try:
+        import torch
+    except ImportError:
+        import pytest
+        pytest.skip("torch not available")
+    from experiments.distill.objectives import (
+        attention_match,
+        hidden_match,
+        orpo_loss,
+        response_mask,
+        reverse_kl,
+        sequence_reverse_kl,
+        simpo_loss,
+        skew_kl,
+    )
+
+    student = torch.log_softmax(torch.tensor([[2.0, 0.0], [0.0, 2.0]]), dim=-1)
+    teacher = torch.log_softmax(torch.tensor([[2.0, 0.0], [0.0, 2.0]]), dim=-1)
+    assert float(reverse_kl(student, teacher)) == 0.0
+    assert float(skew_kl(teacher, student, skew=0.1)) > -1e-5
+    try:
+        skew_kl(teacher, student, skew=1.0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("skew of 1 should fail")
+    mask = torch.tensor([[True, False], [True, True]])
+    assert float(sequence_reverse_kl(student, teacher, mask)) == 0.0
+    wide = torch.zeros(1, 2, 4)
+    narrow = torch.ones(1, 2, 2)
+    proj = torch.zeros(2, 4)
+    proj[0, 0] = 1.0
+    proj[1, 1] = 1.0
+    assert float(hidden_match(narrow, wide, projection=proj)) >= 0.0
+    try:
+        hidden_match(narrow, wide)
+    except ValueError as exc:
+        assert "projection" in str(exc)
+    else:
+        raise AssertionError("width mismatch should fail")
+    left = torch.zeros(1, 4, 2, 2)
+    right = torch.zeros(1, 2, 2, 2)
+    assert float(attention_match(left, right)) == 0.0
+    good = simpo_loss(torch.tensor([-0.1, -0.1]), torch.tensor([-3.0, -3.0]))
+    bad = simpo_loss(torch.tensor([-3.0, -3.0]), torch.tensor([-0.1, -0.1]))
+    assert float(good) < float(bad)
+    loss = orpo_loss(torch.tensor([-0.2, -0.2]), torch.tensor([-2.0, -2.0]), torch.tensor([0.2, 0.2]))
+    assert float(loss) > 0.0
+    labels = torch.tensor([[1, 2, 3, -100]])
+    active = response_mask(labels, [2])
+    assert active.shape == (1, 3)
+    assert bool(active[0, 0]) is False
+    assert bool(active[0, 1]) is True
+    assert bool(active[0, 2]) is False
+
+
+def test_difficulty_curriculum_and_parse():
+    from experiments.distill.data_ops import curriculum_order, difficulty_filter, parse_qa_block
+
+    rows = [
+        {"prompt": "a", "teacher_correct": True, "student_correct": False},
+        {"prompt": "b", "teacher_correct": False, "student_correct": False},
+        {"prompt": "missing"},
+    ]
+    learnable = difficulty_filter(rows, "learnable")
+    assert [row["prompt"] for row in learnable] == ["a"]
+    assert difficulty_filter(rows, "hard")[0]["prompt"] == "b"
+    ordered = curriculum_order(
+        [
+            {"prompt": "long failure", "teacher_correct": False, "difficulty": 1},
+            {"prompt": "ok", "teacher_correct": True, "difficulty": 9},
+        ]
+    )
+    assert ordered[0]["prompt"] == "ok"
+    parsed = parse_qa_block("Question: two plus two\nAnswer: 4\nnoise\nQuestion: lone")
+    assert parsed == [{"prompt": "two plus two", "response": "4"}]
+
+
+def test_star_keeps_only_correct_rationales():
+    from experiments.distill.train_extra import star_keep
+
+    kept = star_keep(
+        [
+            {"prompt": "q", "response": "right", "correct": True, "task": "add", "answers": ["right"]},
+            {"prompt": "q", "response": "wrong", "correct": False},
+            {"prompt": "q", "response": "", "correct": True},
+        ]
+    )
+    assert len(kept) == 1
+    assert kept[0]["response"] == "right"
+    assert kept[0]["source"] == "student"
+
+
+def test_test_time_stays_out_of_weight_score(tmp_path: Path):
+    from experiments.distill.report import aggregate_runs, load_run, render_markdown
+    from experiments.distill.test_time import best_of_n, majority_vote, test_time_accuracy
+
+    assert majority_vote(["b", "a", "a"]) == "a"
+    assert majority_vote(["b", "a"]) == "b"
+    assert best_of_n(["no", "yes"], [False, True]) == "yes"
+    assert best_of_n(["no", "also"], [False, False]) == "no"
+    assert test_time_accuracy(["yes"], [True]) == 1.0
+    run = tmp_path / "m" / "b" / "seed"
+    run.mkdir(parents=True)
+    (run / "eval.json").write_text(
+        json.dumps(
+            {
+                "overall": {"accuracy": 0.25, "n": 4, "test_time_accuracy": 0.75, "test_time_method": "majority"},
+                "rows": [],
+                "context_utilization": [],
+                "counterfactual_shift": [],
+                "paired_counterfactual": {},
+            }
+        )
+    )
+    (run / "meta.json").write_text(json.dumps({"method": "m", "budget": "b", "seed": 0, "train_tokens": 10}))
+    loaded = load_run(run / "eval.json")
+    assert loaded["accuracy"] == 0.25
+    assert loaded["test_time_accuracy"] == 0.75
+    rows = aggregate_runs([loaded])
+    text = render_markdown(rows)
+    assert "test-time" in text.splitlines()[0]
+    assert "0.250" in text
+    assert "0.750" in text
+    assert rows[0]["accuracy_mean"] == 0.25
+    assert rows[0]["test_time_mean"] == 0.75
+
+
+def test_stage_plan_and_recovery_gate():
+    from experiments.distill.stages import (
+        expand_chains,
+        promote_init,
+        recovery_schedule,
+        sum_compute,
+    )
+
+    assert promote_init(0.4, 0.3, 0.5, 0.6, 0.55, 0.65) is False
+    assert promote_init(0.5, 0.4, 0.6, 0.55, 0.5, 0.6) is True
+    assert promote_init(0.7, 0.6, 0.8, 0.5, 0.4, 0.6) is True
+    schedule = recovery_schedule(400)
+    assert len(schedule) == 6
+    assert {row["max_steps"] for row in schedule} == {800, 1600}
+    try:
+        expand_chains([{"name": "short", "steps": [{"objective": "sft"}]}])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a one-step chain should fail")
+    chains = expand_chains([{"name": "sft_then_dpo", "steps": [{"source": "answer"}, {"objective": "dpo"}]}])
+    assert chains[0]["kind"] == "chain"
+    total = sum_compute([
+        {"train_flops_total": 10, "train_tokens_non_pad": 3, "optimizer_steps": 2, "gpu_seconds": 1.5},
+        {"train_flops_total": 4, "train_tokens": 5, "optimizer_steps": 1, "eval_gpu_seconds": 2.0},
+    ])
+    assert total["train_flops_total"] == 14
+    assert total["train_tokens_non_pad"] == 8
+    assert total["optimizer_steps"] == 3
+    assert total["eval_gpu_seconds"] == 2.0
+
+
+def test_teacher_window_unloads_and_refuses_smol():
+    import json as json_mod
+    from experiments.distill.teacher_vram import (
+        PROTECTED_PRESET,
+        QWEN_MODEL_ID,
+        RouterError,
+        router_root,
+        teacher_window,
+        _post,
+    )
+
+    assert router_root("http://172.22.0.1:8080/v1") == "http://172.22.0.1:8080"
+
+    class _Resp:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _Router:
+        def __init__(self):
+            self.status = "unloaded"
+            self.calls = []
+
+        def __call__(self, request, timeout=30):
+            url = request.full_url
+            self.calls.append((request.get_method(), url))
+            if request.get_method() == "GET":
+                body = json_mod.dumps({
+                    "data": [{
+                        "id": QWEN_MODEL_ID,
+                        "aliases": [],
+                        "status": {"value": self.status},
+                    }]
+                }).encode()
+                return _Resp(body)
+            if url.endswith("/models/load"):
+                self.status = "loaded"
+                return _Resp(b'{"success": true}')
+            if url.endswith("/models/unload"):
+                self.status = "unloaded"
+                return _Resp(b'{"success": true}')
+            raise AssertionError(url)
+
+    router = _Router()
+    try:
+        with teacher_window("http://127.0.0.1:8080/v1", QWEN_MODEL_ID, enabled=True, opener=router):
+            assert router.status == "loaded"
+            raise RuntimeError("stop")
+    except RuntimeError:
+        pass
+    assert router.status == "unloaded"
+    assert any(url.endswith("/models/unload") for _method, url in router.calls)
+    quiet = _Router()
+    with teacher_window("http://127.0.0.1:8080/v1", QWEN_MODEL_ID, enabled=False, opener=quiet):
+        pass
+    assert quiet.calls == []
+    try:
+        with teacher_window("http://127.0.0.1:8080", PROTECTED_PRESET, enabled=True, opener=quiet):
+            pass
+    except RouterError as exc:
+        assert PROTECTED_PRESET in str(exc)
+    else:
+        raise AssertionError("protected preset should be refused")
+
+    import io
+    import urllib.error
+
+    class _Already:
+        def __call__(self, request, timeout=30):
+            raise urllib.error.HTTPError(
+                request.full_url, 400, "bad", hdrs=None, fp=io.BytesIO(b"model is already running")
+            )
+
+    assert _post("http://127.0.0.1:8080", "/models/load", QWEN_MODEL_ID, opener=_Already())["already"] is True
+
+    class _NotRunning:
+        def __call__(self, request, timeout=30):
+            raise urllib.error.HTTPError(
+                request.full_url, 400, "bad", hdrs=None, fp=io.BytesIO(b'{"error":{"message":"model is not running"}}')
+            )
+
+    assert _post("http://127.0.0.1:8080", "/models/unload", QWEN_MODEL_ID, opener=_NotRunning())["success"] is True
+
+
+def test_stage_configs_are_load_on_demand():
+    import yaml
+    from experiments.distill.screen import expand_methods, method_needs_teacher
+
+    root = Path("experiments/distill/configs")
+    for name in (
+        "screen-stage1.yaml",
+        "screen-stage2.yaml",
+        "screen-stage3.yaml",
+        "screen-recovery.yaml",
+        "screen-e2e-smoke.yaml",
+    ):
+        cfg = yaml.safe_load((root / name).read_text())
+        assert cfg.get("free_teacher_vram") is True
+    stage2 = yaml.safe_load((root / "screen-stage2.yaml").read_text())
+    chains = expand_methods(stage2, "explicit")
+    assert [row["name"] for row in chains] == ["sft_then_dpo", "sft_then_grpo", "sft_then_star"]
+    assert all(row["kind"] == "chain" for row in chains)
+    smoke = yaml.safe_load((root / "screen-e2e-smoke.yaml").read_text())
+    methods = {row["name"]: row for row in expand_methods(smoke, "explicit")}
+    assert method_needs_teacher(methods["teacher_sft"]) is True
+    assert method_needs_teacher(methods["dpo"]) is True
+    assert method_needs_teacher(methods["grpo"]) is False
+    assert method_needs_teacher(methods["star"]) is False
+    assert method_needs_teacher(methods["chain_sft"]) is False
+    recovery = yaml.safe_load((root / "screen-recovery.yaml").read_text())
+    by_name = {row["name"]: row for row in recovery["methods"]}
+    assert by_name["recovery_base_x4"]["max_steps"] == 1600
+    assert by_name["recovery_prune_x2"]["max_steps"] == 800
+
+
+def test_kd_variants_count_teacher_flops():
+    from experiments.distill.compute import build_compute_record
+
+    row = build_compute_record(
+        steps_done=1,
+        padded_tokens=10,
+        non_pad_tokens=4,
+        num_params=10,
+        wall_seconds=1,
+        gpu_seconds=1,
+        batch_size=1,
+        grad_accum=1,
+        max_seq_length=8,
+        objective="reverse_kl",
+        kd_teacher_params=5,
+    )
+    assert row["kd_teacher_flops"] == 2 * 5 * 4
+    plain = build_compute_record(
+        steps_done=1,
+        padded_tokens=10,
+        non_pad_tokens=4,
+        num_params=10,
+        wall_seconds=1,
+        gpu_seconds=1,
+        batch_size=1,
+        grad_accum=1,
+        max_seq_length=8,
+        objective="sft",
+        kd_teacher_params=5,
+    )
+    assert plain["kd_teacher_flops"] == 0
 
 
 def test_test_meta_drops_selection_score():

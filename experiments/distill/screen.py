@@ -115,8 +115,8 @@ def is_valid_combo(combo: dict) -> bool:
         pass
     if obj == "logit_kd" and c.get("source") == "answer":
         return False  # KD needs teacher distributions
-    if obj == "dpo" and c.get("scoring") == "none":
-        return False  # DPO needs ranked pairs (correct vs incorrect)
+    if obj in ("dpo", "kto", "orpo", "simpo") and c.get("scoring") == "none":
+        return False  # Preference losses need a correct response and an incorrect one.
     return True
 
 
@@ -227,6 +227,28 @@ def expand_methods(config: dict, design: str, args_seeds: list | None = None) ->
     """Return list of method dicts, possibly expanded.
     For 'explicit' returns the methods list as-is.
     """
+    if int(config.get("stage") or 0) == 1:
+        from experiments.distill.stages import one_factor_methods
+
+        methods = one_factor_methods(config.get("baseline") or {}, config.get("factors") or {})
+        methods.extend(config.get("methods") or [])
+        return methods
+    if int(config.get("stage") or 0) == 2:
+        from experiments.distill.stages import expand_chains
+
+        return expand_chains(config.get("chains") or [])
+    if int(config.get("stage") or 0) == 3:
+        from experiments.distill.stages import interaction_grid
+
+        spec = config.get("interaction") or {}
+        return interaction_grid(
+            config.get("baseline") or {},
+            spec["factor_a"],
+            list(spec.get("values_a") or []),
+            spec["factor_b"],
+            list(spec.get("values_b") or []),
+        )
+
     methods = list(config.get("methods") or [])
     if design == "explicit":
         return methods
@@ -499,7 +521,236 @@ def eval_command(
     batch = int(eval_cfg.get("batch_size", 1) or 1)
     if batch > 1 and not base_url:
         cmd += ["--batch-size", str(batch)]
+    test_time = eval_cfg.get("test_time")
+    if test_time and not base_url:
+        cmd += ["--test-time", str(test_time), "--test-time-n", str(int(eval_cfg.get("test_time_n", 4)))]
     return cmd
+
+
+def method_needs_teacher(method: dict) -> bool:
+    """True when this method's data step calls the served teacher."""
+    kind = str(method.get("kind", "distill")).lower()
+    if kind == "chain":
+        return any(method_needs_teacher(step) for step in (method.get("steps") or []))
+    if kind == "weight_merge":
+        return False
+    if str(method.get("data_op") or "none") in ("rewrite", "textbook", "self_instruct", "difficulty"):
+        return True
+    return str(method.get("source", "teacher")) == "teacher"
+
+
+def build_generate_command(
+    method: dict,
+    data_path: Path,
+    seed: int,
+    teacher_cfg: dict,
+    data_cfg: dict,
+    quality_cfg: dict,
+    common_generate: list[str],
+    base_model: str,
+) -> list[str]:
+    source = method.get("source", "teacher")
+    samples = int(method.get("samples_per_prompt", 1))
+    keep = method.get("keep", method.get("selection", "first"))
+    scoring = method.get("scoring", method.get("scoring_method", "verifier"))
+    selection = method.get("selection", keep)
+    temp = method.get("temperature", teacher_cfg.get("temperature", 0.7))
+    top_p = method.get("top_p", teacher_cfg.get("top_p", 0.95))
+    gen_max_tokens = method.get("max_tokens", teacher_cfg.get("max_tokens", 256))
+    cmd = [
+        sys.executable, "-m", "experiments.distill.generate",
+        "--source", source,
+        "--out", str(data_path),
+        "--seed", str(seed),
+        "--samples-per-prompt", str(samples),
+        "--scoring-method", str(scoring),
+        "--selection", str(selection),
+        *common_generate,
+    ]
+    # --keep only accepts the old strategies. pairs is a --selection value.
+    if keep in ("first", "best", "all"):
+        cmd += ["--keep", str(keep)]
+    data_op = str(method.get("data_op") or "none")
+    if data_op != "none":
+        cmd += ["--data-op", data_op]
+    if method.get("difficulty_keep"):
+        cmd += ["--difficulty-keep", str(method["difficulty_keep"])]
+    student_model = method.get("student_model")
+    if student_model:
+        cmd += ["--student-model", str(student_model)]
+    elif selection == "pairs" or data_op == "star":
+        cmd += ["--student-model", str(base_model)]
+    if source == "teacher" or data_op in ("rewrite", "textbook", "self_instruct", "difficulty"):
+        cmd += [
+            "--base-url", str(teacher_cfg.get("base_url", "")),
+            "--model", str(teacher_cfg.get("model", "")),
+            "--api", str(teacher_cfg.get("api", "chat")),
+            "--temperature", str(temp),
+            "--top-p", str(top_p),
+            "--max-tokens", str(gen_max_tokens),
+        ]
+        if teacher_cfg.get("api_key"):
+            cmd += ["--api-key", str(teacher_cfg["api_key"])]
+        if teacher_cfg.get("disable_thinking", True):
+            cmd.append("--disable-thinking")
+        cmd += [
+            "--max-response-chars", str(quality_cfg.get("max_response_chars", 256)),
+            "--max-response-words", str(quality_cfg.get("max_response_words", 48)),
+        ]
+    if method.get("no_filter"):
+        cmd.append("--no-filter")
+    return cmd
+
+
+def run_chain_method(
+    *,
+    method: dict,
+    out_dir: Path,
+    seeds: list[int],
+    budgets: list[dict],
+    student_path: str,
+    train_cfg: dict,
+    teacher_cfg: dict,
+    data_cfg: dict,
+    quality_cfg: dict,
+    common_generate: list[str],
+    base_model: str,
+    eval_command,
+    eval_cfg: dict,
+    split_name: str,
+    run,
+    dry_run: bool,
+    skip_train: bool,
+    skip_eval: bool,
+    limit: int,
+    forbidden_texts: list[str],
+    ngram_n: int,
+) -> None:
+    """Train each declared step on the previous step's merged weights. Sum the FLOPs."""
+    from experiments.distill.readiness import file_sha256, filter_overlap_file, should_resume
+    from experiments.distill.stages import sum_compute
+
+    method_name = str(method["name"])
+    steps = list(method.get("steps") or [])
+    for seed in seeds:
+        current_student = student_path
+        part_computes = []
+        for index, step in enumerate(steps):
+            step_method = dict(step)
+            step_method["name"] = f"{method_name}__{index}"
+            step_method.setdefault("source", "answer")
+            if index > 0 and step_method.get("data_op") == "star":
+                step_method["student_model"] = current_student
+            data_path = out_dir / "_data" / f"{step_method['name']}-seed{seed}.jsonl"
+            if not data_path.exists() and not dry_run:
+                cmd = build_generate_command(
+                    step_method, data_path, seed, teacher_cfg, data_cfg, quality_cfg, common_generate, base_model
+                )
+                run(cmd, data_path.with_suffix(".log"), dry_run)
+            train_data = data_path
+            if train_data.exists() and forbidden_texts and not dry_run:
+                overlap_path = data_path.with_suffix(".overlap.jsonl")
+                filter_overlap_file(train_data, overlap_path, forbidden_texts, n=ngram_n)
+                if overlap_path.exists():
+                    train_data = overlap_path
+            for budget in budgets:
+                run_dir = out_dir / method_name / str(budget["name"]) / f"seed-{seed}" / f"step-{index}"
+                train_dir = run_dir / "train"
+                full_ft = bool(step_method.get("full_finetune", train_cfg.get("full_finetune")))
+                finished = "final" if full_ft else "merged"
+                model_path = train_dir / finished
+                max_steps = int(step_method.get("max_steps") or budget.get("max_steps") or 0)
+                max_tokens = int(step_method.get("max_tokens") or budget.get("max_tokens") or 0)
+                if not skip_train and not model_path.exists():
+                    cmd = [
+                        sys.executable, "-m", "experiments.distill.train",
+                        "--base-model", str(current_student),
+                        "--data", str(train_data),
+                        "--output-dir", str(train_dir),
+                        "--max-tokens", str(max_tokens),
+                        "--max-steps", str(max_steps),
+                        "--batch-size", str(train_cfg.get("batch_size", 2)),
+                        "--grad-accum", str(train_cfg.get("grad_accum", 1)),
+                        "--lr", str(step_method.get("lr", train_cfg.get("lr", 1e-4))),
+                        "--lr-scheduler", str(step_method.get("lr_scheduler", train_cfg.get("lr_scheduler", "cosine"))),
+                        "--max-seq-length", str(train_cfg.get("max_seq_length", 512)),
+                        "--logging-steps", str(train_cfg.get("logging_steps", 1)),
+                        "--save-steps", str(train_cfg.get("save_steps", 50)),
+                        "--seed", str(seed),
+                        "--objective", str(step_method.get("objective", "sft")),
+                    ]
+                    if should_resume(train_dir, model_path):
+                        cmd.append("--resume")
+                    if train_cfg.get("gradient_checkpointing"):
+                        cmd.append("--gradient-checkpointing")
+                    if full_ft:
+                        cmd.append("--full-finetune")
+                    else:
+                        cmd.append("--merge-lora")
+                    kd_teacher = step_method.get("kd_teacher_model") or train_cfg.get("kd_teacher_model")
+                    if kd_teacher:
+                        cmd += ["--kd-teacher-model", str(kd_teacher)]
+                    if step_method.get("grpo_generations"):
+                        cmd += ["--grpo-generations", str(step_method["grpo_generations"])]
+                    run(cmd, run_dir / "train.log", dry_run)
+                part_computes.append(read_compute(train_dir))
+                if model_path.exists():
+                    current_student = str(model_path)
+        budget = budgets[0]
+        run_dir = out_dir / method_name / str(budget["name"]) / f"seed-{seed}"
+        eval_path = run_dir / "eval.json"
+        if not skip_eval and not eval_path.exists() and not dry_run:
+            cmd = eval_command(
+                out=eval_path,
+                eval_cfg=eval_cfg,
+                data_cfg=data_cfg,
+                split="selection" if split_name in ("selection", "test") else "selection",
+                model=current_student,
+                limit=limit,
+            )
+            run(cmd, run_dir / "eval.log", dry_run)
+        totals = sum_compute(part_computes)
+        if not dry_run:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "meta.json").write_text(json.dumps({
+                "method": method_name,
+                "kind": "chain",
+                "budget": str(budget["name"]),
+                "seed": seed,
+                "objective": "chain",
+                "steps": [step.get("objective", "sft") for step in steps],
+                "train_flops_total": totals["train_flops_total"],
+                "train_tokens": totals["train_tokens_non_pad"],
+                "optimizer_steps": totals["optimizer_steps"],
+                "wall_seconds": totals["wall_seconds"],
+                "gpu_seconds": totals["gpu_seconds"],
+                "eval_gpu_seconds": totals["eval_gpu_seconds"],
+                "student_path": current_student,
+                "train_dir": str(run_dir / "step-0" / "train"),
+                "data_sha256": file_sha256(out_dir / "_data" / f"{method_name}__0-seed{seed}.jsonl")
+                if (out_dir / "_data" / f"{method_name}__0-seed{seed}.jsonl").exists() else "",
+                "git_hash": git_hash(),
+            }, indent=2) + "\n")
+
+
+def generate_jobs(methods: list[dict], seeds: list[int]) -> list[tuple[dict, int]]:
+    """Flatten methods, including chain steps, into (method, seed) generate jobs."""
+    jobs = []
+    for method in methods:
+        kind = str(method.get("kind", "distill")).lower()
+        if kind == "weight_merge":
+            continue
+        if kind == "chain":
+            for index, step in enumerate(method.get("steps") or []):
+                step_method = dict(step)
+                step_method["name"] = f"{method['name']}__{index}"
+                step_method.setdefault("source", method.get("source", "answer"))
+                for seed in seeds:
+                    jobs.append((step_method, seed))
+            continue
+        for seed in seeds:
+            jobs.append((method, seed))
+    return jobs
 
 
 def _read_accuracy(path: Path) -> float:
@@ -598,6 +849,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"benchmark decontamination unavailable: {bench_note.get('reason', bench_note)}")
     overlap_rows: list[dict] = []
     scaling_rows: list[dict] = []
+    forbidden_texts = [item.prompt for item in (selection_items + test_items)]
+    forbidden_texts.extend(bench_prompts)
 
     common_generate = [
         "--tasks", ",".join(data_cfg.get("tasks") or []),
@@ -616,6 +869,47 @@ def main(argv: list[str] | None = None) -> None:
     if args.only:
         wanted = {part.strip() for part in args.only.split(",") if part.strip()}
         methods = [m for m in methods if m.get("name") in wanted]
+
+    # Load Qwen only while teacher rows are generated, then unload it.
+    # Training runs with that VRAM free. The router process is not restarted.
+    free_teacher = bool(config.get("free_teacher_vram", True))
+    quality_cfg = config.get("quality") or {}
+    teacher_jobs = []
+    for job_method, job_seed in generate_jobs(methods, seeds):
+        if not method_needs_teacher(job_method):
+            continue
+        job_path = out_dir / "_data" / f"{job_method['name']}-seed{job_seed}.jsonl"
+        if args.force_data or not job_path.exists():
+            teacher_jobs.append((job_method, job_seed, job_path))
+    if free_teacher and not args.dry_run and not args.skip_generate:
+        from experiments.distill.teacher_vram import teacher_window, unload_model, router_root
+
+        teacher_root = router_root(str(teacher_cfg.get("base_url", "")))
+        teacher_name = str(teacher_cfg.get("model") or "")
+        if teacher_jobs:
+            print(
+                f"STAGE name=teacher_load t={time.time():.3f} jobs={len(teacher_jobs)}",
+                flush=True,
+            )
+            try:
+                with teacher_window(teacher_root, teacher_name, enabled=True):
+                    for job_method, job_seed, job_path in teacher_jobs:
+                        cmd = build_generate_command(
+                            job_method,
+                            job_path,
+                            job_seed,
+                            teacher_cfg,
+                            data_cfg,
+                            quality_cfg,
+                            common_generate,
+                            base_model,
+                        )
+                        run(cmd, out_dir / "_data" / f"{job_method['name']}-seed{job_seed}.log", False)
+            finally:
+                print(f"STAGE name=teacher_unloaded t={time.time():.3f}", flush=True)
+        elif teacher_name:
+            unload_model(teacher_root, teacher_name)
+            print(f"STAGE name=teacher_unloaded t={time.time():.3f} reason=not_needed", flush=True)
 
     for method in methods:
         method_name = str(method["name"])
@@ -660,6 +954,32 @@ def main(argv: list[str] | None = None) -> None:
                     )
             continue
 
+        if kind == "chain":
+            run_chain_method(
+                method=method,
+                out_dir=out_dir,
+                seeds=seeds,
+                budgets=budgets,
+                student_path=active_student,
+                train_cfg=train_cfg,
+                teacher_cfg=teacher_cfg,
+                data_cfg=data_cfg,
+                quality_cfg=config.get("quality") or {},
+                common_generate=common_generate,
+                base_model=base_model,
+                eval_command=eval_command,
+                eval_cfg=eval_cfg,
+                split_name=split_name,
+                run=run,
+                dry_run=args.dry_run,
+                skip_train=args.skip_train,
+                skip_eval=args.skip_eval,
+                limit=args.limit,
+                forbidden_texts=forbidden_texts,
+                ngram_n=int((config.get("decontaminate") or {}).get("ngram", 8)),
+            )
+            continue
+
         source = method.get("source", "teacher")
         samples = int(method.get("samples_per_prompt", 1))
         keep = method.get("keep", method.get("selection", "first"))
@@ -672,37 +992,16 @@ def main(argv: list[str] | None = None) -> None:
         for seed in seeds:
             data_path = out_dir / "_data" / f"{method_name}-seed{seed}.jsonl"
             if not args.skip_generate and (args.force_data or not data_path.exists()):
-                cmd = [
-                    sys.executable, "-m", "experiments.distill.generate",
-                    "--source", source,
-                    "--out", str(data_path),
-                    "--seed", str(seed),
-                    "--samples-per-prompt", str(samples),
-                    "--keep", str(keep),
-                    "--scoring-method", str(scoring),
-                    "--selection", str(selection),
-                    *common_generate,
-                ]
-                if source == "teacher":
-                    cmd += [
-                        "--base-url", str(teacher_cfg.get("base_url", "")),
-                        "--model", str(teacher_cfg.get("model", "")),
-                        "--api", str(teacher_cfg.get("api", "chat")),
-                        "--temperature", str(temp),
-                        "--top-p", str(top_p),
-                        "--max-tokens", str(gen_max_tokens),
-                    ]
-                    if teacher_cfg.get("api_key"):
-                        cmd += ["--api-key", str(teacher_cfg["api_key"])]
-                    if teacher_cfg.get("disable_thinking", True):
-                        cmd.append("--disable-thinking")
-                    quality_cfg = config.get("quality") or {}
-                    cmd += [
-                        "--max-response-chars", str(quality_cfg.get("max_response_chars", 256)),
-                        "--max-response-words", str(quality_cfg.get("max_response_words", 48)),
-                    ]
-                if method.get("no_filter"):
-                    cmd.append("--no-filter")
+                cmd = build_generate_command(
+                    method,
+                    data_path,
+                    seed,
+                    teacher_cfg,
+                    data_cfg,
+                    config.get("quality") or {},
+                    common_generate,
+                    base_model,
+                )
                 run(cmd, out_dir / "_data" / f"{method_name}-seed{seed}.log", args.dry_run)
 
             manifest = data_manifest(data_path)
@@ -753,11 +1052,16 @@ def main(argv: list[str] | None = None) -> None:
             teacher_tokens = teacher_token_estimate(data_path)
             tune_choice: dict = {"lr": None, "max_steps": None, "train_dir": None}
 
+            def use_full_ft() -> bool:
+                if "full_finetune" in method:
+                    return bool(method["full_finetune"])
+                return bool(train_cfg.get("full_finetune"))
+
             def build_train_cmd(*, student_path: str, data: Path, train_dir: Path, max_tokens: int, max_steps: int, lr: float | None = None):
                 use_lr = lr if lr is not None else tune_choice["lr"]
                 if use_lr is None:
                     use_lr = method.get("lr", train_cfg.get("lr", 2e-4))
-                finished_name = "final" if train_cfg.get("full_finetune") else "merged"
+                finished_name = "final" if use_full_ft() else "merged"
                 cmd = [
                     sys.executable, "-m", "experiments.distill.train",
                     "--base-model", str(student_path),
@@ -781,10 +1085,23 @@ def main(argv: list[str] | None = None) -> None:
                     cmd += ["--limit", str(train_cfg["limit"])]
                 if train_cfg.get("gradient_checkpointing"):
                     cmd.append("--gradient-checkpointing")
-                if train_cfg.get("full_finetune"):
+                if use_full_ft():
                     cmd.append("--full-finetune")
                 else:
                     cmd.append("--merge-lora")
+                cmd += ["--lr-scheduler", str(method.get("lr_scheduler", train_cfg.get("lr_scheduler", "cosine")))]
+                for flag, key in (
+                    ("--dpo-beta", "dpo_beta"),
+                    ("--simpo-beta", "simpo_beta"),
+                    ("--simpo-gamma", "simpo_gamma"),
+                    ("--orpo-beta", "orpo_beta"),
+                    ("--skew", "skew"),
+                    ("--grpo-generations", "grpo_generations"),
+                    ("--grpo-max-tokens", "grpo_max_tokens"),
+                ):
+                    val = method.get(key, train_cfg.get(key))
+                    if val is not None:
+                        cmd += [flag, str(val)]
                 kd_teacher = method.get("kd_teacher_model") or train_cfg.get("kd_teacher_model")
                 if kd_teacher:
                     cmd += ["--kd-teacher-model", str(kd_teacher)]
@@ -817,7 +1134,7 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 tune_results: list[dict] = []
                 tune_root = out_dir / method_name / "tune" / f"seed-{seed}"
-                finished_name = "final" if train_cfg.get("full_finetune") else "merged"
+                finished_name = "final" if use_full_ft() else "merged"
                 for cand in grid:
                     tag = f"lr-{cand['lr']}-s{cand['max_steps']}"
                     cand_dir = tune_root / tag
@@ -915,9 +1232,9 @@ def main(argv: list[str] | None = None) -> None:
                 meta_path = run_dir / "meta.json"
                 run_dir.mkdir(parents=True, exist_ok=True)
 
-                max_tokens = int(budget.get("max_tokens", 0))
-                max_steps = int(budget.get("max_steps", 0))
-                finished_name = "final" if train_cfg.get("full_finetune") else "merged"
+                max_tokens = int(method.get("max_tokens") or budget.get("max_tokens", 0))
+                max_steps = int(method.get("max_steps") or budget.get("max_steps", 0))
+                finished_name = "final" if use_full_ft() else "merged"
                 model_path = train_dir / finished_name
                 reused_tune = False
                 if (
@@ -1092,7 +1409,15 @@ def main(argv: list[str] | None = None) -> None:
                     limit=args.limit,
                 )
                 try:
-                    wall = run(cmd, teacher_dir / "eval.log", args.dry_run)
+                    if free_teacher and not args.dry_run:
+                        from experiments.distill.teacher_vram import teacher_window
+
+                        print(f"STAGE name=teacher_load t={time.time():.3f} reason=baseline", flush=True)
+                        with teacher_window(str(teacher_cfg.get("base_url")), str(teacher_cfg.get("model")), enabled=True):
+                            wall = run(cmd, teacher_dir / "eval.log", args.dry_run)
+                        print(f"STAGE name=teacher_unloaded t={time.time():.3f} reason=baseline", flush=True)
+                    else:
+                        wall = run(cmd, teacher_dir / "eval.log", args.dry_run)
                 except subprocess.CalledProcessError as exc:
                     print(f"baseline teacher eval failed: {exc}")
                     wall = 0.0
@@ -1231,7 +1556,15 @@ def main(argv: list[str] | None = None) -> None:
                 limit=args.limit,
             )
             try:
-                run(cmd, dest / "eval_test.log", False)
+                if label == "teacher" and free_teacher:
+                    from experiments.distill.teacher_vram import teacher_window
+
+                    print(f"STAGE name=teacher_load t={time.time():.3f} reason=test_baseline", flush=True)
+                    with teacher_window(str(teacher_cfg.get("base_url")), str(teacher_cfg.get("model")), enabled=True):
+                        run(cmd, dest / "eval_test.log", False)
+                    print(f"STAGE name=teacher_unloaded t={time.time():.3f} reason=test_baseline", flush=True)
+                else:
+                    run(cmd, dest / "eval_test.log", False)
             except subprocess.CalledProcessError as exc:
                 print(f"test baseline {label} failed: {exc}")
                 continue

@@ -190,11 +190,32 @@ GSM8K, IFEval, ARC-Easy, and ARC-Challenge:
 HellaSwag is off that list. On the overnight screen its acc_norm stayed
 at 0.125 for the SFT, KD, and merge runs (8 items, 3 seeds).
 
-`screen-real` scores one checkpoint at a time with batch size 32.
-That plan had the highest throughput that still fit beside the Qwen
-server. Extra processes, a resident set of models, CPU offload, and a
-vLLM engine were slower on the same job, and four processes used enough
-VRAM to be stopped.
+The screen loads Qwen through the llama.cpp router only while teacher
+rows are generated, then unloads it (`free_teacher_vram`, default true).
+It does not stop the router container and it does not reload Qwen at the
+end. SmolLM2-135M-Instruct is left alone. With Qwen unloaded, about 22 GB
+is free. Full fine-tuning of the 135M student and a frozen SmolLM2-1.7B
+teacher fit there. PPO and the TRL ORPO trainer are not in TRL 1.16;
+ORPO and SimPO use the losses in `objectives.py`, and verifiable RL is GRPO.
+Textbook and self-instruct rows are parsed from the teacher reply. They are
+not checked against an independent answer key. GRPO uses the procedural
+train answers, not a separate GSM8K train download. `promote_init` decides
+whether a prune or low-rank init may enter a later pipeline. The screen
+does not apply that rule on its own.
+
+`screen-real` scores one checkpoint at a time with batch size 256, and
+trains LoRA at batch size 8. With Qwen unloaded, 256 prompts of 32 new
+tokens scored at 197 items/s (batch 32 was 22 items/s, batch 128 was 138).
+Batch 256 used under 1 GB extra. Two processes and four processes were
+slower. LoRA at sequence length 512 does about 23k tokens/s at batch 8
+(about 10 GB). Batch 16 reached 32k tokens/s and 18 GB, which leaves
+little room for a frozen 1.7B teacher. A 400-step LoRA step at batch 8
+is about 2.6x shorter than batch 2 with gradient accumulation 2, and it
+sees twice the tokens. `screen-real` is about 3 GPU hours (range 2-4).
+Stage 1 is about 5 (range 4-7), stage 2 about 3 (range 2-4), stage 3
+about 2 (range 1-3), and the recovery check about 2 (range 1.5-3).
+Teacher generation time does not change. GRPO and the 1.7B hidden-state
+run still dominate stage 1.
 
 Stage 1 scores every checkpoint on `stage1_limit` (or `limit`) items.
 Stage 2, when `stage2_limit` is set, rescores the top `stage2_top_k`

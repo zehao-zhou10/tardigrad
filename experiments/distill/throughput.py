@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compare ways to score several 135M checkpoints in the free VRAM.
+"""Compare ways to score 135M checkpoints while Qwen is unloaded.
 
-The Qwen server already holds most of the GPU. Each mode times the same
-job: ``checkpoints`` copies of one student, ``prompts`` greedy generations
-each. Peak memory is the nvidia-smi reading minus the reading at start.
+Each mode times the same job: ``checkpoints`` copies of one student,
+``prompts`` greedy generations each. Peak memory is the nvidia-smi reading
+minus the reading at start. One model at batch 256 was the fastest plan
+that still left room for the router.
 """
 
 from __future__ import annotations
@@ -247,15 +248,14 @@ def _emit(row: dict, out: Path | None) -> None:
             fh.write(text + "\n")
 
 
-# One process, or two. Four processes tripped the VRAM watchdog beside Qwen.
+# Qwen is unloaded. One model at batch 256 beat smaller batches.
+# Two processes were slower. Four processes stayed under 6 GB and were still slower.
 SCREEN_PLAN = [
-    ("sequential", 8, 1),
-    ("sequential", 16, 1),
     ("sequential", 32, 1),
-    ("offload", 8, 1),
-    ("cpu", 8, 1),
-    ("resident", 8, 1),
-    ("concurrent", 8, 2),
+    ("sequential", 64, 1),
+    ("sequential", 128, 1),
+    ("sequential", 256, 1),
+    ("concurrent", 64, 2),
 ]
 
 

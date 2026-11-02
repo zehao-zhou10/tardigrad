@@ -5,6 +5,8 @@
 # code still selects that single candidate and reuses it for the budget.
 name: screen-e2e-smoke
 allow_few_seeds: true
+# Load Qwen only for teacher calls, then unload it. Do not leave it loaded.
+free_teacher_vram: true
 base_model: HuggingFaceTB/SmolLM2-135M
 model_revision: unpinned
 
@@ -121,6 +123,50 @@ methods:
         - {method: teacher_sft, budget: s2, seed: 0}
       weights: [0.5, 0.5]
 
+  - name: dpo
+    source: teacher
+    samples_per_prompt: 2
+    scoring: verifier
+    selection: pairs
+    objective: dpo
+    skip_tune: true
+    dpo_beta: 0.1
+
+  - name: grpo
+    source: answer
+    objective: grpo
+    skip_tune: true
+    grpo_generations: 2
+    grpo_max_tokens: 16
+
+  - name: reverse_kl
+    source: answer
+    objective: reverse_kl
+    skip_tune: true
+    kd_teacher_model: HuggingFaceTB/SmolLM2-360M
+    kd_alpha: 0.5
+
+  - name: star
+    source: answer
+    objective: sft
+    data_op: star
+    skip_tune: true
+    samples_per_prompt: 4
+    temperature: 0.8
+
+  - name: full_ft
+    source: answer
+    objective: sft
+    full_finetune: true
+    skip_tune: true
+
+  - name: chain_sft
+    kind: chain
+    skip_tune: true
+    steps:
+      - {objective: sft, source: answer, max_steps: 1}
+      - {objective: sft, source: answer, max_steps: 1}
+
 budgets:
   - name: s2
     max_steps: 2
@@ -164,6 +210,8 @@ eval:
   n: 4
   shots: 1
   max_tokens: 16
+  test_time: majority
+  test_time_n: 2
 
 baselines:
   base_model: HuggingFaceTB/SmolLM2-135M-Instruct

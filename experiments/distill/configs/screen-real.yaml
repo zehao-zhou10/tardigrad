@@ -1,10 +1,16 @@
-# Recommended real screen. Not launched by the eval-speed change.
-# About 7 GPU hours (range 6-9) on the 4090 beside the Qwen server:
-# 400-step trains from the measured 200-step rates, one learning rate,
+# Recommended real screen. Not launched.
+# Qwen is loaded only while teacher rows are generated, then unloaded.
+# One 135M checkpoint, 256 prompts, 32 new tokens, Qwen unloaded:
+# batch 32 = 22 items/s, batch 64 = 67, batch 128 = 138, batch 256 = 197.
+# Batch 256 used under 1 GB extra. Two and four processes were slower.
+# LoRA at sequence length 512: batch 8 is 23k tokens/s and about 10 GB.
+# Those steps are about 2.6x shorter than batch 2 with grad accumulation 2,
+# and they see 2x the tokens. Batch 16 was faster but used 18 GB, which
+# leaves little room for a frozen 1.7B teacher.
+# About 3 GPU hours (range 2-4) for 400 steps, one learning rate,
 # stage-1 benchmarks on every run, stage-2 (200 items) on the top 4.
-# Eval is one checkpoint at a time, batch 32. That beat concurrent
-# loads, CPU offload, and a single vLLM engine on the same GPU.
-# A two-LR tune is omitted: 20-30 steps left every method tied at 0.20.
+# Teacher generation time does not change. A two-LR tune is omitted:
+# 20-30 steps left every method tied at 0.20.
 name: screen-real
 base_model: HuggingFaceTB/SmolLM2-135M
 model_revision: unpinned
@@ -150,8 +156,8 @@ tune:
   steps: [20]
 
 train:
-  batch_size: 2
-  grad_accum: 2
+  batch_size: 8
+  grad_accum: 1
   lr: 1.0e-4
   max_seq_length: 512
   logging_steps: 20
@@ -165,7 +171,7 @@ eval:
   variants: [gold, counterfactual]
   lengths: [3]
   n: 20
-  batch_size: 32
+  batch_size: 256
   shots: 2
   max_tokens: 48
 
@@ -184,7 +190,7 @@ lm_eval:
   enabled: true
   once: false
   backend: hf
-  batch_size: 32
+  batch_size: 256
   gpu_memory_utilization: 0.12
   stage1_limit: 32
   stage2_limit: 200
