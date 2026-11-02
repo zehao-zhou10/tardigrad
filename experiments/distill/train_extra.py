@@ -134,8 +134,11 @@ def hidden_kd_loss(student_out, teacher_out, labels, prompt_lens, projection, al
 
     s_h = student_out.hidden_states[-1][:, :-1, :]
     t_h = teacher_out.hidden_states[-1][:, :-1, :]
-    mask = response_mask(labels, prompt_lens).unsqueeze(-1)
-    match = hidden_match(s_h * mask, t_h * mask, projection=projection)
+    mask = response_mask(labels, prompt_lens)
+    if int(mask.sum().item()) == 0:
+        match = s_h.sum() * 0.0
+    else:
+        match = hidden_match(s_h[mask], t_h[mask], projection=projection)
     attn = None
     if getattr(student_out, "attentions", None) and getattr(teacher_out, "attentions", None):
         attn = attention_match(student_out.attentions[-1], teacher_out.attentions[-1])
@@ -156,7 +159,7 @@ def grpo_reward(prompts, completions, answers=None, task=None, **kwargs):
     answer_rows = list(answers or [])
     task_rows = list(task or [])
     for index, completion in enumerate(completions):
-        text = _completion_text(completion)
+        text = _graded_completion(_completion_text(completion))
         gold = answer_rows[index] if index < len(answer_rows) else []
         if isinstance(gold, str):
             gold = [gold]
@@ -164,6 +167,20 @@ def grpo_reward(prompts, completions, answers=None, task=None, **kwargs):
         mode = TASK_MATCH.get(str(name), "contains")
         rewards.append(1.0 if gold and score(text, gold, mode) else 0.0)
     return rewards
+
+
+def _graded_completion(text: str) -> str:
+    """Score the Answer line when the trace has one, else the first line."""
+    raw = text or ""
+    if "answer:" in raw.lower():
+        from experiments.distill.augment import graded_answer
+
+        return graded_answer(raw)
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
 
 
 def _completion_text(completion) -> str:

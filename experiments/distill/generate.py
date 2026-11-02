@@ -543,7 +543,12 @@ def _cached_complete(args, teacher, item: DistillItem, sample_idx: int, model_na
     if response is not None:
         return response
     if is_router_teacher(model_name):
-        response = teacher.complete(prompt)
+        previous = teacher.model
+        teacher.model = model_name
+        try:
+            response = teacher.complete(prompt)
+        finally:
+            teacher.model = previous
     else:
         response = _local_complete(model_name, prompt, float(args.temperature or 0.0), int(args.max_tokens))
     store_cache(args.cache_dir, key, response)

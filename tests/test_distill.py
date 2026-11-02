@@ -1322,3 +1322,75 @@ def test_stage1_factor_commands_keep_thinking_off():
     assert quality_limits(by_name["long_trace"], {}) == (1500, 400)
     assert quality_limits(by_name["short_cot"], {}) == (512, 96)
 
+
+def test_forward_kl_matches_a_hand_value():
+    import math
+
+    import torch
+
+    from experiments.distill.objectives import reverse_kl
+    from experiments.distill.train import kl_divergence
+
+    log_p = torch.log(torch.tensor([[0.75, 0.25]]))
+    log_q = torch.log(torch.tensor([[0.25, 0.75]]))
+    expect = 0.75 * math.log(0.75 / 0.25) + 0.25 * math.log(0.25 / 0.75)
+    assert abs(float(kl_divergence(log_p, log_q)) - expect) < 1e-5
+    assert abs(float(reverse_kl(log_p, log_q)) - expect) < 1e-5
+    assert abs(float(kl_divergence(log_q, log_p)) - expect) < 1e-5
+    assert float(kl_divergence(log_p, log_p)) < 1e-6
+
+
+def test_hidden_kd_ignores_prompt_positions():
+    import torch
+
+    from experiments.distill.train_extra import hidden_kd_loss
+
+    class Out:
+        def __init__(self, hidden, logits):
+            self.hidden_states = (hidden,)
+            self.logits = logits
+            self.attentions = None
+
+    hidden = torch.zeros(1, 4, 2)
+    hidden[0, 0, 0] = 10.0
+    other = torch.zeros(1, 4, 2)
+    logits = torch.zeros(1, 4, 2)
+    labels = torch.tensor([[0, 1, 1, -100]])
+    loss_same, used = hidden_kd_loss(Out(hidden, logits), Out(other, logits), labels, [2], None, alpha=0.0)
+    assert used is False
+    assert float(loss_same) == 0.0
+    shifted = other.clone()
+    shifted[0, 1, 1] = 4.0
+    loss_diff, _used = hidden_kd_loss(Out(hidden, logits), Out(shifted, logits), labels, [2], None, alpha=0.0)
+    assert float(loss_diff) > 0.0
+
+
+def test_grpo_reward_reads_the_answer_line():
+    from experiments.distill.train_extra import grpo_reward
+
+    rewards = grpo_reward(
+        ["q"],
+        ["12\nInput: 9 9\nOutput: 99"],
+        answers=[["12"]],
+        task=["add"],
+    )
+    assert rewards == [1.0]
+    traced = grpo_reward(
+        ["q"],
+        ["step 9\nAnswer: 12\ncheck 99"],
+        answers=[["12"]],
+        task=["add"],
+    )
+    assert traced == [1.0]
+
+
+def test_task_arithmetic_adds_the_delta():
+    import torch
+
+    from experiments.distill.merge_weights import task_arithmetic_merge
+
+    base = {"w": torch.tensor([0.0, 2.0])}
+    finetuned = {"w": torch.tensor([4.0, 2.0])}
+    merged = task_arithmetic_merge(base, [finetuned], [0.5])
+    assert torch.allclose(merged["w"], torch.tensor([2.0, 2.0]))
+

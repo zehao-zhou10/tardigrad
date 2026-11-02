@@ -60,13 +60,13 @@ scripts/run_distill.sh python -u -m experiments.distill.screen --config "$CONFIG
 pid=$!
 set -e
 
-deadline=$((SECONDS + 900))
+deadline=$((SECONDS + 2700))
 killed=0
 cid=""
 hit=""
 while [ "$killed" -eq 0 ]; do
   if [ "$SECONDS" -ge "$deadline" ]; then
-    echo "FAIL: no trainer checkpoint within 15 minutes" >&2
+    echo "FAIL: no trainer checkpoint within 45 minutes" >&2
     if [ -n "${cid}" ]; then
       refuse_llama "$(docker inspect -f '{{.Name}}' "$cid" 2>/dev/null || echo none)"
       docker kill "$cid" >/dev/null 2>&1 || true
@@ -149,5 +149,16 @@ fi
 stage check_start
 uv run python -m experiments.distill.e2e_check "$HOST_RUN" "$CONFIG" "$LOG1" "$LOG2" "$STAGES"
 stage script_done
+
+# One-time finalist harness, smoke slice only. The screen does not call this.
+stage final_eval_smoke_start
+scripts/final_eval.sh \
+  --run smoke-e2e \
+  --model instruct=HuggingFaceTB/SmolLM2-135M-Instruct \
+  --limit 5 \
+  --skip-decontam \
+  --estimate-models 1 \
+  > experiments/distill/runs/${RUN_NAME}-final-eval.log 2>&1
+stage final_eval_smoke_done
 echo "logs: $LOG1 $LOG2"
 echo "stages: $STAGES"

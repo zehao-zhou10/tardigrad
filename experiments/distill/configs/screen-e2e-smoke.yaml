@@ -167,6 +167,155 @@ methods:
       - {objective: sft, source: answer, max_steps: 1}
       - {objective: sft, source: answer, max_steps: 1}
 
+  - name: kto
+    source: teacher
+    samples_per_prompt: 2
+    scoring: verifier
+    selection: pairs
+    objective: kto
+    skip_tune: true
+
+  - name: orpo
+    source: teacher
+    samples_per_prompt: 2
+    scoring: verifier
+    selection: pairs
+    objective: orpo
+    skip_tune: true
+
+  - name: simpo
+    source: teacher
+    samples_per_prompt: 2
+    scoring: verifier
+    selection: pairs
+    objective: simpo
+    skip_tune: true
+
+  - name: skew_kl
+    source: answer
+    objective: skew_kl
+    skip_tune: true
+    kd_teacher_model: HuggingFaceTB/SmolLM2-360M
+    skew: 0.1
+
+  - name: seq_kd
+    source: answer
+    objective: seq_kd
+    skip_tune: true
+    kd_teacher_model: HuggingFaceTB/SmolLM2-360M
+
+  - name: hidden_kd
+    source: answer
+    objective: hidden_kd
+    skip_tune: true
+    kd_teacher_model: HuggingFaceTB/SmolLM2-1.7B
+
+  - name: difficulty
+    source: teacher
+    objective: sft
+    data_op: difficulty
+    skip_tune: true
+    student_model: HuggingFaceTB/SmolLM2-135M
+
+  - name: curriculum
+    source: teacher
+    objective: sft
+    data_op: curriculum
+    skip_tune: true
+
+  - name: rewrite
+    source: teacher
+    objective: sft
+    data_op: rewrite
+    skip_tune: true
+
+  - name: textbook
+    source: teacher
+    objective: sft
+    data_op: textbook
+    skip_tune: true
+
+  - name: self_instruct
+    source: teacher
+    objective: sft
+    data_op: self_instruct
+    skip_tune: true
+
+  - name: short_cot
+    source: teacher
+    objective: sft
+    trace: short
+    max_tokens: 48
+    trace_max_chars: 400
+    trace_max_words: 80
+    skip_tune: true
+
+  - name: long_trace
+    source: teacher
+    objective: sft
+    trace: long
+    enable_thinking: true
+    max_tokens: 48
+    trace_max_chars: 800
+    trace_max_tokens: 48
+    trace_max_words: 120
+    skip_tune: true
+
+  - name: multi_teacher
+    source: teacher
+    objective: sft
+    teacher_policy: correct
+    mix_ratio: 0.5
+    skip_tune: true
+    teachers:
+      - "Qwen 3.8 27B UD-Q3_K_XL"
+      - HuggingFaceTB/SmolLM2-1.7B-Instruct
+      - HuggingFaceTB/SmolLM2-360M-Instruct
+
+  - name: magpie
+    source: teacher
+    objective: sft
+    data_op: magpie
+    magpie_n: 2
+    trace_max_chars: 400
+    trace_max_words: 80
+    skip_tune: true
+
+  - name: neftune
+    source: answer
+    objective: sft
+    neftune_alpha: 5
+    skip_tune: true
+
+  - name: ema
+    source: answer
+    objective: sft
+    ema_decay: 0.5
+    average_last_k: 2
+    skip_tune: true
+
+  - name: replay
+    source: answer
+    objective: sft
+    replay_ratio: 0.25
+    replay_source: pretrain
+    skip_tune: true
+
+  - name: lr_constant
+    source: answer
+    objective: sft
+    lr_scheduler: constant
+    skip_tune: true
+
+  - name: merge_arithmetic
+    kind: weight_merge
+    merge:
+      strategy: task_arithmetic
+      sources:
+        - {method: ground_truth, budget: s2, seed: 0}
+        - {method: teacher_sft, budget: s2, seed: 0}
+      weights: [0.0, 0.5]
+
 budgets:
   - name: s2
     max_steps: 2

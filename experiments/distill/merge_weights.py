@@ -104,11 +104,16 @@ def merge_checkpoints(
     elif strategy == "ties":
         merged = ties_merge(states, weights, reset_threshold=reset_threshold)
     elif strategy == "task_arithmetic":
-        if task_arithmetic_base is None:
-            task_arithmetic_base = checkpoint_dirs[0]
-        base_state = load_state(task_arithmetic_base)
-        fts = states if task_arithmetic_base == checkpoint_dirs[0] else states
-        merged = task_arithmetic_merge(base_state, fts[1:] or fts, scalings or weights[1:] or [0.5])
+        base_path = Path(checkpoint_dirs[0] if task_arithmetic_base is None else task_arithmetic_base)
+        base_state = load_state(base_path)
+        # The base checkpoint is the origin. It is not also a task vector.
+        fts = [state for path, state in zip(checkpoint_dirs, states) if Path(path) != base_path]
+        if not fts:
+            fts = states[1:] or states
+        alphas = list(scalings if scalings is not None else (list(weights)[1:] or [0.5]))
+        if len(alphas) < len(fts):
+            alphas = alphas + [alphas[-1]] * (len(fts) - len(alphas))
+        merged = task_arithmetic_merge(base_state, fts, alphas[: len(fts)])
     else:
         raise ValueError(f"unknown merge strategy: {strategy}")
 
