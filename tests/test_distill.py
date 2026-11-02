@@ -907,6 +907,35 @@ def test_difficulty_curriculum_and_parse():
     assert ordered[0]["prompt"] == "ok"
     parsed = parse_qa_block("Question: two plus two\nAnswer: 4\nnoise\nQuestion: lone")
     assert parsed == [{"prompt": "two plus two", "response": "4"}]
+    bold = parse_qa_block("**Question:** copy zim\n**Answer:**\nzim")
+    assert bold == [{"prompt": "copy zim", "response": "zim"}]
+    block = parse_qa_block("Question:\nInput: 45 + 28\nOutput:\nAnswer:\n73")
+    assert block == [{"prompt": "Input: 45 + 28\nOutput:", "response": "73"}]
+
+
+def test_self_instruct_drops_unparsed_replies():
+    from experiments.distill.generate import _data_op_records
+    from experiments.distill.tasks import DistillItem
+
+    class Args:
+        data_op = "self_instruct"
+        model = "teacher"
+        student_model = None
+
+    class Teacher:
+        def complete(self, prompt: str) -> str:
+            if "KEEP" in prompt:
+                return "Question: Add 3 and 4.\nAnswer: 7"
+            return "The answer is 85 because 48 + 37 = 85"
+
+    item_keep = DistillItem("KEEP example", ("3",), "add", 2, "gold", False, {})
+    item_drop = DistillItem("Add the numbers.\n\nInput: 48 + 37\nOutput:", ("85",), "add", 2, "gold", False, {})
+    rows = _data_op_records(Args(), [item_keep, item_drop], Teacher())
+    assert len(rows) == 1
+    assert rows[0]["prompt"] == "Add 3 and 4."
+    assert rows[0]["response"] == "7"
+    assert rows[0]["answers"] == ["7"]
+    assert rows[0]["data_op"] == "self_instruct"
 
 
 def test_star_keeps_only_correct_rationales():

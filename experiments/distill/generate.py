@@ -855,7 +855,16 @@ def _data_op_records(args, items, teacher) -> list[dict]:
             prompt = self_instruct_prompt(item.prompt, item.answers[0])
         text = teacher.complete(prompt)
         parsed = parse_qa_block(text)
-        candidates = parsed or [{"prompt": item.prompt, "response": text}]
+        if args.data_op == "self_instruct":
+            # A new exercise must parse. Do not keep the example prompt
+            # when the raw reply merely mentions the example answer.
+            candidates = [
+                row
+                for row in parsed
+                if row["prompt"].strip() and row["prompt"].strip() != item.prompt.strip()
+            ]
+        else:
+            candidates = parsed or [{"prompt": item.prompt, "response": text}]
         for row in candidates:
             answer = row["response"]
             # Rewrites must still satisfy the original grader. Expanded prompts
