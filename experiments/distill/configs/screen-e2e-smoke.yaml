@@ -359,7 +359,7 @@ methods:
     kind: edit
     edit:
       op: block_refit
-      behavior: success
+      behavior: run_on
       focus_skill: procedural
       lam: 1.0
       preserve_weight: 1.0
