@@ -603,6 +603,64 @@ def test_adam_drops_the_loss_and_the_controls_are_scored():
     assert detail["losses"][-1] == detail["losses"][-1]
 
 
+def test_stage1_sae_yaml_settings_smoke_on_tiny_model():
+    """Mirrors screen-stage1-sae.yaml SAE knobs (one layer, token_budget tiling, AuxK)."""
+    from tardigrad.edit.sae import run_sae_edit
+
+    model = _tiny_llama()
+    tok = TinyTok()
+    ledger = PassLedger()
+    detail = run_sae_edit(
+        model,
+        tok,
+        {
+            "op": "sae",
+            "layers": [0],
+            "corpus": 32,
+            "token_budget": 2048,
+            "expansion": 8,
+            "kind": "topk",
+            "k": 32,
+            "steps": 400,
+            "batch": 128,
+            "aux_k": 256,
+            "aux_coef": 0.03125,
+            "resample_every": 200,
+            "dead_window": 32,
+            "max_length": 64,
+            "splice_items": 4,
+            "link_targets": False,
+        },
+        ledger,
+    )
+    assert detail["tokens"] == 2048
+    assert detail["unique_tokens"] < detail["tokens"]
+    assert detail["aux_k"] == 256
+    metrics = detail["layers"][0]["metrics"]
+    assert metrics["rows"] == 2048
+    dead_frac = metrics["dead_features"] / metrics["n_features"]
+    assert dead_frac < 0.5, f"dead fraction {dead_frac:.3f}"
+    assert metrics["splice"]["ce_recovered"] > 0.85
+
+
+def test_stage1_targeted_yaml_settings_adam_drops_loss():
+    """Mirrors screen-stage1-targeted.yaml lr=1e-4 and optimizer=adam vs sgd."""
+    torch.manual_seed(0)
+    ids = torch.randint(1, 128, (24,))
+    row = {"input_ids": ids, "labels": ids.clone()}
+    target = [TrainTarget(Component("mlp", 0))]
+    base = snapshot_state(_tiny_llama())
+    adam_model = _tiny_llama()
+    adam_model.load_state_dict(base)
+    sgd_model = _tiny_llama()
+    sgd_model.load_state_dict(base)
+    adam = train_selected(adam_model, [row], target, PassLedger(), steps=40, lr=1e-4, optimizer="adam")
+    sgd = train_selected(sgd_model, [row], target, PassLedger(), steps=40, lr=1e-4, optimizer="sgd")
+    assert adam["optimizer"] == "adam"
+    assert adam["losses"][-1] < sgd["losses"][-1]
+    assert sgd["losses"][-1] > sgd["losses"][0] * 0.99
+
+
 def test_cost_estimates_match_the_stage_configs():
     sae = estimate_sae_gpu_hours()
     targeted = estimate_targeted_gpu_hours()

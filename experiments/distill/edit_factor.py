@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -1242,7 +1243,8 @@ def run_edit_method(
     for seed in seeds:
         for budget in budgets:
             done = out_dir / str(method["name"]) / str(budget["name"]) / f"seed-{seed}" / "eval.json"
-            if done.exists() and not dry_run and not skip_eval:
+            force = bool(edit_cfg.get("force_rerun") or os.environ.get("TARDIGRAD_FORCE_EDIT"))
+            if done.exists() and not dry_run and not skip_eval and not force:
                 continue
             run_edit_on_checkpoint(
                 model_path=str(method.get("student_path") or student_path),

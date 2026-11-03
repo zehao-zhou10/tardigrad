@@ -61,16 +61,16 @@ maybe_unload_qwen() {
     return 0
   fi
   local status
-  status="$(curl -sf -m 3 "${ROUTER_URL}/v1/models" 2>/dev/null | python3 -c "
-import json,sys
+  status="$(curl -sf -m 3 "${ROUTER_URL}/v1/models" 2>/dev/null | QWEN_ID="${QWEN_MODEL_ID}" python3 -c "
+import json, os, sys
 try:
-  data=json.load(sys.stdin)
+  data = json.load(sys.stdin)
 except Exception:
   sys.exit(0)
+want = os.environ.get('QWEN_ID', '')
 for m in data.get('data') or []:
-  if m.get('id')=='''${QWEN_MODEL_ID}''' or '''${QWEN_MODEL_ID}''' in (m.get('aliases') or []):
-    st=(m.get('status') or {}).get('value','')
-    print(st)
+  if m.get('id') == want or want in (m.get('aliases') or []):
+    print((m.get('status') or {}).get('value', ''))
     break
 " 2>/dev/null || true)"
   if [ "$status" = "loaded" ] || [ "$status" = "loading" ]; then
@@ -112,6 +112,17 @@ past_deadline() {
   [ "$(date +%s)" -ge "$DEADLINE_EPOCH" ]
 }
 
+clear_distill_volume_method_dirs() {
+  local vol="${TARDIGRAD_DISTILL_VOLUME:-tardigrad-distill}"
+  docker run --rm -v "${vol}:/work" alpine sh -c '
+    set -e
+    rm -rf \
+      /work/experiments/distill/runs/screen-stage1-sae/sae \
+      /work/experiments/distill/runs/screen-stage1-targeted/targeted_train \
+      /work/experiments/distill/runs/screen-stage1-targeted/importance_map
+  '
+}
+
 push_run_dirs_to_volume() {
   local vol="${TARDIGRAD_DISTILL_VOLUME:-tardigrad-distill}"
   for name in screen-stage1-sae screen-stage1-targeted; do
@@ -129,6 +140,7 @@ prepare_rerun_dirs() {
     "${TGT_RUN}/targeted_train" \
     "${TGT_RUN}/importance_map"
   rm -f "$SAE_EXIT" "$TGT_EXIT"
+  clear_distill_volume_method_dirs
   mkdir -p "${SAE_RUN}/_edit_cache/seed-0" "${TGT_RUN}/_edit_cache/seed-0"
   local cache_src="experiments/distill/runs/screen-stage1-edit-tradeoff-2seed/_edit_cache/seed-0/importance.json"
   if [ -f "$cache_src" ]; then
@@ -150,7 +162,7 @@ run_screen() {
   wait_gpu_mb 6000
   echo "=== job start $(date -Is) ===" >>"$logfile"
   set +e
-  scripts/run_distill.sh python -u -m experiments.distill.screen \
+  TARDIGRAD_FORCE_EDIT=1 scripts/run_distill.sh python -u -m experiments.distill.screen \
     --config "$cfg" \
     --skip-lm-eval \
     --skip-test 2>&1 | tee -a "$logfile"
