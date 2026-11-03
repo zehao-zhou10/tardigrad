@@ -23,17 +23,26 @@ def _unit(direction: Tensor) -> Tensor:
     return vector / norm
 
 
-def project_out(weight: Tensor, direction: Tensor) -> Tensor:
-    """Return ``(I - d d^T) W``. ``weight`` is ``[out, in]``."""
+def project_scale(weight: Tensor, direction: Tensor, alpha: float) -> Tensor:
+    """Return ``(I - alpha d d^T) W``. ``weight`` is ``[out, in]``.
+
+    Positive ``alpha`` shrinks the write along ``d``. Negative ``alpha``
+    strengthens it. ``alpha=1`` matches ``project_out``.
+    """
     direction_unit = _unit(direction).to(device=weight.device)
     if direction_unit.numel() != weight.shape[0]:
         raise ValueError(f"direction width {direction_unit.numel()} != out {weight.shape[0]}")
-    if float(torch.linalg.vector_norm(direction_unit)) < 1e-8:
+    if float(torch.linalg.vector_norm(direction_unit)) < 1e-8 or float(alpha) == 0.0:
         return weight.detach().clone()
     work = weight.detach().float()
     coeff = work.transpose(0, 1) @ direction_unit
-    projected = work - direction_unit.unsqueeze(1) * coeff.unsqueeze(0)
+    projected = work - float(alpha) * direction_unit.unsqueeze(1) * coeff.unsqueeze(0)
     return projected.to(dtype=weight.dtype)
+
+
+def project_out(weight: Tensor, direction: Tensor) -> Tensor:
+    """Return ``(I - d d^T) W``. ``weight`` is ``[out, in]``."""
+    return project_scale(weight, direction, 1.0)
 
 
 def orthogonalize_module(linear: nn.Linear, direction: Tensor) -> float:

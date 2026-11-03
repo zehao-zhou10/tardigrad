@@ -1,9 +1,9 @@
 """Behaviour targets: contrast pairs, a layer direction, and a dial test.
 
 Pairs are built from local templates or from the student's own samples.
-They are not drawn from a test split. A target is passed on only when the
-held-out dial is monotone and larger than a same-norm random direction.
-Passed targets are written as short cards a proposer can read.
+They are not drawn from a test split. A target is passed on when one side
+of alpha 0 moves the behaviour by more than a same-norm random direction.
+The benchmark bakes that side into the residual writers and leaves no hook.
 """
 
 from __future__ import annotations
@@ -15,8 +15,18 @@ import torch
 from torch import Tensor, nn
 
 from tardigrad.edit.accounting import PassLedger
-from tardigrad.edit.components import Component, capture_activations, model_dims, patch_activation
+from tardigrad.edit.components import (
+    Component,
+    HookSession,
+    capture_activations,
+    decoder_layers,
+    model_dims,
+    patch_activation,
+    restore_state,
+    snapshot_state,
+)
 from tardigrad.edit.directions import fit_direction, steering_hook
+from tardigrad.edit.edits import project_scale
 from tardigrad.edit.guard import regression_guard
 from tardigrad.edit.localize import sequence_score
 
@@ -254,26 +264,103 @@ def _curve(model, tokenizer, pairs: list[dict], layer: int, direction: Tensor, a
     return rows
 
 
-def judge_dial(real: list[dict], random_rows: list[dict], *, tol: float = 1e-3, margin: float = 0.05) -> dict:
-    """Pass when the score rises with alpha by more than the random dial.
+def _side_points(rows: list[dict], *, negative: bool) -> list[dict]:
+    if negative:
+        chosen = [row for row in rows if float(row["alpha"]) <= 0.0]
+    else:
+        chosen = [row for row in rows if float(row["alpha"]) >= 0.0]
+    return sorted(chosen, key=lambda row: float(row["alpha"]))
 
-    ``margin`` is in nats of continuation preference. A wiggle under that
-    size stays a failed dial even when the random span is smaller.
-    """
-    ordered = sorted(real, key=lambda row: float(row["alpha"]))
-    rand = sorted(random_rows, key=lambda row: float(row["alpha"]))
-    if len(ordered) < 2:
-        return {"monotone": False, "span": 0.0, "random_span": 0.0, "passed": False}
-    span = float(ordered[-1]["score"]) - float(ordered[0]["score"])
-    random_span = float(rand[-1]["score"]) - float(rand[0]["score"]) if len(rand) >= 2 else 0.0
-    steps = [float(ordered[i + 1]["score"]) - float(ordered[i]["score"]) for i in range(len(ordered) - 1)]
+
+def _one_side(real: list[dict], random_rows: list[dict], *, negative: bool, tol: float, margin: float) -> dict:
+    """One side of alpha 0. A pass rises as alpha rises and beats random."""
+    real_pts = _side_points(real, negative=negative)
+    rand_pts = _side_points(random_rows, negative=negative)
+    if len(real_pts) < 2:
+        return {"passed": False, "span": 0.0, "random_span": 0.0, "monotone": False, "alpha": 0.0}
+    steps = [float(real_pts[i + 1]["score"]) - float(real_pts[i]["score"]) for i in range(len(real_pts) - 1)]
     monotone = all(step >= -abs(tol) for step in steps)
+    span = float(real_pts[-1]["score"]) - float(real_pts[0]["score"])
+    random_span = float(rand_pts[-1]["score"]) - float(rand_pts[0]["score"]) if len(rand_pts) >= 2 else 0.0
     beats = span > max(random_span, 0.0) + float(margin)
+    alpha = float(real_pts[0]["alpha"] if negative else real_pts[-1]["alpha"])
     return {
-        "monotone": bool(monotone),
+        "passed": bool(monotone and beats),
         "span": round(span, 4),
         "random_span": round(random_span, 4),
-        "passed": bool(monotone and beats),
+        "monotone": bool(monotone),
+        "alpha": alpha,
+    }
+
+
+def judge_dial(
+    real: list[dict],
+    random_rows: list[dict],
+    *,
+    tol: float = 1e-3,
+    margin: float = 0.05,
+    strict_two_sided: bool = False,
+) -> dict:
+    """Pass when one side of alpha 0 beats a same-norm random direction.
+
+    Suppress is alpha <= 0. Amplify is alpha >= 0. ``strict_two_sided``
+    also requires the full curve to rise.
+    """
+    suppress = _one_side(real, random_rows, negative=True, tol=tol, margin=margin)
+    amplify = _one_side(real, random_rows, negative=False, tol=tol, margin=margin)
+    ordered = sorted(real, key=lambda row: float(row["alpha"]))
+    rand = sorted(random_rows, key=lambda row: float(row["alpha"]))
+    full_span = float(ordered[-1]["score"]) - float(ordered[0]["score"]) if len(ordered) >= 2 else 0.0
+    full_random = float(rand[-1]["score"]) - float(rand[0]["score"]) if len(rand) >= 2 else 0.0
+    full_steps = [float(ordered[i + 1]["score"]) - float(ordered[i]["score"]) for i in range(len(ordered) - 1)]
+    full_monotone = bool(full_steps) and all(step >= -abs(tol) for step in full_steps)
+    full_pass = full_monotone and full_span > max(full_random, 0.0) + float(margin)
+    passing = []
+    if suppress["passed"]:
+        passing.append(("suppress", suppress))
+    if amplify["passed"]:
+        passing.append(("amplify", amplify))
+    if strict_two_sided:
+        passed = bool(full_pass and len(passing) == 2)
+        chosen = suppress if suppress["span"] >= amplify["span"] else amplify
+        side = "both" if passed else None
+        span = full_span
+        random_span = full_random
+        monotone = full_monotone
+        dial_alpha = float(ordered[-1]["alpha"]) if passed and ordered else 0.0
+    elif passing:
+        passed = True
+        _name, chosen = max(passing, key=lambda item: float(item[1]["span"]))
+        side = "both" if len(passing) == 2 else _name
+        span = float(chosen["span"])
+        random_span = float(chosen["random_span"])
+        monotone = bool(chosen["monotone"])
+        dial_alpha = float(chosen["alpha"])
+    else:
+        passed = False
+        side = None
+        _name, chosen = max((("suppress", suppress), ("amplify", amplify)), key=lambda item: float(item[1]["span"]))
+        if float(chosen["span"]) <= 0.0:
+            span = 0.0
+            random_span = float(chosen["random_span"])
+            monotone = False
+            dial_alpha = 0.0
+        else:
+            span = float(chosen["span"])
+            random_span = float(chosen["random_span"])
+            monotone = bool(chosen["monotone"])
+            dial_alpha = float(chosen["alpha"])
+    return {
+        "monotone": bool(monotone),
+        "span": round(float(span), 4),
+        "random_span": round(float(random_span), 4),
+        "passed": bool(passed),
+        "side": side,
+        "bake_side": "suppress" if float(dial_alpha) < 0.0 else "amplify" if float(dial_alpha) > 0.0 else None,
+        "dial_alpha": float(dial_alpha),
+        "suppress": suppress,
+        "amplify": amplify,
+        "strict_two_sided": bool(strict_two_sided),
     }
 
 
@@ -370,6 +457,101 @@ def _best_layer(pack: dict) -> tuple[int, Tensor, float, float]:
     return layer, pack["residual"][row], float(scales[row]), raw
 
 
+def _embeddings_tied(model: nn.Module) -> bool:
+    if bool(getattr(model.config, "tie_word_embeddings", False)):
+        return True
+    embed = model.get_input_embeddings()
+    head = model.get_output_embeddings()
+    if embed is None or head is None:
+        return False
+    return embed.weight.data_ptr() == head.weight.data_ptr()
+
+
+def constant_push_savable(model: nn.Module, layers: list[int]) -> bool:
+    """A constant residual add can be stored only when those writers have biases."""
+    decoder = decoder_layers(model)
+    for layer in layers:
+        block = decoder[layer]
+        if block.self_attn.o_proj.bias is None or block.mlp.down_proj.bias is None:
+            return False
+    return bool(layers)
+
+
+def writer_projection_hook(model: nn.Module, layers: list[int], direction: Tensor, alpha: float) -> HookSession:
+    """Apply ``(I - alpha d d^T)`` to o_proj and down_proj outputs."""
+    unit = direction.detach().flatten().float()
+    norm = torch.linalg.vector_norm(unit)
+    if float(norm) >= 1e-8:
+        unit = unit / norm
+    session = HookSession()
+
+    def edit(output, unit=unit, alpha=float(alpha)):
+        hidden = output[0] if isinstance(output, tuple) else output
+        vector = unit.to(device=hidden.device)
+        work = hidden.float()
+        coeff = work.matmul(vector)
+        updated = (work - alpha * coeff.unsqueeze(-1) * vector).to(dtype=hidden.dtype)
+        if isinstance(output, tuple):
+            return (updated,) + tuple(output[1:])
+        return updated
+
+    decoder = decoder_layers(model)
+    for layer in layers:
+        block = decoder[int(layer)]
+        session.add(block.self_attn.o_proj.register_forward_hook(lambda module, args, output: edit(output)))
+        session.add(block.mlp.down_proj.register_forward_hook(lambda module, args, output: edit(output)))
+    return session
+
+
+def bake_residual_writers(
+    model: nn.Module,
+    layers: list[int],
+    direction: Tensor,
+    alpha: float,
+    *,
+    embed: bool = False,
+) -> dict:
+    """Write ``(I - alpha d d^T) W`` into the residual writers.
+
+    The embedding table stays put unless ``embed`` is set. A tied embedding
+    is also the output layer, so that request is recorded and skipped.
+    """
+    decoder = decoder_layers(model)
+    touched = []
+    with torch.no_grad():
+        for layer in layers:
+            block = decoder[int(layer)]
+            for linear, label in (
+                (block.self_attn.o_proj, "o_proj"),
+                (block.mlp.down_proj, "down_proj"),
+            ):
+                updated = project_scale(linear.weight.data, direction, alpha)
+                linear.weight.data.copy_(updated)
+                touched.append(f"L{int(layer)}.{label}")
+        tied = _embeddings_tied(model)
+        embedding = {"baked": False, "tied": tied}
+        if embed and tied:
+            embedding["skipped"] = "tied"
+        elif embed:
+            table = model.get_input_embeddings()
+            unit = direction.detach().flatten().float().to(device=table.weight.device)
+            norm = torch.linalg.vector_norm(unit)
+            if float(norm) >= 1e-8 and unit.numel() == table.weight.shape[1]:
+                unit = unit / norm
+                work = table.weight.data.detach().float()
+                coeff = work @ unit
+                table.weight.data.copy_((work - float(alpha) * coeff.unsqueeze(1) * unit.unsqueeze(0)).to(table.weight.dtype))
+                embedding["baked"] = True
+                touched.append("embed_tokens")
+    return {
+        "writers": touched,
+        "bake_alpha": float(alpha),
+        "formula": "(I - alpha d d^T) W",
+        "embedding": embedding,
+        "constant_push_savable": constant_push_savable(model, layers),
+    }
+
+
 def _random_direction(width: int, seed: int) -> Tensor:
     generator = torch.Generator()
     generator.manual_seed(int(seed))
@@ -384,9 +566,11 @@ def render_target_card(row: dict) -> str:
     dial = " ".join(f"{item['alpha']:+.1f}:{float(item['score']):.3f}" for item in row["dial"])
     rand = " ".join(f"{item['alpha']:+.1f}:{float(item['score']):.3f}" for item in row["random_dial"])
     tops = " ".join(f"{item['name']}={float(item['effect']):.3f}" for item in row.get("components") or [])
+    side = row.get("side") or "none"
     return (
         f"{row['name']} L{row['layer']} span={float(row['span']):.3f} "
-        f"random_span={float(row['random_span']):.3f} best_alpha={float(row['best_alpha']):.2f} "
+        f"random_span={float(row['random_span']):.3f} side={side} "
+        f"best_alpha={float(row['best_alpha']):.2f} "
         f"pass={int(bool(row['passed']))} dial {dial} random {rand} top {tops}"
     )
 
@@ -431,8 +615,10 @@ def run_behaviour_targets(
     higher: dict[str, bool] | None = None,
     target_dir: str | None = None,
     sample_fn=None,
+    strict_two_sided: bool = False,
+    bake_embedding: bool = False,
 ) -> dict:
-    """Fit each target, dial it against a random direction, then guard the best alpha."""
+    """Fit each target, dial it, then bake the passing side into the weights."""
     was_training = model.training
     model.eval()
     rng = torch.Generator()
@@ -453,6 +639,8 @@ def run_behaviour_targets(
         for skill in baseline_scores:
             flags.setdefault(skill, skill not in ("general_ppl", "run_on"))
     best_passed: dict | None = None
+    base_state = snapshot_state(model)
+    changed = False
     try:
         for offset, name in enumerate(TARGET_NAMES):
             if name == "wrong_reasoning":
@@ -493,19 +681,29 @@ def run_behaviour_targets(
             dial = _curve(model, tokenizer, held, layer, direction, alphas, ledger, max_length)
             random_direction = _random_direction(int(direction.shape[-1]), seed + 29 * (offset + 1))
             random_dial = _curve(model, tokenizer, held, layer, random_direction, alphas, ledger, max_length)
-            judged = judge_dial(dial, random_dial)
-            alpha = suppressing_alpha(dial)
+            judged = judge_dial(dial, random_dial, strict_two_sided=strict_two_sided)
+            dial_alpha = float(judged["dial_alpha"])
+            bake_alpha = -dial_alpha
+            hook_score = next((float(item["score"]) for item in dial if abs(float(item["alpha"]) - dial_alpha) < 1e-8), None)
+            baked_score = hook_score
             guard = None
-            if score_fn is not None and baseline_scores is not None:
-                session = None
-                if alpha != 0.0:
-                    session = steering_hook(model, [layer], {layer: direction}, alpha)
-                try:
+            bake_info = None
+            try:
+                if bake_alpha != 0.0:
+                    bake_info = bake_residual_writers(
+                        model,
+                        [layer],
+                        direction,
+                        bake_alpha,
+                        embed=bake_embedding,
+                    )
+                    baked_values = [behaviour_score(model, tokenizer, pair, ledger, max_length) for pair in held]
+                    baked_score = round(sum(baked_values) / len(baked_values), 4) if baked_values else None
+                if score_fn is not None and baseline_scores is not None:
                     edited = score_fn()
-                finally:
-                    if session is not None:
-                        session.close()
-                guard = regression_guard(baseline_scores, edited, flags)
+                    guard = regression_guard(baseline_scores, edited, flags)
+            finally:
+                restore_state(model, base_state)
             row = {
                 "name": name,
                 "layer": layer,
@@ -521,37 +719,66 @@ def run_behaviour_targets(
                 "random_span": judged["random_span"],
                 "monotone": judged["monotone"],
                 "passed": judged["passed"],
-                "best_alpha": alpha,
+                "side": judged["side"],
+                "bake_side": judged["bake_side"],
+                "best_alpha": dial_alpha,
+                "dial_alpha": dial_alpha,
+                "bake_alpha": bake_alpha,
+                "hook_score": hook_score,
+                "baked_score": baked_score,
+                "suppress": judged["suppress"],
+                "amplify": judged["amplify"],
+                "constant_push_savable": constant_push_savable(model, [layer]),
+                "embedding": None if bake_info is None else bake_info["embedding"],
                 "guard": _guard_brief(guard),
                 "example": fit[0]["stem"][:80],
             }
             records.append(row)
             print(
-                f"target {name} layer=L{layer} span={row['span']} random_span={row['random_span']} "
-                f"pass={int(row['passed'])} alpha={alpha}",
+                f"target {name} layer=L{layer} side={row['side']} span={row['span']} "
+                f"random_span={row['random_span']} pass={int(row['passed'])} "
+                f"hook={hook_score} baked={baked_score} bake_alpha={bake_alpha}",
                 flush=True,
             )
             if row["passed"] and (best_passed is None or float(row["span"]) > float(best_passed["span"])):
-                copied = None
-                if guard is not None:
-                    copied = {key: list(values) for key, values in edited.items()}
-                best_passed = {**row, "edited_scores": copied}
+                best_passed = {
+                    "name": name,
+                    "layer": layer,
+                    "direction": direction.detach().cpu().clone(),
+                    "bake_alpha": bake_alpha,
+                    "dial_alpha": dial_alpha,
+                    "span": row["span"],
+                    "side": row["side"],
+                }
+        if best_passed is not None:
+            bake_residual_writers(
+                model,
+                [int(best_passed["layer"])],
+                best_passed["direction"],
+                float(best_passed["bake_alpha"]),
+                embed=bake_embedding,
+            )
+            changed = True
     finally:
         model.train(was_training)
     if target_dir:
         write_target_cards(Path(target_dir), records)
     result = {
         "op": "behaviour_targets",
-        "changed": False,
+        "changed": changed,
         "n_pairs": int(pairs),
         "alphas": [float(item) for item in alphas],
         "targets": records,
         "passed": [row["name"] for row in records if row["passed"]],
         "cards": [render_target_card(row) for row in records if row["passed"]],
-        "benchmark": "steering_hook",
+        "benchmark": "projection_scale",
+        "formula": "(I - alpha d d^T) W",
+        "constant_push_savable": False,
     }
-    if best_passed is not None and best_passed.get("edited_scores"):
-        result["edited_scores"] = best_passed["edited_scores"]
+    if best_passed is not None:
         result["benchmark_target"] = best_passed["name"]
-        result["benchmark_alpha"] = best_passed["best_alpha"]
+        result["benchmark_side"] = best_passed["side"]
+        result["dial_alpha"] = best_passed["dial_alpha"]
+        result["bake_alpha"] = best_passed["bake_alpha"]
+        result["benchmark_layer"] = best_passed["layer"]
     return result

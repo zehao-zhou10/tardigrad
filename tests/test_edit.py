@@ -837,6 +837,11 @@ def test_dial_passes_only_when_the_curve_beats_random():
     assert judge_dial(flat, rand)["passed"] is False
     falling = [{"alpha": -1.0, "score": 0.5}, {"alpha": 0.0, "score": 0.2}, {"alpha": 1.0, "score": 0.0}]
     assert judge_dial(falling, rand)["monotone"] is False
+    one_sided = [{"alpha": -1.0, "score": -0.1875}, {"alpha": 0.0, "score": 0.0625}, {"alpha": 1.0, "score": 0.0}]
+    flat_rand = [{"alpha": -1.0, "score": 0.0625}, {"alpha": 0.0, "score": 0.0625}, {"alpha": 1.0, "score": 0.0625}]
+    opened = judge_dial(one_sided, flat_rand)
+    assert opened["passed"] and opened["side"] == "suppress" and opened["bake_side"] == "suppress"
+    assert judge_dial(one_sided, flat_rand, strict_two_sided=True)["passed"] is False
     wiggle = [{"alpha": -1.0, "score": 0.0}, {"alpha": 0.0, "score": 0.004}, {"alpha": 1.0, "score": 0.008}]
     quieter = [{"alpha": -1.0, "score": 0.0}, {"alpha": 0.0, "score": 0.0}, {"alpha": 1.0, "score": -0.01}]
     assert judge_dial(wiggle, quieter)["passed"] is False
@@ -933,7 +938,46 @@ def test_behaviour_targets_keep_fit_pairs_off_the_dial():
     wrong = next(row for row in result["targets"] if row["name"] == "wrong_reasoning")
     assert wrong["student_pairs"] == 2
     assert calls["n"] == 1 + len(TARGET_NAMES)
-    assert result["changed"] is False
+    assert result["benchmark"] == "projection_scale"
+    assert "edited_scores" not in result
+    assert result["constant_push_savable"] is False
+
+
+def test_baked_writer_matches_the_projection_hook_and_the_saved_weights(tmp_path: Path):
+    from tardigrad.edit.components import restore_state, snapshot_state
+    from tardigrad.edit.directions import steering_hook
+    from tardigrad.edit.edits import project_out, project_scale
+    from tardigrad.edit.targets import bake_residual_writers, constant_push_savable, writer_projection_hook
+
+    model = _tiny_llama()
+    hidden = int(model.config.hidden_size)
+    direction = torch.randn(hidden)
+    direction = direction / direction.norm()
+    weight = model.model.layers[0].mlp.down_proj.weight.detach().clone()
+    assert torch.allclose(project_scale(weight, direction, 1.0), project_out(weight, direction))
+    ids = torch.randint(0, 128, (1, 6))
+    embed = model.get_input_embeddings().weight.detach().clone()
+    base = snapshot_state(model)
+    alpha = 0.8
+    with steering_hook(model, [0], {0: direction}, alpha):
+        constant = model(input_ids=ids).logits.detach().clone()
+    restore_state(model, base)
+    with writer_projection_hook(model, [0], direction, -alpha):
+        projected = model(input_ids=ids).logits.detach().clone()
+    bake_residual_writers(model, [0], direction, -alpha, embed=False)
+    baked = model(input_ids=ids).logits.detach().clone()
+    assert torch.allclose(projected, baked, atol=1e-4, rtol=1e-4)
+    assert torch.equal(embed, model.get_input_embeddings().weight.detach())
+    assert not torch.allclose(constant, baked, atol=1e-3, rtol=1e-3)
+    assert constant_push_savable(model, [0]) is False
+    scored = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+    path = tmp_path / "baked.pt"
+    torch.save(scored, path)
+    loaded = torch.load(path, weights_only=True)
+    for key, value in scored.items():
+        assert torch.equal(value, loaded[key])
+    model.load_state_dict(loaded)
+    assert torch.allclose(model(input_ids=ids).logits, baked, atol=1e-5, rtol=1e-5)
 
 
 def test_targets_gpu_hour_estimate_matches_the_stage_config():

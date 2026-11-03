@@ -7,6 +7,9 @@
 # edit screen and the 1.51 hour proposer.
 # Passed dials are written as cards. A proposer reads them when
 # edit.target_cards points at that file.
+# The guard bakes (I - alpha d d^T) W into o_proj and down_proj.
+# The embedding table stays untouched unless bake_embedding is set.
+# strict_two_sided stays false, so one side of alpha 0 can pass.
 name: screen-stage1-targets
 free_teacher_vram: false
 stage: 1

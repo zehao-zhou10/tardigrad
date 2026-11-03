@@ -674,6 +674,8 @@ def _behaviour_targets(model, tokenizer, op, examples, ledger, edit_cfg) -> dict
         score_fn=score_fn,
         higher=higher,
         target_dir=op.get("target_dir"),
+        strict_two_sided=bool(op.get("strict_two_sided", False)),
+        bake_embedding=bool(op.get("bake_embedding", False)),
     )
 
 
