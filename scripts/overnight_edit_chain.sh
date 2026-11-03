@@ -141,7 +141,7 @@ QWEN_STATE="$(qwen_unloaded)" || true
 log "qwen=${QWEN_STATE:-unknown}"
 if [ "${QWEN_STATE}" != "unloaded" ]; then
   log "stop: Qwen is not unloaded. No run was started."
-  refresh_status "blocked" "null" "blocked" "Qwen was not unloaded"
+  refresh_status "blocked" "None" "blocked" "Qwen was not unloaded"
   exit 1
 fi
 
@@ -149,11 +149,11 @@ FREE_MB="$(gpu_free_mb || echo 0)"
 log "gpu_free_mb=${FREE_MB}"
 if [ "${FREE_MB}" -lt 4500 ]; then
   log "stop: GPU free ${FREE_MB} MB is below 4500 MB. No run was started."
-  refresh_status "blocked" "null" "blocked" "GPU free memory was below 4500 MB"
+  refresh_status "blocked" "None" "blocked" "GPU free memory was below 4500 MB"
   exit 1
 fi
 
-refresh_status "running" "null" "queued" "waiting for behaviour targets"
+refresh_status "running" "None" "queued" "waiting for behaviour targets"
 log "START behaviour targets"
 run_screen "$TARGETS_CONFIG" "$TARGETS_RUN"
 TARGETS_RC=$?
