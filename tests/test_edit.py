@@ -554,3 +554,251 @@ def test_beam_scores_held_out_only_after_both_searches():
     assert result["random_scores"] == {"toy": [0.0]}
     assert result["chain_log"][0]["source"] == "base"
     assert {row["source"] for row in result["chain_log"]} == {"base", "map", "random"}
+
+
+def test_effect_interval_and_card_line():
+    from tardigrad.edit.cards import effect_interval, pattern_scores, ppl_delta, render_card
+
+    assert effect_interval(1.0, 0.0, 1) == (1.0, 1.0)
+    lo, hi = effect_interval(1.0, 2.0, 4)
+    assert lo < 1.0 < hi
+    assert ppl_delta(-1.0, 0.5) > 0.0
+    attn = pattern_scores(torch.eye(4), [1, 2, 1, 2])
+    assert set(attn) == {"prev", "sink", "duplicate", "induction"}
+    line = render_card(
+        {
+            "name": "L0.MLP",
+            "kind": "mlp",
+            "effects": {"procedural": {"zero": 1.0, "lo": 0.5, "hi": 1.5, "n": 4}},
+            "ppl_delta": 2.0,
+            "tokens_up": ["yes"],
+            "tokens_down": ["no"],
+            "snippets": ["the well"],
+            "attention": None,
+            "direction_overlap": {"run_on": 0.25},
+            "interactions": [{"other": "L1.H0", "value": 0.1}],
+        }
+    )
+    assert line.startswith("L0.MLP mlp procedural=1.000")
+    assert "pplΔ=2.000" in line
+    assert "run_on=0.25" in line
+
+
+def test_proposal_parser_drops_invalid_rows_and_keeps_search_history():
+    from tardigrad.edit.proposer import build_prompt, parse_proposals, relabel_cards
+
+    text = """```json
+    {"proposals": [
+      {"op": "ablate", "target": "L0.MLP", "params": {"mode": "zero"}, "rationale": "cut the early mlp"},
+      {"op": "dance", "target": "L0.MLP", "params": {}, "rationale": "not an edit"},
+      {"op": "ablate", "target": "L9.MLP", "params": {}, "rationale": "unknown card"},
+      {"op": "block_refit", "target": "L0.H0", "params": {}, "rationale": "heads are not blocks"}
+    ]}
+    ```"""
+    valid, dropped = parse_proposals(text, {"L0.MLP", "L0.H0"}, 10)
+    assert [row["target"] for row in valid] == ["L0.MLP"]
+    assert dropped == 3
+    cards = [
+        {"name": "L0.MLP", "kind": "mlp", "layer": 0, "head": None, "effects": {"procedural": {"zero": 1.0, "lo": 1.0, "hi": 1.0}}},
+        {"name": "L1.MLP", "kind": "mlp", "layer": 1, "head": None, "effects": {"procedural": {"zero": 0.2, "lo": 0.2, "hi": 0.2}}},
+    ]
+    swapped = relabel_cards(cards, [1, 0])
+    assert swapped[0]["name"] == "L1.MLP"
+    assert swapped[0]["effects"]["procedural"]["zero"] == 1.0
+    assert swapped[1]["name"] == "L0.MLP"
+    prompt = build_prompt(
+        cards,
+        [{"round": 0, "op": "ablate", "target": "L0.MLP", "search_macro": -1.5, "search_advance": False, "rationale": "cut the early mlp"}],
+        4,
+    )
+    assert "search_macro=-1.500" in prompt
+    assert "held-out" not in prompt
+    assert "validation" not in prompt
+
+
+def test_teacher_window_unloads_when_the_body_raises():
+    import json
+
+    from experiments.distill.teacher_vram import QWEN_MODEL_ID, teacher_window
+
+    class Resp:
+        def __init__(self, body: bytes):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self.body
+
+    class Router:
+        def __init__(self):
+            self.status = "unloaded"
+
+        def __call__(self, request, timeout=30):
+            url = request.full_url
+            if url.endswith("/v1/models"):
+                body = json.dumps({"data": [{"id": QWEN_MODEL_ID, "status": {"value": self.status}}]}).encode()
+            else:
+                if url.endswith("/models/load"):
+                    self.status = "loaded"
+                if url.endswith("/models/unload"):
+                    self.status = "unloaded"
+                body = b'{"success": true}'
+            return Resp(body)
+
+    router = Router()
+    times: dict = {}
+    with pytest.raises(RuntimeError):
+        with teacher_window("http://127.0.0.1:8080/v1", QWEN_MODEL_ID, enabled=True, opener=router, times=times):
+            assert router.status == "loaded"
+            raise RuntimeError("proposal failed")
+    assert router.status == "unloaded"
+    assert times["unload_seconds"] >= 0.0
+    assert "load_seconds" in times
+
+
+def test_cards_and_proposer_loop_stay_on_the_search_split():
+    import json
+
+    from tardigrad.edit.cards import build_cards
+    from tardigrad.edit.localize import TokenBatch
+    from tardigrad.edit.proposer import run_proposer
+
+    class Tok:
+        def __call__(self, text, add_special_tokens=False, truncation=False, max_length=None):
+            ids = [min(120, 3 + (ord(ch) % 40)) for ch in text[: max_length or 32]]
+            return {"input_ids": ids or [1, 2]}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return " ".join(str(int(i)) for i in ids)
+
+    model = _tiny_llama()
+    row = {
+        "name": "L0.MLP",
+        "kind": "mlp",
+        "layer": 0,
+        "head": None,
+        "zero_effect": 1.0,
+        "zero_std": 0.2,
+    }
+    head = {
+        "name": "L0.H0",
+        "kind": "head",
+        "layer": 0,
+        "head": 0,
+        "zero_effect": 0.4,
+        "zero_std": 0.1,
+    }
+    report = {
+        "skills": {
+            "procedural": {"n_train": 2, "baseline_logprob": -1.0, "components": [row, head]},
+            "general_ppl": {
+                "n_train": 2,
+                "baseline_logprob": -2.0,
+                "components": [{**row, "zero_effect": 0.3}, {**head, "zero_effect": 0.1}],
+            },
+        }
+    }
+    item = TokenBatch(
+        skill="procedural",
+        split="train",
+        input_ids=torch.randint(0, 128, (6,)),
+        prompt_len=2,
+        corrupted_ids=torch.randint(0, 128, (6,)),
+        corrupted_prompt_len=2,
+    )
+    cards = build_cards(
+        model,
+        Tok(),
+        report,
+        limit=2,
+        interaction_k=2,
+        corpus_limit=2,
+        packs=None,
+        items=[item],
+        ledger=PassLedger(),
+    )
+    assert {card["name"] for card in cards} == {"L0.MLP", "L0.H0"}
+    head_card = next(card for card in cards if card["kind"] == "head")
+    assert head_card["attention"] is None or set(head_card["attention"]) == {"prev", "sink", "duplicate", "induction"}
+    assert cards[0]["tokens_up"] and cards[0]["tokens_down"]
+    assert "ppl_delta" in next(card["effects"]["general_ppl"] for card in cards)
+    prompts = []
+
+    def fake_chat(base_url, model_id, prompt, **kwargs):
+        prompts.append(prompt)
+        return json.dumps(
+            {
+                "proposals": [
+                    {"op": "ablate", "target": "L0.MLP", "params": {"mode": "zero"}, "rationale": "cut the early mlp"},
+                    {"op": "ablate", "target": "L0.H0", "params": {"mode": "zero"}, "rationale": "cut the sink head"},
+                ]
+            }
+        )
+
+    search_calls = {"n": 0}
+    held_calls = {"n": 0}
+
+    def score_search():
+        search_calls["n"] += 1
+        return {"toy": [0.0]}
+
+    def score_heldout():
+        held_calls["n"] += 1
+        return {"toy": [1.0]}
+
+    result = run_proposer(
+        model,
+        Tok(),
+        report,
+        packs={},
+        items=[item],
+        sequences=[item.input_ids],
+        skill_ids=[item.input_ids],
+        preserve_ids=[],
+        batches=[{"input_ids": item.input_ids, "labels": item.input_ids.clone()}],
+        ledger=PassLedger(),
+        score_search=score_search,
+        score_heldout=score_heldout,
+        higher={"toy": True},
+        card_limit=2,
+        interaction_k=2,
+        corpus_limit=2,
+        rounds=1,
+        batch=2,
+        seed=0,
+        repair_cap=1,
+        repair_k=1,
+        repair_lr=0.1,
+        donor=None,
+        card_dir=None,
+        base_url="http://127.0.0.1:8080/v1",
+        model_id="fake-proposer",
+        router_load=False,
+        min_free_mb=0,
+        max_tokens=200,
+        control_ops=("ablate",),
+        complete=fake_chat,
+    )
+    assert result["qwen_calls"] == 2
+    assert result["qwen_status"] == "skipped"
+    assert held_calls["n"] == 3
+    assert search_calls["n"] >= 1
+    assert {row["source"] for row in result["proposal_log"]} == {"proposer", "shuffled", "random"}
+    assert all("held" not in prompt and "validation" not in prompt for prompt in prompts)
+    assert result["edited_scores"] == {"toy": [1.0]}
+    assert result["winner"]["rationale"] == "cut the early mlp"
+
+
+def test_proposer_gpu_hour_estimate_matches_the_stage_config():
+    from tardigrad.edit.accounting import estimate_proposer_gpu_hours
+
+    estimate = estimate_proposer_gpu_hours()
+    text = Path("experiments/distill/configs/screen-stage1-proposer.yaml").read_text()
+    assert estimate["summary"] in text
+    assert estimate["qwen_loads"] == 6
+    assert estimate["hours"] > 0

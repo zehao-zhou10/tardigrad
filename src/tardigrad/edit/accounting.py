@@ -123,3 +123,48 @@ def estimate_edit_gpu_hours() -> dict[str, float | int | str]:
         "forward_ms": forward_ms,
         "summary": f"{hours:.2f} GPU hours (range {hours * 0.6:.2f}-{hours * 1.6:.2f})",
     }
+
+
+def estimate_proposer_gpu_hours() -> dict[str, float | int | str]:
+    """Planning estimate for one proposer seed. Separate from the 6.47 edit screen.
+
+    Load and unload use the smoke measurement: 188s and 2s. Generate stays
+    at 40s because the timer covers only the router load and unload.
+    """
+    components = 330
+    skills = 5
+    items = 32
+    batch = 8
+    forward_ms = 20.0
+    ablation_batches = components * 2 * skills * math.ceil(items / batch)
+    patch_forwards = components * skills * items
+    per_map_s = (ablation_batches + patch_forwards + 800) * forward_ms / 1000.0
+    per_map_s += (skills * items) * (3.0 * forward_ms) / 1000.0
+    interaction_k = 8
+    pairs = interaction_k * (interaction_k - 1) // 2
+    card_forwards = pairs * 3 * items + 48
+    card_s = card_forwards * forward_ms / 1000.0
+    rounds = 3
+    proposals = 16
+    arms = 3
+    seeds = 1
+    score_s = seeds * arms * rounds * proposals * 8.0
+    heal_s = seeds * arms * rounds * 4 * 20 * 2.0
+    qwen_loads = seeds * 2 * rounds
+    qwen_s = qwen_loads * (188.0 + 40.0 + 2.0)
+    heldout_s = seeds * arms * 20.0
+    total_s = seeds * (per_map_s + card_s) + score_s + heal_s + qwen_s + heldout_s
+    hours = round(total_s / 3600.0, 2)
+    return {
+        "hours": hours,
+        "low_hours": round(hours * 0.6, 2),
+        "high_hours": round(hours * 1.6, 2),
+        "map_hours": round(per_map_s / 3600.0, 2),
+        "card_hours": round(card_s / 3600.0, 2),
+        "qwen_hours": round(qwen_s / 3600.0, 2),
+        "qwen_loads": qwen_loads,
+        "seeds": seeds,
+        "rounds": rounds,
+        "proposals": proposals,
+        "summary": f"{hours:.2f} GPU hours (range {hours * 0.6:.2f}-{hours * 1.6:.2f})",
+    }

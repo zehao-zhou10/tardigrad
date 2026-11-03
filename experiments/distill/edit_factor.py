@@ -461,6 +461,8 @@ def apply_edit(model, tokenizer, op: dict, examples: dict[str, list[SkillExample
         return _ablate_and_heal(model, tokenizer, op, examples, report, directions, ledger, edit_cfg, focus, max_length)
     if name == "edit_beam":
         return _edit_beam(model, tokenizer, op, examples, report, ledger, edit_cfg, focus, max_length)
+    if name == "edit_proposer":
+        return _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, edit_cfg, focus, max_length)
     raise ValueError(f"unknown edit op: {name}")
 
 
@@ -563,6 +565,73 @@ def _edit_beam(model, tokenizer, op: dict, examples, report, ledger, edit_cfg, f
         repair_steps=int(op.get("repair_steps") or 8),
         repair_lr=float(op.get("repair_lr") or 1e-3),
     )
+
+
+def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, edit_cfg, focus, max_length) -> dict:
+    from experiments.distill.teacher_vram import QWEN_MODEL_ID
+    from tardigrad.edit.proposer import run_proposer
+
+    search_rows = [item for rows in examples.values() for item in rows if item.split == "search"]
+    if not search_rows:
+        raise RuntimeError("edit_proposer needs search items; set edit.search_items")
+    general_frac = 0.5 if op.get("repair_general_frac") is None else float(op.get("repair_general_frac"))
+    batches = _repair_batches(tokenizer, examples, focus, max_length, general_frac)
+    max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    higher = _higher_flags(examples)
+    train_items = [item for item in examples.get(focus, []) if item.split == "train"]
+    card_items = [tokenize_example(tokenizer, item, max_length) for item in train_items[: int(op.get("interaction_items") or 4)]]
+    sequences = [batch.input_ids for batch in card_items]
+    preserve_ids = [
+        tokenize_example(tokenizer, item, max_length).input_ids
+        for item in examples.get("general_ppl", [])
+        if item.split == "train"
+    ]
+    donor = None
+    donor_path = str(op.get("donor") or edit_cfg.get("donor") or "")
+    if donor_path:
+        donor, _donor_tok = load_student(donor_path, torch.device("cpu"), torch.float32)
+
+    def score_split(split: str) -> dict:
+        return _score_split(model, tokenizer, examples, split, ledger, max_new)
+
+    try:
+        return run_proposer(
+            model,
+            tokenizer,
+            report,
+            packs=directions,
+            items=card_items,
+            sequences=sequences,
+            skill_ids=list(sequences),
+            preserve_ids=preserve_ids,
+            batches=batches,
+            ledger=ledger,
+            score_search=lambda: score_split("search"),
+            score_heldout=lambda: score_split("val"),
+            higher=higher,
+            card_limit=int(op.get("card_limit") or 0),
+            interaction_k=int(op.get("interaction_k") or 8),
+            corpus_limit=int(op.get("corpus_limit") or 8),
+            rounds=int(op.get("rounds") or 3),
+            batch=int(op.get("proposal_batch") or 16),
+            seed=int(op.get("seed") or 0),
+            repair_cap=int(op.get("repair_steps") or 20),
+            repair_k=int(op.get("repair_k") or 2),
+            repair_lr=float(op.get("repair_lr") or 1e-3),
+            donor=donor,
+            card_dir=op.get("card_dir"),
+            base_url=str(op.get("teacher_base_url") or "http://127.0.0.1:8080/v1"),
+            model_id=str(op.get("teacher_model") or QWEN_MODEL_ID),
+            router_load=bool(op.get("router_load", True)),
+            min_free_mb=int(op.get("qwen_min_free_mb") or 14000),
+            max_tokens=int(op.get("proposal_max_tokens") or 900),
+        )
+    finally:
+        if donor is not None:
+            donor.to("cpu")
+            del donor
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
 
 def region_swap_names(model, donor, rows: list[dict], alpha: float) -> list[str]:
@@ -737,7 +806,7 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
         ledger = PassLedger(max_seq_length=max_length, batch_size=int(op.get("batch_size") or 1))
         op["seed"] = seed
         directions: dict = {}
-        needs_direction = op.get("op") in {"direction_ablation", "steering_bakein", "block_refit"} or (
+        needs_direction = op.get("op") in {"direction_ablation", "steering_bakein", "block_refit", "edit_proposer"} or (
             op.get("op") == "ablate_and_heal" and str(op.get("cut") or "zero") == "direction"
         )
         pack_path = cache / "directions.pt"
@@ -750,6 +819,9 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
                 _save_packs(directions, pack_path)
                 (cache / "directions.json").write_text(json.dumps(_plain_directions(directions), indent=2) + "\n")
         print(f"edit {method['name']} op={op.get('op')}", flush=True)
+        run_dir = out_dir / str(method["name"]) / budget / f"seed-{seed}"
+        if op.get("op") == "edit_proposer":
+            op["card_dir"] = str(run_dir / "cards")
         started = time.perf_counter()
         detail = apply_edit(model, tokenizer, op, examples, report, directions, ledger, edit_cfg)
         if parameter_count(model) != base_count or list(model.state_dict()) != base_keys:
@@ -770,7 +842,6 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             control_guard = regression_guard(baseline_scores, control_scores, higher)
             advance = credit_edit(baseline_scores, edited_scores, control_scores, higher, guard)
         wall = time.perf_counter() - started
-        run_dir = out_dir / str(method["name"]) / budget / f"seed-{seed}"
         candidate = run_dir / "train" / "candidate"
         save_student(model, tokenizer, candidate)
         saved_snaps[str(method["name"])] = snapshot_state(model)
@@ -785,6 +856,10 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
         if op.get("op") == "localize":
             record = map_ledger.to_record(base_count, objective="localize", wall_seconds=wall, gpu=device.type == "cuda")
         record["eval_gpu_seconds"] = method_eval
+        if isinstance(detail, dict):
+            for key in ("qwen_calls", "qwen_load_seconds", "qwen_unload_seconds", "qwen_status"):
+                if key in detail:
+                    record[key] = detail[key]
         (run_dir / "train" / "compute.json").write_text(json.dumps(record, indent=2) + "\n")
         delta = _eval_delta(baseline_eval, eval_path)
         payload = {

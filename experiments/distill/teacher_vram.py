@@ -114,12 +114,20 @@ def unload_model(root: str, model_id: str, opener: Callable | None = None, timeo
 
 
 @contextmanager
-def teacher_window(base_url: str, model_id: str, enabled: bool = True, opener: Callable | None = None):
+def teacher_window(
+    base_url: str,
+    model_id: str,
+    enabled: bool = True,
+    opener: Callable | None = None,
+    times: dict | None = None,
+    timeout_s: float = 180.0,
+):
     """Load the teacher if needed, then always unload it.
 
     ``enabled`` is the ``free_teacher_vram`` flag. When it is false the router
     is not called. When it is true the model is unloaded on the way out even
-    if this process found it already loaded.
+    if this process found it already loaded. ``times`` receives ``load_seconds``
+    and ``unload_seconds`` when the caller wants them.
     """
     if not enabled:
         yield {"enabled": False, "loaded": False}
@@ -127,8 +135,14 @@ def teacher_window(base_url: str, model_id: str, enabled: bool = True, opener: C
     root = router_root(base_url)
     name = assert_managed_model(model_id)
     try:
+        started = time.perf_counter()
         if model_status(root, name, opener=opener) != "loaded":
-            load_model(root, name, opener=opener)
+            load_model(root, name, opener=opener, timeout_s=timeout_s)
+        if times is not None:
+            times["load_seconds"] = time.perf_counter() - started
         yield {"enabled": True, "loaded": True, "model": name}
     finally:
+        started = time.perf_counter()
         unload_model(root, name, opener=opener)
+        if times is not None:
+            times["unload_seconds"] = time.perf_counter() - started
