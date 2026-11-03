@@ -211,3 +211,82 @@ def estimate_targets_gpu_hours() -> dict[str, float | int | str]:
         "seeds": 1,
         "summary": f"{hours:.2f} GPU hours (range {hours * 0.6:.2f}-{hours * 1.6:.2f})",
     }
+
+
+def estimate_sae_gpu_hours() -> dict[str, float | int | str]:
+    """Planning estimate for one SAE seed. Qwen stays unloaded.
+
+    Three residual layers, 1024 general-text rows, and 4000 TopK steps.
+    Seven contrasts are ranked on 64 fit pairs and dialled on 64 held-out
+    pairs, five alphas, and a same-norm random direction. The splice scores
+    the baseline and the reconstruction. One guard scores the saved model.
+    """
+    layers = 3
+    texts = 1024
+    forward_ms = 20.0
+    steps = 4000
+    step_ms = 8.0
+    targets = 7
+    pairs = 64
+    alphas = 5
+    splice_items = 128
+    collect_s = texts * forward_ms / 1000.0
+    train_s = layers * steps * step_ms / 1000.0
+    rank_s = targets * pairs * 2 * forward_ms / 1000.0
+    dial_s = targets * pairs * alphas * 2 * forward_ms / 1000.0
+    splice_s = layers * splice_items * 2 * forward_ms / 1000.0
+    guard_s = 20.0
+    total_s = collect_s + train_s + rank_s + dial_s + splice_s + guard_s
+    hours = round(total_s / 3600.0, 2)
+    return {
+        "hours": hours,
+        "low_hours": round(hours * 0.6, 2),
+        "high_hours": round(hours * 1.6, 2),
+        "collect_hours": round(collect_s / 3600.0, 2),
+        "train_hours": round(train_s / 3600.0, 2),
+        "dial_hours": round((rank_s + dial_s) / 3600.0, 2),
+        "layers": layers,
+        "texts": texts,
+        "steps": steps,
+        "targets": targets,
+        "pairs": pairs,
+        "seeds": 1,
+        "summary": f"{hours:.2f} GPU hours (range {hours * 0.6:.2f}-{hours * 1.6:.2f})",
+    }
+
+
+def estimate_targeted_gpu_hours() -> dict[str, float | int | str]:
+    """Planning estimate for one map-guided training seed. Qwen stays unloaded.
+
+    One importance map, then three arms of 40 steps: the mapped components,
+    the same count of random components, and an all-layer LoRA. Four score
+    passes cover the baseline and the three arms. The second map reuses the cache.
+    """
+    components = 330
+    skills = 5
+    items = 32
+    batch = 8
+    forward_ms = 20.0
+    ablation_batches = components * 2 * skills * math.ceil(items / batch)
+    patch_map = components * skills * items
+    per_map_s = (ablation_batches + patch_map + 800) * forward_ms / 1000.0
+    per_map_s += (skills * items) * (3.0 * forward_ms) / 1000.0
+    arms = 3
+    steps = 40
+    step_s = 2.0
+    train_s = arms * steps * step_s
+    score_s = 4 * (256 * 4 * forward_ms / 1000.0 + 8.0)
+    total_s = per_map_s + train_s + score_s
+    hours = round(total_s / 3600.0, 2)
+    return {
+        "hours": hours,
+        "low_hours": round(hours * 0.6, 2),
+        "high_hours": round(hours * 1.6, 2),
+        "map_hours": round(per_map_s / 3600.0, 2),
+        "train_hours": round(train_s / 3600.0, 2),
+        "score_hours": round(score_s / 3600.0, 2),
+        "arms": arms,
+        "steps": steps,
+        "seeds": 1,
+        "summary": f"{hours:.2f} GPU hours (range {hours * 0.6:.2f}-{hours * 1.6:.2f})",
+    }
