@@ -9,10 +9,17 @@ IFEval here is a small format proxy, not the official test set.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 TRAIN_SEED = 9100
 VAL_SEED = 9200
 SEARCH_SEED = 9300
+
+# Groups for the opt-in trade-off guard. The default guard does not use them.
+# Procedural is the multi-step bundle already in this track.
+REASONING_SKILLS = ("procedural", "gsm8k", "arc")
+FACTS_SKILLS = ("facts",)
+PPL_SKILLS = ("general_ppl",)
 
 GENERAL_TEXT = (
     "The river was low in August and the stones showed in the middle.",
@@ -426,7 +433,29 @@ def _with_search(rows: list[SkillExample], n_search: int, build) -> list[SkillEx
     return rows + build()
 
 
-def load_skill(skill: str, *, n_train: int, n_val: int, seed: int = 0, n_search: int = 0) -> list[SkillExample]:
+def load_skill(
+    skill: str,
+    *,
+    n_train: int,
+    n_val: int,
+    seed: int = 0,
+    n_search: int = 0,
+    forbidden: list[str] | None = None,
+    ngram: int = 8,
+    benchmark_cache: str | Path | None = None,
+) -> list[SkillExample]:
+    if skill == "facts":
+        from tardigrad.edit.facts import load_facts
+
+        return load_facts(
+            n_train=n_train,
+            n_val=n_val,
+            n_search=n_search,
+            seed=seed,
+            forbidden=forbidden,
+            ngram=ngram,
+            benchmark_cache=None if benchmark_cache is None else Path(benchmark_cache),
+        )
     if skill == "procedural":
         rows = _procedural("train", n_train, seed) + _procedural("val", n_val, seed)
         return _with_search(rows, n_search, lambda: _procedural("search", n_search, seed))

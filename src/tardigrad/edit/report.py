@@ -64,3 +64,9 @@ def write_importance(report: dict, directory: Path, n_heads: int) -> None:
     (directory / "importance.json").write_text(json.dumps(report, indent=2) + "\n")
     for skill, payload in (report.get("skills") or {}).items():
         write_heatmap(skill, payload.get("components") or [], directory / f"{skill}.svg", n_heads)
+
+
+def write_tradeoff(directory: Path, decision: dict) -> None:
+    """Write the trade-off numbers for one edit."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "tradeoff.json").write_text(json.dumps(decision, indent=2) + "\n")

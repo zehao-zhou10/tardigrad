@@ -43,3 +43,27 @@ def regression_guard(
             "edited_mean": sum(new) / len(new) if new else 0.0,
         }
     return {"advance": advance, "skills": skills}
+
+
+def tradeoff_guard(
+    baseline: dict[str, list[float]],
+    edited: dict[str, list[float]],
+    control: dict[str, list[float]] | None,
+    higher_better: dict[str, bool],
+    *,
+    config: dict | None = None,
+    n_boot: int = 1000,
+    seed: int = 0,
+) -> dict:
+    """Opt-in trade-off. The default path remains ``regression_guard``."""
+    from tardigrad.edit.tradeoff import decide
+
+    return decide(
+        baseline,
+        edited,
+        control,
+        higher_better,
+        config=config,
+        n_boot=n_boot,
+        seed=seed,
+    )

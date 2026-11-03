@@ -1,0 +1,83 @@
+# Plumbing smoke for the facts recall set and the trade-off guard.
+# Run with experiments.distill.edit_factor, not the screen.
+# The screen path can unload Qwen. This file does not.
+# Tiny item counts. One short fine-tune. Facts are scored, not localized.
+name: screen-edit-facts-smoke
+free_teacher_vram: false
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+
+seeds: [0]
+budgets:
+  - name: smoke
+
+edit:
+  device: cuda
+  dtype: bfloat16
+  guard: tradeoff
+  skills: [procedural, general_ppl]
+  items_per_skill: 1
+  val_items: 2
+  search_items: 0
+  facts_train: 2
+  facts_val: 8
+  facts_search: 2
+  facts_budget: 0.02
+  exchange_rate: 1.0
+  ppl_tolerance: 1.0
+  control_facts_slack: 0.0
+  localize_facts: false
+  max_length: 128
+  top_k_validate: 4
+  max_new: 8
+  min_free_mb: 3072
+  behaviors: [run_on]
+  focus_skill: procedural
+  eval_limit: 4
+  n_boot: 200
+
+methods:
+  - name: facts_tradeoff
+    kind: edit
+    edit:
+      op: targeted_ft
+      focus_skill: procedural
+      top_k: 1
+      max_steps: 4
+      lr: 0.01
+      preserve_coef: 0.0
+      lr_mode: freeze
+      batch_size: 1
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 2
+  shots: 1
+  lengths: [2]
+  seed: 11
+
+eval:
+  split: selection
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 2
+  shots: 1
+  lengths: [2]
+  batch_size: 1
+  max_tokens: 8
+  limit: 4
+
+baselines:
+  include_teacher: false
+  include_base: false
+
+compute:
+  top_k: 0
+
+lm_eval:
+  enabled: false
+
+decontaminate:
+  ngram: 8
+  download_benchmarks: false
