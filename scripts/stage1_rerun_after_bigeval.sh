@@ -181,6 +181,15 @@ seed_importance_cache() {
   log "seeded importance map from tradeoff seed-0 into ${run_root}"
 }
 
+push_smoke_cache_to_volume() {
+  local run_name="$1"
+  local vol="${TARDIGRAD_DISTILL_VOLUME:-tardigrad-distill}"
+  if [ -d "experiments/distill/runs/${run_name}/_edit_cache" ]; then
+    tar -C "$PWD" -cf - "experiments/distill/runs/${run_name}/_edit_cache" \
+      | docker run --rm -i -v "${vol}:/work" alpine sh -c 'mkdir -p /work/experiments/distill/runs && tar -xf - -C /work'
+  fi
+}
+
 mark_targeted_smoke_done_if_present() {
   if [ -f "experiments/distill/runs/screen-stage1-targeted-smoke/targeted_train/smoke/seed-0/eval.json" ]; then
     echo 0 >"$TGT_SMOKE_EXIT"
@@ -214,6 +223,7 @@ fi
 mark_targeted_smoke_done_if_present
 if [ ! -f "$TGT_SMOKE_EXIT" ] || [ "$(cat "$TGT_SMOKE_EXIT")" != "0" ]; then
   seed_importance_cache "experiments/distill/runs/screen-stage1-targeted-smoke"
+  push_smoke_cache_to_volume "screen-stage1-targeted-smoke"
   run_screen experiments/distill/configs/screen-stage1-targeted-smoke.yaml \
     "${TGT_RUN}/smoke.log" "$TGT_SMOKE_EXIT" \
     "experiments/distill/runs/screen-stage1-targeted-smoke"
