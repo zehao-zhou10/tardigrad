@@ -16,7 +16,7 @@ edit:
   proposer_backend: opencode
   opencode_model: opencode-go/deepseek-v4.1-flash
   router_load: false
-  skills: [procedural, gsm8k, general_ppl]
+  skills: [procedural, facts]
   items_per_skill: 2
   val_items: 8
   search_items: 8
