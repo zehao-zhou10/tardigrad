@@ -87,13 +87,24 @@ def estimate_edit_gpu_hours() -> dict[str, float | int | str]:
     per_map_s = (ablation_batches + patch_forwards + direction_forwards) * forward_ms / 1000.0
     per_map_s += attr_items * (3.0 * forward_ms) / 1000.0
     loc_s = maps * per_map_s
-    methods = 7
+    # Seven original edits, plus ablate-and-heal and the edit beam.
+    methods = 9
     eval_s = (1 + methods) * seeds * 150.0
     # Full SFT is memory-bound at this size. Use 10 minutes per seed.
     sft_s = seeds * 600.0
     ft_s = seeds * 2 * 30.0
     steer_s = seeds * 120.0
-    total_s = loc_s + eval_s + sft_s + ft_s + steer_s
+    # One cut, one repair, and the no-edit repair control. 40 steps, 2 seconds each.
+    heal_steps = 40
+    heal_s = seeds * heal_steps * 2 * 2.0
+    from tardigrad.edit.beam import chain_eval_count
+
+    beam_n, beam_b, beam_d = 8, 3, 3
+    # The random control repeats the same search budget.
+    expansions = chain_eval_count(beam_n, beam_b, beam_d) * 2
+    # 8 seconds to score a chain, plus 20 seconds when a repair sits between edits.
+    beam_s = seeds * expansions * (8.0 + 20.0)
+    total_s = loc_s + eval_s + sft_s + ft_s + steer_s + heal_s + beam_s
     hours = round(total_s / 3600.0, 2)
     return {
         "hours": hours,
@@ -102,6 +113,9 @@ def estimate_edit_gpu_hours() -> dict[str, float | int | str]:
         "localization_hours": round(loc_s / 3600.0, 2),
         "eval_hours": round(eval_s / 3600.0, 2),
         "sft_hours": round(sft_s / 3600.0, 2),
+        "heal_hours": round(heal_s / 3600.0, 2),
+        "beam_hours": round(beam_s / 3600.0, 2),
+        "beam_expansions": expansions,
         "components": components,
         "skills": skills,
         "items": items,

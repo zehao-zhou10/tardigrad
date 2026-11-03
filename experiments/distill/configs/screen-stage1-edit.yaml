@@ -1,8 +1,10 @@
 # Stage 1 teacher-free weight-edit screen. Not launched.
-# Estimate: 3.89 GPU hours (range 2.33-6.22) on one RTX 4090.
-# The figure is a plan: six importance maps (three seeds, base and one
-# stacked SFT checkpoint), seven edit evals, one full SFT, short targeted
-# fine-tunes, and steering sweeps. It assumes 20 ms per forward.
+# Estimate: 6.47 GPU hours (range 3.88-10.35) on one RTX 4090.
+# The original seven edits were 3.89 GPU hours (range 2.33-6.22).
+# This plan adds ablate-and-heal (40 repair steps plus the no-cut
+# control) and a depth-3 beam (N=8, B=3) with a matched random control.
+# It assumes 20 ms per forward, three seeds, and the same six maps,
+# full SFT, short fine-tunes, and steering sweeps as the 3.89 plan.
 # A 2-item smoke measured 19.0 ms per forward (9950 forwards, 189 s).
 # Qwen stays unloaded. free_teacher_vram is false. This screen does not
 # call the teacher, the official test harness, or a test split.
@@ -92,6 +94,34 @@ methods:
       lr: 0.001
       preserve_coef: 0.25
       lr_mode: freeze
+  - name: ablate_and_heal
+    kind: edit
+    source: answer
+    edit:
+      op: ablate_and_heal
+      cut: zero
+      focus_skill: procedural
+      top_k: 1
+      candidate_kinds: [mlp, head]
+      repair_k: 2
+      repair_steps: 40
+      repair_lr: 0.001
+      repair_general_frac: 0.5
+  - name: edit_beam
+    kind: edit
+    source: answer
+    edit:
+      op: edit_beam
+      focus_skill: procedural
+      beam_n: 8
+      beam_b: 3
+      beam_d: 3
+      candidate_kinds: [mlp, head]
+      repair_between: true
+      repair_k: 2
+      repair_steps: 20
+      repair_lr: 0.001
+      repair_general_frac: 0.5
 
 # Used only if stage is set to 2. SFT, then a de-loop edit on that checkpoint.
 chains:
@@ -117,6 +147,7 @@ edit:
   skills: [procedural, gsm8k, ifeval, arc, general_ppl]
   items_per_skill: 32
   val_items: 32
+  search_items: 32
   max_length: 128
   top_k_validate: 8
   max_new: 24

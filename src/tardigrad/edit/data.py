@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 TRAIN_SEED = 9100
 VAL_SEED = 9200
+SEARCH_SEED = 9300
 
 GENERAL_TEXT = (
     "The river was low in August and the stones showed in the middle.",
@@ -46,6 +47,48 @@ GENERAL_TEXT = (
     "The bell rings once at noon and twice at closing.",
     "A paper map is easier to mark than the one on the phone.",
     "The chair by the window has a loose leg.",
+)
+
+# Search rows only. Train and validation sentences stay where they are.
+SEARCH_TEXT = (
+    "A green bowl holds the spare buttons from the coat.",
+    "The path to the well is muddy after three days of rain.",
+    "He left the hammer on the bench beside the nails.",
+    "The ferry leaves the dock when the bell sounds.",
+    "Dust on the shelf shows which books were not opened.",
+    "The cider press sits under the apple trees.",
+    "She tied the gate with a short piece of rope.",
+    "The attic trunk smells of cedar and old wool.",
+)
+
+SEARCH_IFEVAL = (
+    {
+        "prompt": "Reply with exactly these two words and nothing else: red circle",
+        "answer": "red circle",
+        "bad": "It is a red circle.",
+        "check": "exact",
+    },
+    {
+        "prompt": "End your reply with the word STOP.",
+        "answer": "Done STOP",
+        "bad": "Done.",
+        "check": "suffix",
+        "suffix": "STOP",
+    },
+    {
+        "prompt": "Answer in exactly two words.",
+        "answer": "north wind",
+        "bad": "the wind is from the north",
+        "check": "words",
+        "n_words": 2,
+    },
+    {
+        "prompt": "Start your reply with YES.",
+        "answer": "YES the box is shut",
+        "bad": "The box is shut",
+        "check": "prefix",
+        "prefix": "YES",
+    },
 )
 
 
@@ -165,7 +208,12 @@ def _procedural(split: str, n: int, seed: int) -> list[SkillExample]:
     from tardigrad.eval import SPLIT_SEEDS, TASK_MATCH, build_suite
 
     assert_allowed_split(split)
-    base = TRAIN_SEED if split == "train" else VAL_SEED
+    if split == "train":
+        base = TRAIN_SEED
+    elif split == "search":
+        base = SEARCH_SEED
+    else:
+        base = VAL_SEED
     if base in SPLIT_SEEDS.values():
         raise RuntimeError("edit seeds overlap an eval pool")
     # build_suite's n is per length. One short length keeps the pool small.
@@ -211,7 +259,12 @@ def _procedural(split: str, n: int, seed: int) -> list[SkillExample]:
 def _general(split: str, n: int) -> list[SkillExample]:
     assert_allowed_split(split)
     midpoint = len(GENERAL_TEXT) // 2
-    pool = GENERAL_TEXT[:midpoint] if split == "train" else GENERAL_TEXT[midpoint:]
+    if split == "train":
+        pool = GENERAL_TEXT[:midpoint]
+    elif split == "search":
+        pool = SEARCH_TEXT
+    else:
+        pool = GENERAL_TEXT[midpoint:]
     rows = []
     for text in pool[:n]:
         words = text.split()
@@ -234,7 +287,12 @@ def _general(split: str, n: int) -> list[SkillExample]:
 def _ifeval(split: str, n: int) -> list[SkillExample]:
     assert_allowed_split(split)
     midpoint = len(IFEVAL_PROXY) // 2
-    pool = IFEVAL_PROXY[:midpoint] if split == "train" else IFEVAL_PROXY[midpoint:]
+    if split == "train":
+        pool = IFEVAL_PROXY[:midpoint]
+    elif split == "search":
+        pool = SEARCH_IFEVAL
+    else:
+        pool = IFEVAL_PROXY[midpoint:]
     # The proxy is short. Reuse it if a screen asks for more than the pool.
     rows = []
     while len(rows) < n:
@@ -273,13 +331,17 @@ def _gsm8k(split: str, n: int, seed: int) -> list[SkillExample]:
     dataset = _load_hf("gsm8k", "main", "train")
     count = len(dataset)
     cut = max(1, int(count * 0.8))
-    if split == "train":
-        indexes = list(range(0, cut))
-    else:
+    if split == "val":
         indexes = list(range(cut, count))
+    else:
+        # Search stays on the official train split, after a gap the train rows do not use.
+        indexes = list(range(0, cut))
     if seed and indexes:
         shift = seed % len(indexes)
         indexes = indexes[shift:] + indexes[:shift]
+    if split == "search":
+        gap = 256
+        indexes = indexes[gap:] if len(indexes) > gap else indexes[len(indexes) // 2 :]
     rows = []
     for index in indexes:
         record = dataset[index]
@@ -304,9 +366,14 @@ def _gsm8k(split: str, n: int, seed: int) -> list[SkillExample]:
     return rows
 
 
-def _arc_rows(records, split: str, n: int, skill: str) -> list[SkillExample]:
+def _arc_rows(records, split: str, n: int, skill: str, start: int = 0) -> list[SkillExample]:
     rows = []
+    index = 0
     for record in records:
+        if index < start:
+            index += 1
+            continue
+        index += 1
         labels = list(record["choices"]["label"])
         texts = list(record["choices"]["text"])
         key = str(record["answerKey"]).strip()
@@ -336,7 +403,12 @@ def _arc_rows(records, split: str, n: int, skill: str) -> list[SkillExample]:
 
 def _arc(split: str, n: int) -> list[SkillExample]:
     assert_allowed_split(split)
-    hf_split = "train" if split == "train" else "validation"
+    if split == "val":
+        hf_split = "validation"
+        start = 0
+    else:
+        hf_split = "train"
+        start = 64 if split == "search" else 0
     rows: list[SkillExample] = []
     for subset in ("ARC-Easy", "ARC-Challenge"):
         try:
@@ -344,23 +416,37 @@ def _arc(split: str, n: int) -> list[SkillExample]:
         except Exception:
             continue
         need = max(1, n // 2)
-        rows.extend(_arc_rows(data, split, need, "arc"))
+        rows.extend(_arc_rows(data, split, need, "arc", start=start))
     return rows[:n]
 
 
-def load_skill(skill: str, *, n_train: int, n_val: int, seed: int = 0) -> list[SkillExample]:
+def _with_search(rows: list[SkillExample], n_search: int, build) -> list[SkillExample]:
+    if n_search < 1:
+        return rows
+    return rows + build()
+
+
+def load_skill(skill: str, *, n_train: int, n_val: int, seed: int = 0, n_search: int = 0) -> list[SkillExample]:
     if skill == "procedural":
-        return _procedural("train", n_train, seed) + _procedural("val", n_val, seed)
+        rows = _procedural("train", n_train, seed) + _procedural("val", n_val, seed)
+        return _with_search(rows, n_search, lambda: _procedural("search", n_search, seed))
     if skill == "general_ppl":
-        return _general("train", n_train) + _general("val", n_val)
+        rows = _general("train", n_train) + _general("val", n_val)
+        return _with_search(rows, n_search, lambda: _general("search", n_search))
     if skill == "ifeval":
-        return _ifeval("train", n_train) + _ifeval("val", n_val)
+        rows = _ifeval("train", n_train) + _ifeval("val", n_val)
+        return _with_search(rows, n_search, lambda: _ifeval("search", n_search))
     if skill == "gsm8k":
-        return _gsm8k("train", n_train, seed) + _gsm8k("val", n_val, seed)
+        rows = _gsm8k("train", n_train, seed) + _gsm8k("val", n_val, seed)
+        return _with_search(rows, n_search, lambda: _gsm8k("search", n_search, seed))
     if skill == "arc":
-        return _arc("train", n_train) + _arc("val", n_val)
+        rows = _arc("train", n_train) + _arc("val", n_val)
+        return _with_search(rows, n_search, lambda: _arc("search", n_search))
     raise ValueError(f"unknown skill: {skill}")
 
 
-def load_skills(skills: list[str], *, n_train: int, n_val: int, seed: int = 0) -> dict[str, list[SkillExample]]:
-    return {skill: load_skill(skill, n_train=n_train, n_val=n_val, seed=seed) for skill in skills}
+def load_skills(skills: list[str], *, n_train: int, n_val: int, seed: int = 0, n_search: int = 0) -> dict[str, list[SkillExample]]:
+    return {
+        skill: load_skill(skill, n_train=n_train, n_val=n_val, seed=seed, n_search=n_search)
+        for skill in skills
+    }

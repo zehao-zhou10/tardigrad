@@ -314,8 +314,12 @@ def test_chain_dry_run_does_not_call_the_runner(tmp_path: Path):
 
 def test_gpu_hour_estimate_matches_the_stage_config():
     estimate = estimate_edit_gpu_hours()
-    assert estimate["hours"] == 3.89
+    assert estimate["hours"] == 6.47
+    assert estimate["low_hours"] == 3.88
+    assert estimate["high_hours"] == 10.35
+    assert estimate["beam_expansions"] == 94
     text = Path("experiments/distill/configs/screen-stage1-edit.yaml").read_text()
+    assert "6.47 GPU hours" in text
     assert "3.89 GPU hours" in text
 
 
@@ -378,3 +382,175 @@ def test_stacked_edits_keep_the_parameter_count():
     )
     assert parameter_count(model) == before
     assert list(model.state_dict()) == keys
+
+
+def test_repair_layers_follow_the_cut_and_do_not_wrap():
+    from tardigrad.edit.heal import mix_batches, repair_layer_ids
+
+    assert repair_layer_ids(4, [1], 2) == [2, 3]
+    assert repair_layer_ids(4, [3], 2) == [3]
+    with pytest.raises(ValueError):
+        repair_layer_ids(4, [1], 0)
+    general = [{"id": "g"}]
+    skill = [{"id": "s"}]
+    assert mix_batches(general, skill, 1.0) == general
+    mixed = mix_batches(general, skill, 0.5)
+    assert {row["id"] for row in mixed} == {"g", "s"}
+    assert mix_batches(general, [], 0.5) == general
+
+
+def test_credit_requires_the_guard_and_a_win_over_the_control():
+    from tardigrad.edit.heal import credit_edit
+
+    base = {"toy": [0.0]}
+    repaired = {"toy": [1.0]}
+    higher = {"toy": True}
+    assert credit_edit(base, repaired, {"toy": [1.0]}, higher, {"advance": True}) is False
+    assert credit_edit(base, repaired, {"toy": [0.0]}, higher, {"advance": True}) is True
+    assert credit_edit(base, repaired, {"toy": [0.0]}, higher, {"advance": False}) is False
+
+
+def test_beam_count_and_search_keep_chains_below_the_base():
+    import random
+
+    from tardigrad.edit.beam import chain_eval_count, matched_random, search_beam
+
+    assert chain_eval_count(4, 2, 2) == 10
+    assert chain_eval_count(8, 3, 3) == 47
+    candidates = [Component("mlp", 0), Component("mlp", 1)]
+    heldout_calls = {"n": 0}
+
+    def evaluate(chain):
+        return -1.0 if chain[-1].layer == 0 else -5.0
+
+    def heldout(_chain):
+        heldout_calls["n"] += 1
+        return 0.0
+
+    found = search_beam(candidates, beam=1, depth=1, evaluate=evaluate, base_score=0.0, source="map")
+    assert heldout_calls["n"] == 0
+    assert found["best_chain"][0].name == "L0.MLP"
+    assert found["log"][0]["below_base"] is True
+    assert found["frontier"]
+    pool = [Component("mlp", index) for index in range(4)] + [Component("head", 0, index) for index in range(3)]
+    chosen = [Component("mlp", 0), Component("head", 0, 0)]
+    picked = matched_random(chosen, pool, random.Random(0), exclude={comp.name for comp in chosen})
+    assert [comp.kind for comp in picked] == ["mlp", "head"]
+    assert {comp.name for comp in picked}.isdisjoint({comp.name for comp in chosen})
+
+
+def test_search_split_stays_off_train_val_and_the_eval_pools():
+    from tardigrad.edit.data import SEARCH_SEED, SEARCH_TEXT, load_skill
+
+    assert SEARCH_SEED not in SPLIT_SEEDS.values()
+    assert_allowed_split("search")
+    with pytest.raises(ValueError):
+        assert_allowed_split("test")
+    rows = load_skill("procedural", n_train=4, n_val=4, n_search=4, seed=0)
+    pools = {split: {row.prompt for row in rows if row.split == split} for split in ("train", "val", "search")}
+    assert all(len(pools[split]) == 4 for split in pools)
+    assert pools["train"].isdisjoint(pools["val"])
+    assert pools["train"].isdisjoint(pools["search"])
+    assert pools["val"].isdisjoint(pools["search"])
+    general = load_skill("general_ppl", n_train=4, n_val=4, n_search=4, seed=0)
+    search_prompts = {row.prompt for row in general if row.split == "search"}
+    train_prompts = {row.prompt for row in general if row.split == "train"}
+    val_prompts = {row.prompt for row in general if row.split == "val"}
+    assert search_prompts == set(SEARCH_TEXT[:4])
+    assert search_prompts.isdisjoint(train_prompts)
+    assert search_prompts.isdisjoint(val_prompts)
+
+
+def test_heal_keeps_the_cut_and_trains_the_next_layer():
+    from tardigrad.edit.heal import _apply_cut, run_ablate_and_heal
+
+    biased = _tiny_llama()
+    linear = biased.model.layers[0].mlp.down_proj
+    linear.bias = nn.Parameter(torch.zeros(linear.out_features))
+    mean = torch.arange(linear.out_features, dtype=torch.float32)
+    _apply_cut(
+        biased,
+        "mean",
+        [Component("mlp", 0)],
+        means={"L0.MLP": mean},
+        pack=None,
+        donor=None,
+        writers=("mlp",),
+        max_layers=2,
+        alpha=1.0,
+    )
+    assert torch.count_nonzero(linear.weight) == 0
+    assert torch.allclose(linear.bias.detach().float(), mean)
+
+    model = _tiny_llama()
+    before = parameter_count(model)
+    keys = list(model.state_dict())
+    next_weight = model.model.layers[1].mlp.down_proj.weight.detach().clone()
+    ids = torch.randint(0, 128, (8,))
+    batch = {"input_ids": ids, "labels": ids.clone()}
+    ledger = PassLedger()
+
+    def score_fn():
+        value = float(model.model.layers[1].mlp.down_proj.weight.detach().abs().mean())
+        return {"toy": [value]}
+
+    result = run_ablate_and_heal(
+        model,
+        components=[Component("mlp", 0)],
+        mode="zero",
+        batches=[batch],
+        ledger=ledger,
+        score_fn=score_fn,
+        steps=5,
+        lr=0.2,
+        repair_k=1,
+    )
+    assert torch.count_nonzero(model.model.layers[0].mlp.down_proj.weight) == 0
+    assert not torch.equal(model.model.layers[1].mlp.down_proj.weight, next_weight)
+    assert parameter_count(model) == before
+    assert list(model.state_dict()) == keys
+    assert "raw_scores" in result and "edited_scores" in result and "control_scores" in result
+    assert len(result["control_losses"]) == 5
+    assert result["repair_layers"] == [1]
+    assert ledger.optimizer_steps == 10
+
+
+def test_beam_scores_held_out_only_after_both_searches():
+    from tardigrad.edit.beam import chain_eval_count, run_edit_beam
+
+    model = _tiny_llama()
+    candidates = [Component("head", 0, 0), Component("head", 0, 1)]
+    pool = [comp for comp in iter_components(model) if comp.kind == "head"]
+    held = {"n": 0}
+    ids = torch.randint(0, 128, (4,))
+    batch = {"input_ids": ids, "labels": ids.clone()}
+
+    def score_search() -> float:
+        return float(-model.model.layers[0].mlp.down_proj.weight.detach().abs().mean())
+
+    def score_heldout() -> dict:
+        held["n"] += 1
+        return {"toy": [0.0]}
+
+    result = run_edit_beam(
+        model,
+        candidates=candidates,
+        pool=pool,
+        beam=1,
+        depth=1,
+        seed=0,
+        score_search=score_search,
+        score_heldout=score_heldout,
+        repair_between=False,
+        repair_k=1,
+        batches=[batch],
+        ledger=PassLedger(),
+        repair_steps=1,
+        repair_lr=0.1,
+    )
+    assert held["n"] == 2
+    assert result["n_evaluated"] == 1 + chain_eval_count(2, 1, 1) * 2
+    assert result["edited_scores"] == {"toy": [0.0]}
+    assert result["random_scores"] == {"toy": [0.0]}
+    assert result["chain_log"][0]["source"] == "base"
+    assert {row["source"] for row in result["chain_log"]} == {"base", "map", "random"}

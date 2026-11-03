@@ -16,8 +16,10 @@ import torch
 import yaml
 
 from tardigrad.edit.accounting import PassLedger
+from tardigrad.edit.beam import run_edit_beam, top_candidates
 from tardigrad.edit.components import Component, iter_components, model_dims, parameter_count, restore_state, snapshot_state
 from tardigrad.edit.data import SkillExample, load_skills, passes_ifeval
+from tardigrad.edit.heal import average_means, credit_edit, macro_score, mix_batches, run_ablate_and_heal
 from tardigrad.edit.directions import (
     choose_alpha,
     fit_behaviors,
@@ -175,6 +177,46 @@ def sft_batch(tokenizer, example: SkillExample, max_length: int) -> dict[str, to
 def _component(row: dict) -> Component:
     head = row.get("head")
     return Component(str(row["kind"]), int(row["layer"]), None if head is None else int(head))
+
+
+def _repair_batches(tokenizer, examples: dict[str, list[SkillExample]], focus: str, max_length: int, general_frac: float) -> list[dict]:
+    """General text plus a small skill mix. The skill side skips perplexity rows."""
+    general = [
+        sft_batch(tokenizer, item, max_length)
+        for item in examples.get("general_ppl", [])
+        if item.split == "train"
+    ]
+    skill = [
+        sft_batch(tokenizer, item, max_length)
+        for item in examples.get(focus, [])
+        if item.split == "train" and item.checker != "ppl"
+    ]
+    if not skill:
+        skill = [
+            sft_batch(tokenizer, item, max_length)
+            for rows in examples.values()
+            for item in rows
+            if item.split == "train" and item.checker != "ppl"
+        ]
+    batches = mix_batches(general, skill, general_frac)
+    if not batches:
+        raise ValueError("repair needs general text or a skill row")
+    return batches
+
+
+def _score_split(model, tokenizer, examples: dict[str, list[SkillExample]], split: str, ledger: PassLedger, max_new: int) -> dict[str, list[float]]:
+    rows = [item for skill_rows in examples.values() for item in skill_rows if item.split == split]
+    scores = score_examples(model, tokenizer, rows, ledger, max_new)
+    prompts = [item.prompt for item in examples.get("procedural", []) if item.split == split]
+    scores["run_on"] = run_on_rate(model, tokenizer, prompts, ledger, max_new)
+    return scores
+
+
+def _higher_flags(examples: dict[str, list[SkillExample]]) -> dict[str, bool]:
+    higher = {skill: skill not in ("general_ppl", "run_on") for skill in list(examples) + ["run_on"]}
+    higher["general_ppl"] = False
+    higher["run_on"] = False
+    return higher
 
 
 def select_rows(report: dict, skill: str, count: int, *, broken: bool) -> list[dict]:
@@ -415,7 +457,112 @@ def apply_edit(model, tokenizer, op: dict, examples: dict[str, list[SkillExample
         detail["components"] = [row["name"] for row in rows]
         detail["lr_mode"] = str(op.get("lr_mode") or "freeze")
         return detail
+    if name == "ablate_and_heal":
+        return _ablate_and_heal(model, tokenizer, op, examples, report, directions, ledger, edit_cfg, focus, max_length)
+    if name == "edit_beam":
+        return _edit_beam(model, tokenizer, op, examples, report, ledger, edit_cfg, focus, max_length)
     raise ValueError(f"unknown edit op: {name}")
+
+
+def _ablate_and_heal(model, tokenizer, op: dict, examples, report, directions, ledger, edit_cfg, focus: str, max_length: int) -> dict:
+    mode = str(op.get("cut") or "zero")
+    kinds = tuple(op.get("candidate_kinds") or ["mlp", "head"])
+    components = top_candidates(report, focus, int(op.get("top_k") or 1), kinds)
+    if not components:
+        return {"op": "ablate_and_heal", "changed": False, "mode": mode}
+    general_frac = 0.5 if op.get("repair_general_frac") is None else float(op.get("repair_general_frac"))
+    batches = _repair_batches(tokenizer, examples, focus, max_length, general_frac)
+    max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    chosen = op.get("repair_layers")
+
+    def score_fn():
+        return _score_split(model, tokenizer, examples, "val", ledger, max_new)
+
+    means = None
+    pack = None
+    donor = None
+    donor_path = ""
+    if mode == "mean":
+        sequences = [
+            tokenize_example(tokenizer, item, max_length).input_ids
+            for item in examples.get(focus, [])
+            if item.split == "train"
+        ]
+        means = average_means(model, components, sequences)
+    elif mode == "direction":
+        pack = directions[str(op.get("behavior") or "run_on")]
+    elif mode == "region_swap":
+        donor_path = str(op.get("donor") or edit_cfg.get("donor") or "")
+        if not donor_path:
+            raise ValueError("region_swap cut needs edit.donor")
+        device = next(model.parameters()).device
+        dtype = next(model.parameters()).dtype
+        donor, _donor_tok = load_student(donor_path, device, dtype)
+    try:
+        detail = run_ablate_and_heal(
+            model,
+            components=components,
+            mode=mode,
+            batches=batches,
+            ledger=ledger,
+            score_fn=score_fn,
+            steps=int(op.get("repair_steps") or op.get("max_steps") or 8),
+            lr=float(op.get("repair_lr") or op.get("lr") or 1e-3),
+            repair_k=int(op.get("repair_k") or 2),
+            chosen_layers=[int(layer) for layer in chosen] if chosen else None,
+            means=means,
+            pack=pack,
+            donor=donor,
+            writers=tuple(op.get("writers") or ["mlp"]),
+            max_layers=int(op.get("max_layers") or 2),
+            alpha=float(op.get("alpha") or 1.0),
+        )
+    finally:
+        if donor is not None:
+            donor.to("cpu")
+            del donor
+            if next(model.parameters()).device.type == "cuda":
+                torch.cuda.empty_cache()
+    if donor_path:
+        detail["donor"] = donor_path
+    return detail
+
+
+def _edit_beam(model, tokenizer, op: dict, examples, report, ledger, edit_cfg, focus: str, max_length: int) -> dict:
+    kinds = tuple(op.get("candidate_kinds") or ["mlp", "head"])
+    candidates = top_candidates(report, focus, int(op.get("beam_n") or 8), kinds)
+    if not candidates:
+        return {"op": "edit_beam", "changed": False}
+    search_rows = [item for rows in examples.values() for item in rows if item.split == "search"]
+    if not search_rows:
+        raise RuntimeError("edit_beam needs search items; set edit.search_items")
+    general_frac = 0.5 if op.get("repair_general_frac") is None else float(op.get("repair_general_frac"))
+    batches = _repair_batches(tokenizer, examples, focus, max_length, general_frac)
+    max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    higher = _higher_flags(examples)
+
+    def score_search() -> float:
+        return macro_score(_score_split(model, tokenizer, examples, "search", ledger, max_new), higher)
+
+    def score_heldout() -> dict:
+        return _score_split(model, tokenizer, examples, "val", ledger, max_new)
+
+    return run_edit_beam(
+        model,
+        candidates=candidates,
+        pool=[comp for comp in iter_components(model) if comp.kind in kinds],
+        beam=int(op.get("beam_b") or 3),
+        depth=int(op.get("beam_d") or 3),
+        seed=int(op.get("seed") or 0),
+        score_search=score_search,
+        score_heldout=score_heldout,
+        repair_between=bool(op.get("repair_between")),
+        repair_k=int(op.get("repair_k") or 2),
+        batches=batches,
+        ledger=ledger,
+        repair_steps=int(op.get("repair_steps") or 8),
+        repair_lr=float(op.get("repair_lr") or 1e-3),
+    )
 
 
 def region_swap_names(model, donor, rows: list[dict], alpha: float) -> list[str]:
@@ -525,7 +672,8 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
     n_train = int(edit_cfg.get("items_per_skill") or 4)
     n_val = int(edit_cfg.get("val_items") or n_train)
     seed = int((config.get("seeds") or [0])[0])
-    examples = load_skills(skills, n_train=n_train, n_val=n_val, seed=seed)
+    n_search = int(edit_cfg.get("search_items") or 0)
+    examples = load_skills(skills, n_train=n_train, n_val=n_val, seed=seed, n_search=n_search)
     max_length = int(edit_cfg.get("max_length") or 128)
     train_batches = {
         skill: [tokenize_example(tokenizer, item, max_length) for item in rows if item.split == "train"]
@@ -587,8 +735,11 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             if op.get("relocalize"):
                 report = localize(model, train_batches, comps, map_ledger, top_k=int(edit_cfg.get("top_k_validate") or 8))
         ledger = PassLedger(max_seq_length=max_length, batch_size=int(op.get("batch_size") or 1))
+        op["seed"] = seed
         directions: dict = {}
-        needs_direction = op.get("op") in {"direction_ablation", "steering_bakein", "block_refit"}
+        needs_direction = op.get("op") in {"direction_ablation", "steering_bakein", "block_refit"} or (
+            op.get("op") == "ablate_and_heal" and str(op.get("cut") or "zero") == "direction"
+        )
         pack_path = cache / "directions.pt"
         if needs_direction:
             if pack_path.exists():
@@ -603,9 +754,21 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
         detail = apply_edit(model, tokenizer, op, examples, report, directions, ledger, edit_cfg)
         if parameter_count(model) != base_count or list(model.state_dict()) != base_keys:
             raise RuntimeError(f"{method['name']} changed the parameter count or keys")
-        edited_scores = score_examples(model, tokenizer, val_examples, ledger, max_new)
-        edited_scores["run_on"] = run_on_rate(model, tokenizer, run_prompts, ledger, max_new)
+        if isinstance(detail, dict) and detail.get("edited_scores"):
+            edited_scores = detail["edited_scores"]
+        else:
+            edited_scores = score_examples(model, tokenizer, val_examples, ledger, max_new)
+            edited_scores["run_on"] = run_on_rate(model, tokenizer, run_prompts, ledger, max_new)
         guard = regression_guard(baseline_scores, edited_scores, higher)
+        advance = bool(guard["advance"])
+        raw_guard = None
+        control_guard = None
+        if isinstance(detail, dict) and detail.get("raw_scores"):
+            raw_guard = regression_guard(baseline_scores, detail["raw_scores"], higher)
+        control_scores = detail.get("control_scores") or detail.get("random_scores") if isinstance(detail, dict) else None
+        if control_scores:
+            control_guard = regression_guard(baseline_scores, control_scores, higher)
+            advance = credit_edit(baseline_scores, edited_scores, control_scores, higher, guard)
         wall = time.perf_counter() - started
         run_dir = out_dir / str(method["name"]) / budget / f"seed-{seed}"
         candidate = run_dir / "train" / "candidate"
@@ -630,7 +793,7 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             "op": op.get("op"),
             "budget": budget,
             "seed": seed,
-            "advanced": bool(guard["advance"]),
+            "advanced": bool(advance),
             "guard": guard,
             "detail": _jsonable(detail),
             "delta": delta,
@@ -643,15 +806,25 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             "base_model": model_path,
             "stack_parent": parent or "",
         }
+        if raw_guard is not None:
+            payload["raw_guard"] = raw_guard
+        if control_guard is not None:
+            payload["control_guard"] = control_guard
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "guard.json").write_text(json.dumps(guard, indent=2) + "\n")
         (run_dir / "meta.json").write_text(json.dumps(payload, indent=2) + "\n")
         summaries.append(payload)
         print(
-            f"done {method['name']} advanced={guard['advance']} "
+            f"done {method['name']} advanced={advance} "
             f"procedural_delta={delta.get('delta_accuracy')}",
             flush=True,
         )
+        if isinstance(detail, dict) and detail.get("n_evaluated") is not None:
+            print(
+                f"beam {method['name']} evaluated={detail['n_evaluated']} "
+                f"below_base={detail.get('n_below_base')} best={detail.get('best_chain')}",
+                flush=True,
+            )
     summary = {
         "model": model_path,
         "highlights": _highlights(report),

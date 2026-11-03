@@ -7,6 +7,7 @@
 #
 #   scripts/run_edit_job.sh test
 #   scripts/run_edit_job.sh smoke
+#   scripts/run_edit_job.sh smoke experiments/distill/configs/screen-edit-heal-smoke.yaml
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -80,9 +81,10 @@ fi
 if [ "$MODE" = "test" ]; then
   CMD=(python -m pytest tests/test_edit.py -q)
 elif [ "$MODE" = "smoke" ]; then
-  CMD=(python -u -m experiments.distill.edit_factor --config experiments/distill/configs/screen-edit-smoke.yaml)
+  CONFIG="${2:-experiments/distill/configs/screen-edit-smoke.yaml}"
+  CMD=(python -u -m experiments.distill.edit_factor --config "$CONFIG")
 else
-  echo "usage: scripts/run_edit_job.sh test|smoke" >&2
+  echo "usage: scripts/run_edit_job.sh test|smoke [config]" >&2
   exit 2
 fi
 
