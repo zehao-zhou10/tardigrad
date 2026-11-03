@@ -18,7 +18,7 @@ import yaml
 from tardigrad.edit.accounting import PassLedger
 from tardigrad.edit.beam import run_edit_beam, top_candidates
 from tardigrad.edit.components import Component, iter_components, model_dims, parameter_count, restore_state, snapshot_state
-from tardigrad.edit.data import SkillExample, load_skills, passes_ifeval
+from tardigrad.edit.data import SkillExample, load_skill, load_skills, passes_ifeval
 from tardigrad.edit.heal import average_means, credit_edit, macro_score, mix_batches, run_ablate_and_heal
 from tardigrad.edit.directions import (
     choose_alpha,
@@ -34,9 +34,10 @@ from tardigrad.edit.edits import (
     apply_steering_bakein,
     targeted_finetune,
 )
-from tardigrad.edit.guard import regression_guard
+from tardigrad.edit.guard import regression_guard, tradeoff_guard
+from tardigrad.edit.tradeoff import guard_mode
 from tardigrad.edit.localize import TokenBatch, localize, sequence_score
-from tardigrad.edit.report import write_importance
+from tardigrad.edit.report import write_importance, write_tradeoff
 
 
 def _device_dtype(cfg: dict) -> tuple[torch.device, torch.dtype]:
@@ -212,6 +213,94 @@ def _score_split(model, tokenizer, examples: dict[str, list[SkillExample]], spli
     return scores
 
 
+def wants_facts(edit_cfg: dict, methods: list[dict] | None = None) -> bool:
+    """True when this run should load the recall set. Default guard stays off."""
+    from tardigrad.edit.tradeoff import guard_mode
+
+    if "facts" in list(edit_cfg.get("skills") or []):
+        return True
+    if guard_mode(edit_cfg) == "tradeoff":
+        return True
+    for method in methods or []:
+        block = method.get("edit") or {}
+        if isinstance(block, dict) and guard_mode(block) == "tradeoff":
+            return True
+    return False
+
+
+def _load_edit_examples(edit_cfg: dict, config: dict, seed: int, n_train: int, n_val: int, n_search: int, methods: list[dict]) -> dict[str, list[SkillExample]]:
+    skills = list(edit_cfg.get("skills") or ["procedural", "gsm8k", "ifeval", "arc", "general_ppl"])
+    skills = [skill for skill in skills if skill != "facts"]
+    examples = load_skills(skills, n_train=n_train, n_val=n_val, seed=seed, n_search=n_search)
+    if not wants_facts(edit_cfg, methods):
+        return examples
+    forbidden = []
+    for rows in examples.values():
+        for item in rows:
+            forbidden.append(item.prompt)
+            if item.answer:
+                forbidden.append(item.answer)
+    cache = Path((config.get("data") or {}).get("cache_dir") or "experiments/distill/cache") / "benchmarks.jsonl"
+    ngram = int((config.get("decontaminate") or {}).get("ngram") or 8)
+    facts_train = n_train if edit_cfg.get("facts_train") is None else int(edit_cfg["facts_train"])
+    facts_val = n_val if edit_cfg.get("facts_val") is None else int(edit_cfg["facts_val"])
+    facts_search = n_search if edit_cfg.get("facts_search") is None else int(edit_cfg["facts_search"])
+    examples["facts"] = load_skill(
+        "facts",
+        n_train=facts_train,
+        n_val=facts_val,
+        seed=seed,
+        n_search=facts_search,
+        forbidden=forbidden,
+        ngram=ngram,
+        benchmark_cache=cache,
+    )
+    return examples
+
+
+def _map_examples(examples: dict[str, list[SkillExample]], edit_cfg: dict) -> dict[str, list[SkillExample]]:
+    """Facts stay out of the importance map unless ``localize_facts`` is set."""
+    if edit_cfg.get("localize_facts", False):
+        return examples
+    return {skill: rows for skill, rows in examples.items() if skill != "facts"}
+
+
+def _score_tradeoff(model, tokenizer, examples, baseline_scores, edited_scores, higher, before_edit, op, ledger, max_new, seed) -> dict:
+    from tardigrad.edit.components import restore_state, snapshot_state
+    from tardigrad.edit.tradeoff import apply_matched_random_edit
+
+    edited_state = snapshot_state(model)
+    training = model.training
+    model.eval()
+    started = time.perf_counter()
+    try:
+        info = apply_matched_random_edit(model, before_edit, edited_state, seed=int(seed) + 17)
+        control_scores = score_examples(
+            model,
+            tokenizer,
+            [item for rows in examples.values() for item in rows if item.split == "val"],
+            ledger,
+            max_new,
+        )
+        prompts = [item.prompt for item in examples.get("procedural", []) if item.split == "val"]
+        control_scores["run_on"] = run_on_rate(model, tokenizer, prompts, ledger, max_new)
+    finally:
+        restore_state(model, edited_state)
+        model.train(training)
+    decision = tradeoff_guard(
+        baseline_scores,
+        edited_scores,
+        control_scores,
+        higher,
+        config=op,
+        n_boot=int(op.get("n_boot") or 1000),
+        seed=int(seed),
+    )
+    decision["control_edit"] = info
+    decision["control_score_seconds"] = time.perf_counter() - started
+    return decision
+
+
 def _higher_flags(examples: dict[str, list[SkillExample]]) -> dict[str, bool]:
     higher = {skill: skill not in ("general_ppl", "run_on") for skill in list(examples) + ["run_on"]}
     higher["general_ppl"] = False
@@ -239,6 +328,10 @@ def score_examples(model, tokenizer, examples: list[SkillExample], ledger: PassL
             batch = tokenize_example(tokenizer, example, 256)
             logprob = float(sequence_score(model, batch.input_ids, batch.prompt_len, ledger).detach())
             value = float(torch.exp(torch.tensor(-logprob)))
+        elif example.checker == "facts":
+            from tardigrad.edit.facts import score_facts_item
+
+            value = score_facts_item(model, tokenizer, example, ledger)
         else:
             text = generate_text(model, tokenizer, example.prompt, max_new=max_new, ledger=ledger)
             if example.checker == "procedural":
@@ -668,16 +761,18 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
     base_count = parameter_count(model)
     base_keys = list(model.state_dict())
     snap = snapshot_state(model)
-    skills = list(edit_cfg.get("skills") or ["procedural", "gsm8k", "ifeval", "arc", "general_ppl"])
     n_train = int(edit_cfg.get("items_per_skill") or 4)
     n_val = int(edit_cfg.get("val_items") or n_train)
     seed = int((config.get("seeds") or [0])[0])
     n_search = int(edit_cfg.get("search_items") or 0)
-    examples = load_skills(skills, n_train=n_train, n_val=n_val, seed=seed, n_search=n_search)
+    examples = _load_edit_examples(edit_cfg, config, seed, n_train, n_val, n_search, methods)
     max_length = int(edit_cfg.get("max_length") or 128)
+    map_examples = _map_examples(examples, edit_cfg)
+    if not any(item.split == "train" for rows in map_examples.values() for item in rows):
+        raise ValueError("localization needs a non-facts train skill, or set edit.localize_facts")
     train_batches = {
         skill: [tokenize_example(tokenizer, item, max_length) for item in rows if item.split == "train"]
-        for skill, rows in examples.items()
+        for skill, rows in map_examples.items()
     }
     comps = iter_components(model)
     map_ledger = PassLedger(max_seq_length=max_length, batch_size=1)
@@ -706,6 +801,10 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
     baseline_scores = score_examples(model, tokenizer, val_examples, score_ledger, max_new)
     run_prompts = [item.prompt for item in examples.get("procedural", []) if item.split == "val"]
     baseline_scores["run_on"] = run_on_rate(model, tokenizer, run_prompts, score_ledger, max_new)
+    if "facts" in baseline_scores:
+        fact_vals = baseline_scores["facts"]
+        fact_acc = sum(fact_vals) / len(fact_vals) if fact_vals else 0.0
+        print(f"facts baseline n={len(fact_vals)} acc={fact_acc:.3f}", flush=True)
     higher = {skill: skill != "general_ppl" and skill != "run_on" for skill in baseline_scores}
     higher["general_ppl"] = False
     higher["run_on"] = False
@@ -734,6 +833,8 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             restore_state(model, saved_snaps[parent])
             if op.get("relocalize"):
                 report = localize(model, train_batches, comps, map_ledger, top_k=int(edit_cfg.get("top_k_validate") or 8))
+        # Direction fitting reads activations and does not write weights.
+        before_edit = snapshot_state(model)
         ledger = PassLedger(max_seq_length=max_length, batch_size=int(op.get("batch_size") or 1))
         op["seed"] = seed
         directions: dict = {}
@@ -769,6 +870,22 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
         if control_scores:
             control_guard = regression_guard(baseline_scores, control_scores, higher)
             advance = credit_edit(baseline_scores, edited_scores, control_scores, higher, guard)
+        tradeoff = None
+        if guard_mode(op) == "tradeoff":
+            tradeoff = _score_tradeoff(
+                model,
+                tokenizer,
+                examples,
+                baseline_scores,
+                edited_scores,
+                higher,
+                before_edit,
+                op,
+                ledger,
+                max_new,
+                seed,
+            )
+            advance = bool(tradeoff["advance"])
         wall = time.perf_counter() - started
         run_dir = out_dir / str(method["name"]) / budget / f"seed-{seed}"
         candidate = run_dir / "train" / "candidate"
@@ -805,13 +922,18 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             "model_path": str(candidate),
             "base_model": model_path,
             "stack_parent": parent or "",
+            "guard_mode": "tradeoff" if tradeoff is not None else "regression",
         }
         if raw_guard is not None:
             payload["raw_guard"] = raw_guard
         if control_guard is not None:
             payload["control_guard"] = control_guard
+        if tradeoff is not None:
+            payload["tradeoff"] = tradeoff
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "guard.json").write_text(json.dumps(guard, indent=2) + "\n")
+        if tradeoff is not None:
+            write_tradeoff(run_dir, tradeoff)
         (run_dir / "meta.json").write_text(json.dumps(payload, indent=2) + "\n")
         summaries.append(payload)
         print(
@@ -819,6 +941,8 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             f"procedural_delta={delta.get('delta_accuracy')}",
             flush=True,
         )
+        if tradeoff is not None:
+            print(f"tradeoff {tradeoff['summary']}", flush=True)
         if isinstance(detail, dict) and detail.get("n_evaluated") is not None:
             print(
                 f"beam {method['name']} evaluated={detail['n_evaluated']} "
@@ -833,6 +957,10 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
         "baseline_eval": str(baseline_eval),
         "eval_gpu_seconds": eval_seconds,
     }
+    if "facts" in examples:
+        from tardigrad.edit.facts import load_facts
+
+        summary["facts"] = dict(getattr(load_facts, "stats", {}))
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
 
