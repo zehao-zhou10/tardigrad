@@ -296,10 +296,13 @@ def targeted_finetune(
     preserve_batches: list[dict[str, Tensor]] | None = None,
     preserve_coef: float = 0.0,
     scales: list[float] | None = None,
+    optimizer: str = "sgd",
 ) -> dict:
     """Train only the selected components. Frozen values stay bitwise equal.
 
     Weight decay is zero so a masked gradient cannot decay the frozen slice.
+    ``sgd`` is the slice path. A full-layer repair needs ``adam``: SGD with a
+    global grad clip of 1 barely moves those weights at the usual learning rate.
     """
     if steps < 1:
         raise ValueError("steps must be positive")
@@ -335,7 +338,13 @@ def targeted_finetune(
             handles.append(param.register_hook(lambda grad, slices=slices, axis=axis: _keep_mask(grad, slices, axis)))
     if not groups:
         raise ValueError("targeted fine-tuning selected no parameters")
-    optimizer = torch.optim.SGD(groups, weight_decay=0.0)
+    opt_name = str(optimizer)
+    if opt_name == "sgd":
+        opt = torch.optim.SGD(groups, weight_decay=0.0)
+    elif opt_name == "adam":
+        opt = torch.optim.Adam(groups, weight_decay=0.0)
+    else:
+        raise ValueError(f"unknown optimizer: {opt_name}")
     plan = {name: {"lr": group} for name, group in group_lr.items()}
     was_training = model.training
     model.train()
@@ -354,7 +363,7 @@ def targeted_finetune(
     losses = []
     try:
         for _step in range(int(steps)):
-            optimizer.zero_grad(set_to_none=True)
+            opt.zero_grad(set_to_none=True)
             total = None
             tokens = 0
             for batch in batches:
@@ -372,7 +381,7 @@ def targeted_finetune(
                 total = total + float(preserve_coef) * (extra / len(preserve_batches))
             total.backward()
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-            optimizer.step()
+            opt.step()
             ledger.note_forward(tokens)
             ledger.note_backward(tokens)
             ledger.optimizer_steps += 1
@@ -383,7 +392,7 @@ def targeted_finetune(
         for param in model.parameters():
             param.requires_grad = True
         model.train(was_training)
-    return {"losses": losses, "trainable": sorted(plan)}
+    return {"losses": losses, "trainable": sorted(plan), "optimizer": opt_name}
 
 
 def direction_rows(pack: dict[str, Tensor], key: str) -> dict[int, Tensor]:

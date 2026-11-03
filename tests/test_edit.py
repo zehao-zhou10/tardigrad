@@ -10,7 +10,7 @@ from torch import nn
 
 from experiments.distill.screen import generate_jobs, method_needs_teacher, run_chain_method
 from tardigrad.edit.accounting import estimate_edit_gpu_hours
-from tardigrad.edit.components import Component, iter_components, parameter_count, zero_ablation
+from tardigrad.edit.components import Component, iter_components, parameter_count, snapshot_state, zero_ablation
 from tardigrad.edit.data import TRAIN_SEED, VAL_SEED, _procedural, assert_allowed_split, parse_gsm_answer
 from tardigrad.edit.edits import (
     ablate_component_weights,
@@ -513,6 +513,77 @@ def test_heal_keeps_the_cut_and_trains_the_next_layer():
     assert len(result["control_losses"]) == 5
     assert result["repair_layers"] == [1]
     assert ledger.optimizer_steps == 10
+
+
+def test_heal_repairs_a_zeroed_mlp_and_the_control_stays_near_the_base():
+    """SGD at the screen learning rate does not repair. Adam does.
+
+    The no-cut control uses the same Adam steps and stays near the base loss.
+    The returned weights are the repaired cut.
+    """
+    from tardigrad.edit.heal import run_ablate_and_heal
+
+    torch.manual_seed(0)
+    model = _tiny_llama()
+    ids = torch.randint(1, 128, (16,))
+    row = {"input_ids": ids, "labels": ids.clone()}
+    opt = torch.optim.Adam(model.parameters(), lr=1e-2)
+    model.train()
+    for _step in range(40):
+        opt.zero_grad(set_to_none=True)
+        loss = model(input_ids=ids.unsqueeze(0), labels=ids.unsqueeze(0)).loss
+        loss.backward()
+        opt.step()
+    model.eval()
+    trained = snapshot_state(model)
+
+    def current_loss() -> float:
+        with torch.no_grad():
+            return float(model(input_ids=ids.unsqueeze(0), labels=ids.unsqueeze(0)).loss)
+
+    base_loss = current_loss()
+    sgd_model = _tiny_llama()
+    sgd_model.load_state_dict(trained)
+    with torch.no_grad():
+        sgd_model.model.layers[0].mlp.down_proj.weight.zero_()
+    sgd = targeted_finetune(
+        sgd_model,
+        [row],
+        [Component("layer", 1)],
+        PassLedger(),
+        steps=30,
+        lr=1e-3,
+        optimizer="sgd",
+    )
+
+    def score_fn():
+        return {"toy": [current_loss()]}
+
+    result = run_ablate_and_heal(
+        model,
+        components=[Component("mlp", 0)],
+        mode="zero",
+        batches=[row],
+        ledger=PassLedger(),
+        score_fn=score_fn,
+        steps=30,
+        lr=1e-3,
+        repair_k=1,
+    )
+    assert result["optimizer"] == "adam"
+    assert result["repair_losses"][-1] < 0.2 * result["repair_losses"][0]
+    assert result["repair_losses"][-1] < sgd["losses"][-1]
+    assert sgd["losses"][-1] > 0.5 * sgd["losses"][0]
+    assert result["control_losses"][0] < base_loss * 5
+    assert result["control_losses"][-1] < result["control_losses"][0] * 3
+    assert torch.count_nonzero(model.model.layers[0].mlp.down_proj.weight) == 0
+    saved = snapshot_state(model)
+    q_name = "model.layers.0.self_attn.q_proj.weight"
+    embed_name = "model.embed_tokens.weight"
+    assert torch.equal(saved[q_name], trained[q_name])
+    assert torch.equal(saved[embed_name], trained[embed_name])
+    assert not torch.equal(saved["model.layers.1.mlp.down_proj.weight"], trained["model.layers.1.mlp.down_proj.weight"])
+    assert score_fn()["toy"] == result["edited_scores"]["toy"]
 
 
 def test_beam_scores_held_out_only_after_both_searches():

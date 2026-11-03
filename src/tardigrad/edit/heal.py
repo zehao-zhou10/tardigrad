@@ -2,7 +2,8 @@
 
 The raw cut is scored before the repair. The judgement uses the repaired
 model. A control runs the same repair on the unedited weights so a gain
-from the fine-tune alone is not credited to the cut.
+from the fine-tune alone is not credited to the cut. The repair uses Adam.
+SGD with a grad clip of 1 does not move a full layer at learning rate 0.001.
 """
 
 from __future__ import annotations
@@ -207,7 +208,7 @@ def run_ablate_and_heal(
     try:
         raw_scores = score_fn()
         targets = repair_components(model, edited_layers, repair_k, chosen_layers)
-        repair = targeted_finetune(model, batches, targets, ledger, steps=steps, lr=lr)
+        repair = targeted_finetune(model, batches, targets, ledger, steps=steps, lr=lr, optimizer="adam")
         repaired_scores = score_fn()
         repaired_state = snapshot_state(model)
     finally:
@@ -215,7 +216,7 @@ def run_ablate_and_heal(
             hooks.close()
     restore_state(model, base)
     control_targets = repair_components(model, edited_layers, repair_k, chosen_layers)
-    control = targeted_finetune(model, batches, control_targets, ledger, steps=steps, lr=lr)
+    control = targeted_finetune(model, batches, control_targets, ledger, steps=steps, lr=lr, optimizer="adam")
     control_scores = score_fn()
     restore_state(model, repaired_state)
     return {
@@ -231,5 +232,6 @@ def run_ablate_and_heal(
         "control_scores": control_scores,
         "repair_losses": repair["losses"],
         "control_losses": control["losses"],
+        "optimizer": "adam",
         "cut": extra,
     }
