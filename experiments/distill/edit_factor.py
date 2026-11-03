@@ -723,6 +723,7 @@ def _edit_beam(model, tokenizer, op: dict, examples, report, ledger, edit_cfg, f
 
 def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, edit_cfg, focus, max_length) -> dict:
     from experiments.distill.teacher_vram import QWEN_MODEL_ID
+    from tardigrad.edit.heal import excluded_layers
     from tardigrad.edit.proposer import run_proposer
 
     search_rows = [item for rows in examples.values() for item in rows if item.split == "search"]
@@ -732,6 +733,8 @@ def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, e
     batches = _repair_batches(tokenizer, examples, focus, max_length, general_frac)
     max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
     render_chat = use_chat_template(edit_cfg)
+    backend = str(op.get("proposer_backend") or edit_cfg.get("proposer_backend") or "router")
+    exclude = excluded_layers({**edit_cfg, **op})
     higher = _higher_flags(examples)
     train_items = [item for item in examples.get(focus, []) if item.split == "train"]
     card_items = [tokenize_example(tokenizer, item, max_length) for item in train_items[: int(op.get("interaction_items") or 4)]]
@@ -777,11 +780,15 @@ def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, e
             card_dir=op.get("card_dir"),
             base_url=str(op.get("teacher_base_url") or "http://127.0.0.1:8080/v1"),
             model_id=str(op.get("teacher_model") or QWEN_MODEL_ID),
-            router_load=bool(op.get("router_load", True)),
+            router_load=bool(op.get("router_load", True)) and backend == "router",
             min_free_mb=int(op.get("qwen_min_free_mb") or 14000),
             max_tokens=int(op.get("proposal_max_tokens") or 900),
             target_lines=_target_lines(op.get("target_cards")),
             sae_lines=_target_lines(op.get("sae_cards")),
+            proposer_backend=backend,
+            opencode_container=str(op.get("opencode_container") or edit_cfg.get("opencode_container") or ""),
+            opencode_model=str(op.get("opencode_model") or edit_cfg.get("opencode_model") or ""),
+            exclude_layers=exclude,
         )
     finally:
         if donor is not None:
@@ -1163,7 +1170,15 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             record = map_ledger.to_record(base_count, objective="localize", wall_seconds=wall, gpu=device.type == "cuda")
         record["eval_gpu_seconds"] = method_eval
         if isinstance(detail, dict):
-            for key in ("qwen_calls", "qwen_load_seconds", "qwen_unload_seconds", "qwen_status"):
+            for key in (
+                "qwen_calls",
+                "qwen_load_seconds",
+                "qwen_unload_seconds",
+                "qwen_status",
+                "llm_backend",
+                "llm_calls",
+                "llm_model",
+            ):
                 if key in detail:
                     record[key] = detail[key]
         (run_dir / "train" / "compute.json").write_text(json.dumps(record, indent=2) + "\n")

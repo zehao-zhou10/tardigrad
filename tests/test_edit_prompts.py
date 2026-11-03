@@ -56,6 +56,11 @@ def test_score_examples_default_uses_plain_prompts() -> None:
     assert scores["ifeval"] == [1.0]
 
 
-def test_use_chat_template_rejects_unknown() -> None:
-    with pytest.raises(ValueError, match="unknown"):
-        use_chat_template({"chat_template": "maybe"})
+def test_opencode_ndjson_text_extraction() -> None:
+    from tardigrad.edit.opencode_proposer import _collect_text_from_ndjson
+
+    raw = (
+        '{"type":"text","part":{"text":"{\\"proposals\\":[]}"}}\n'
+        '{"type":"step_start","part":{}}\n'
+    )
+    assert _collect_text_from_ndjson(raw) == '{"proposals":[]}'

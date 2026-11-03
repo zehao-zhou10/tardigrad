@@ -1,7 +1,4 @@
-# Plumbing smoke for component cards and the edit proposer.
-# Run with experiments.distill.edit_factor, not the screen.
-# Two rounds, four proposals, a handful of cards.
-# Qwen is loaded through the router and unloaded before scoring.
+# Plumbing smoke: cards + one OpenCode DeepSeek proposal round on base SmolLM2-135M.
 name: screen-edit-proposer-smoke
 free_teacher_vram: false
 allow_few_seeds: true
@@ -11,29 +8,31 @@ seeds: [0]
 budgets:
   - name: smoke
 
-teacher:
-  base_url: http://172.22.0.1:8080/v1
-  model: "Qwen 3.8 27B UD-Q3_K_XL"
-
 edit:
   device: cuda
   dtype: bfloat16
-  skills: [procedural, general_ppl]
-  items_per_skill: 1
-  val_items: 2
-  search_items: 2
+  chat_template: false
+  guard: tradeoff
+  proposer_backend: opencode
+  opencode_model: opencode-go/deepseek-v4.1-flash
+  router_load: false
+  skills: [procedural, gsm8k, general_ppl]
+  items_per_skill: 2
+  val_items: 8
+  search_items: 8
+  facts_train: 4
+  facts_val: 16
+  facts_search: 4
+  facts_budget: 0.05
   max_length: 128
   top_k_validate: 4
-  max_new: 8
-  min_free_mb: 4500
-  qwen_min_free_mb: 14000
+  max_new: 12
+  min_free_mb: 3500
   behaviors: [run_on]
   focus_skill: procedural
   eval_limit: 4
-  teacher_base_url: http://172.22.0.1:8080/v1
-  teacher_model: "Qwen 3.8 27B UD-Q3_K_XL"
-  router_load: true
   proposal_max_tokens: 700
+  exclude_layers: [0]
   donor: HuggingFaceTB/SmolLM2-135M
 
 methods:
@@ -45,18 +44,22 @@ methods:
     kind: edit
     edit:
       op: edit_proposer
+      guard: tradeoff
       focus_skill: procedural
       card_limit: 6
       interaction_k: 3
       corpus_limit: 4
       interaction_items: 1
-      rounds: 2
-      proposal_batch: 4
+      rounds: 1
+      proposal_batch: 2
       repair_k: 1
       repair_steps: 2
       repair_lr: 0.001
       repair_general_frac: 0.5
       donor: HuggingFaceTB/SmolLM2-135M
+      proposer_backend: opencode
+      opencode_model: opencode-go/deepseek-v4.1-flash
+      router_load: false
 
 data:
   tasks: [copy, reverse, add, multihop, refusal]
@@ -73,7 +76,7 @@ eval:
   n: 4
   shots: 1
   lengths: [2]
-  batch_size: 4
+  batch_size: 2
   max_tokens: 8
   limit: 4
 

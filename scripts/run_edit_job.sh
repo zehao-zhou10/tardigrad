@@ -6,8 +6,8 @@
 # This script does not stop, start, load, or unload northlock-hq-llama-1.
 #
 #   scripts/run_edit_job.sh test
-#   scripts/run_edit_job.sh smoke
-#   scripts/run_edit_job.sh smoke experiments/distill/configs/screen-edit-heal-smoke.yaml
+#   scripts/run_edit_job.sh smoke [config]
+#   scripts/run_edit_job.sh run [config] [out-dir-name]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,6 +16,7 @@ IMAGE="${TARDIGRAD_DISTILL_IMAGE:-tardigrad-distill:latest}"
 CACHE_VOL="${TARDIGRAD_EDIT_CACHE:-tardigrad-edit-cache}"
 SRC_VOL="${TARDIGRAD_DISTILL_VOLUME:-tardigrad-distill}"
 NAME="${TARDIGRAD_EDIT_NAME:-tardigrad-edit-job}"
+OUT_NAME="${3:-}"
 
 refuse_llama() {
   local label="$1"
@@ -36,8 +37,6 @@ if ! docker info >/dev/null 2>&1; then
 fi
 
 docker volume create "$CACHE_VOL" >/dev/null
-# Copy only the checkpoints and datasets this track reads. The source
-# volume stays read-only so the other agent's files are left in place.
 docker run --rm \
   -v "${SRC_VOL}:/src:ro" \
   -v "${CACHE_VOL}:/dst" \
@@ -73,9 +72,11 @@ docker run --rm \
 
 GPU_ARGS=()
 ENV_ARGS=(-e CUDA_VISIBLE_DEVICES= -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e HF_DATASETS_OFFLINE=1)
-if [ "$MODE" = "smoke" ]; then
+DOCKER_EXTRA=()
+if [ "$MODE" = "smoke" ] || [ "$MODE" = "run" ]; then
   GPU_ARGS=(--gpus all --ipc=host --shm-size=16g)
   ENV_ARGS=(-e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e HF_DATASETS_OFFLINE=1)
+  DOCKER_EXTRA=(-v /var/run/docker.sock:/var/run/docker.sock)
 fi
 
 if [ "$MODE" = "test" ]; then
@@ -83,17 +84,41 @@ if [ "$MODE" = "test" ]; then
 elif [ "$MODE" = "smoke" ]; then
   CONFIG="${2:-experiments/distill/configs/screen-edit-smoke.yaml}"
   CMD=(python -u -m experiments.distill.edit_factor --config "$CONFIG")
+elif [ "$MODE" = "run" ]; then
+  CONFIG="${2:-experiments/distill/configs/screen-stage1-proposer.yaml}"
+  RUN_NAME="$(basename "${CONFIG%.yaml}")"
+  RUN_DIR="experiments/distill/runs/${OUT_NAME:-$RUN_NAME}"
+  rm -rf "$RUN_DIR/edit_proposer" "$RUN_DIR/importance_map" "$RUN_DIR/_edit_cache" "$RUN_DIR/baseline" 2>/dev/null || true
+  mkdir -p "$RUN_DIR"
+  echo "=== job start $(date -Is) git=$(git rev-parse --short HEAD 2>/dev/null || echo unknown) ===" | tee "$RUN_DIR/job.log"
+  CMD=(python -u -m experiments.distill.edit_factor --config "$CONFIG" --out-dir "$RUN_DIR")
 else
-  echo "usage: scripts/run_edit_job.sh test|smoke [config]" >&2
+  echo "usage: scripts/run_edit_job.sh test|smoke|run [config] [out-dir-name]" >&2
   exit 2
 fi
 
+set +e
 docker run --rm --name "$NAME" \
   "${GPU_ARGS[@]}" \
+  "${DOCKER_EXTRA[@]}" \
   -v "$PWD":/work \
   -v "${CACHE_VOL}:/cache" \
   -w /work \
   -e HF_HOME=/cache/huggingface \
+  -e PYTHONPATH=/work/src:/work \
   -e PYTHONUNBUFFERED=1 \
+  -e TARDIGRAD_FORCE_EDIT=1 \
+  -e TARDIGRAD_OPENCODE_CONTAINER="${TARDIGRAD_OPENCODE_CONTAINER:-zehao-ai-opencode-1}" \
   "${ENV_ARGS[@]}" \
   "$IMAGE" "${CMD[@]}"
+rc=$?
+set -e
+
+if [ "$MODE" = "run" ]; then
+  CONFIG="${2:-experiments/distill/configs/screen-stage1-proposer.yaml}"
+  RUN_NAME="$(basename "${CONFIG%.yaml}")"
+  RUN_DIR="experiments/distill/runs/${OUT_NAME:-$RUN_NAME}"
+  echo "$rc" >"$RUN_DIR/job.exit"
+  echo "=== job end exit=$rc ===" >>"$RUN_DIR/job.log"
+fi
+exit "$rc"

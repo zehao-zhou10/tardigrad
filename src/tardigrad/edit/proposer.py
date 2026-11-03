@@ -463,12 +463,19 @@ def run_proposer(
     complete=None,
     target_lines: list[str] | None = None,
     sae_lines: list[str] | None = None,
+    proposer_backend: str = "router",
+    opencode_container: str = "",
+    opencode_model: str = "",
+    exclude_layers: tuple[int, ...] = (0,),
 ) -> dict:
     """Run the proposer, the shuffled-card control, and the random-edit control.
 
-    Qwen, when ``router_load`` is set, is unloaded before each scoring batch
-    and again in ``finally``.
+    With ``proposer_backend=router``, Qwen is loaded through the llama router when
+    ``router_load`` is set. With ``proposer_backend=opencode``, completions use the
+    OpenCode container and no local Qwen load runs.
     """
+    import os
+
     from experiments.distill.teacher_vram import model_status, teacher_window, unload_model
 
     device = next(model.parameters()).device
@@ -485,10 +492,15 @@ def run_proposer(
     )
     if card_dir:
         write_cards(Path(card_dir), cards)
+    exclude = tuple(int(layer) for layer in exclude_layers)
+    if exclude:
+        cards = [card for card in cards if int(card["layer"]) not in exclude]
     allowed = {card["name"] for card in cards}
     components = [parse_component_name(name) for name in allowed]
     components = [comp for comp in components if comp is not None]
     chat = complete or complete_chat
+    backend = str(proposer_backend or "router").lower()
+    use_router = backend == "router" and bool(router_load)
     calls = {"n": 0}
     load_seconds = {"n": 0.0}
     unload_seconds = {"n": 0.0}
@@ -496,7 +508,7 @@ def run_proposer(
     search_base = score_search()
 
     def ensure_unloaded() -> str:
-        if not router_load:
+        if not use_router:
             return "skipped"
         root = base_url
         status = model_status(root, model_id, opener=opener)
@@ -514,14 +526,30 @@ def run_proposer(
                 torch.cuda.empty_cache()
 
     def ask(prompt: str) -> str:
+        if backend == "opencode":
+            from tardigrad.edit.opencode_proposer import complete_opencode
+
+            park()
+            container = opencode_container or os.environ.get("TARDIGRAD_OPENCODE_CONTAINER", "zehao-ai-opencode-1")
+            model_name = opencode_model or os.environ.get(
+                "TARDIGRAD_OPENCODE_MODEL",
+                "opencode-go/deepseek-v4.1-flash",
+            )
+            text = complete_opencode(container=container, model=model_name, prompt=prompt)
+            calls["n"] += 1
+            print(f"opencode proposer call #{calls['n']} model={model_name}", flush=True)
+            _move(model, device)
+            if donor is not None:
+                donor.to(device)
+            return text
         park()
-        _wait_for_vram(min_free_mb if router_load else 0)
+        _wait_for_vram(min_free_mb if use_router else 0)
         times: dict = {}
         try:
             with teacher_window(
                 base_url,
                 model_id,
-                enabled=router_load,
+                enabled=use_router,
                 opener=opener,
                 times=times,
                 timeout_s=300.0,
@@ -688,17 +716,26 @@ def run_proposer(
             "random_scores": random_scores,
             "shuffled_scores": shuffled_scores,
             "control_scores": control_scores,
-            "qwen_calls": calls["n"],
-            "qwen_load_seconds": round(load_seconds["n"], 3),
-            "qwen_unload_seconds": round(unload_seconds["n"], 3),
-            "qwen_status": status,
+            "qwen_calls": calls["n"] if use_router else 0,
+            "qwen_load_seconds": round(load_seconds["n"], 3) if use_router else 0.0,
+            "qwen_unload_seconds": round(unload_seconds["n"], 3) if use_router else 0.0,
+            "qwen_status": status if use_router else "skipped",
+            "llm_backend": backend,
+            "llm_calls": int(calls["n"]),
+            "llm_model": (
+                opencode_model
+                or os.environ.get("TARDIGRAD_OPENCODE_MODEL", "opencode-go/deepseek-v4.1-flash")
+                if backend == "opencode"
+                else model_id
+            ),
             "rounds": int(rounds),
             "batch": int(batch),
         }
     finally:
-        try:
-            final_status = ensure_unloaded()
-            print(f"qwen status {final_status}", flush=True)
-        except Exception as exc:
-            print(f"qwen unload failed: {exc}", flush=True)
-            raise
+        if use_router:
+            try:
+                final_status = ensure_unloaded()
+                print(f"qwen status {final_status}", flush=True)
+            except Exception as exc:
+                print(f"qwen unload failed: {exc}", flush=True)
+                raise
