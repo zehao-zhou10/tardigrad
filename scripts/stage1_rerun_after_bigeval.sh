@@ -4,7 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BIGEVAL_RUN="/root/projects/tardigrad-bigeval/experiments/distill/runs/screen-bigeval-deloop-regionswap"
+BIGEVAL_REPORT="${BIGEVAL_RUN}/bigeval_report.json"
 BIGEVAL_EXIT="${BIGEVAL_RUN}/job.exit"
+QWEN_MODEL_ID="${QWEN_MODEL_ID:-Qwen 3.8 27B UD-Q3_K_XL}"
+ROUTER_URL="${TEACHER_ROUTER_URL:-http://127.0.0.1:8080}"
 ORCH_DIR="experiments/distill/runs/_stage1-rerun"
 SAE_RUN="experiments/distill/runs/screen-stage1-sae"
 TGT_RUN="experiments/distill/runs/screen-stage1-targeted"
@@ -36,7 +39,7 @@ bigeval_done() {
   if bigeval_running; then
     return 1
   fi
-  if [ ! -f "$BIGEVAL_EXIT" ]; then
+  if [ ! -f "$BIGEVAL_EXIT" ] || [ ! -f "$BIGEVAL_REPORT" ]; then
     return 1
   fi
   for path in \
@@ -53,8 +56,37 @@ bigeval_done() {
   return 0
 }
 
+maybe_unload_qwen() {
+  if ! curl -sf -m 3 "${ROUTER_URL}/v1/models" >/dev/null 2>&1; then
+    return 0
+  fi
+  local status
+  status="$(curl -sf -m 3 "${ROUTER_URL}/v1/models" 2>/dev/null | python3 -c "
+import json,sys
+try:
+  data=json.load(sys.stdin)
+except Exception:
+  sys.exit(0)
+for m in data.get('data') or []:
+  if m.get('id')=='''${QWEN_MODEL_ID}''' or '''${QWEN_MODEL_ID}''' in (m.get('aliases') or []):
+    st=(m.get('status') or {}).get('value','')
+    print(st)
+    break
+" 2>/dev/null || true)"
+  if [ "$status" = "loaded" ] || [ "$status" = "loading" ]; then
+    log "Qwen status=${status}; POST ${ROUTER_URL}/models/unload (no container changes)"
+    curl -sS -m 60 -X POST "${ROUTER_URL}/models/unload" \
+      -H 'Content-Type: application/json' \
+      -d "{\"model\":\"${QWEN_MODEL_ID}\"}" >>"$LOG" 2>&1 || true
+    sleep 5
+  fi
+}
+
 wait_gpu_mb() {
   local need="${1:-6000}"
+  nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 \
+    | while IFS=, read -r used free; do log "nvidia-smi used=${used}MB free=${free}MB"; done || true
+  maybe_unload_qwen
   local tries=0
   while [ "$tries" -lt 480 ]; do
     local used total free
@@ -68,9 +100,16 @@ wait_gpu_mb() {
       fi
     fi
     tries=$((tries + 1))
+    if [ $((tries % 4)) -eq 0 ]; then
+      maybe_unload_qwen
+    fi
     sleep 30
   done
   return 1
+}
+
+past_deadline() {
+  [ "$(date +%s)" -ge "$DEADLINE_EPOCH" ]
 }
 
 push_run_dirs_to_volume() {
@@ -146,14 +185,29 @@ while true; do
   sleep 300
 done
 
+if past_deadline; then
+  log "deadline 5:30 PM ET reached after bigeval; not starting stage reruns"
+  exit 2
+fi
+
 wait_gpu_mb 6000
 prepare_rerun_dirs
+
+if past_deadline; then
+  log "deadline 5:30 PM ET reached before SAE; aborting"
+  exit 2
+fi
 
 run_screen experiments/distill/configs/screen-stage1-sae.yaml "$SAE_LOG" "$SAE_EXIT"
 sae_rc=$?
 if [ "$sae_rc" -ne 0 ]; then
   log "SAE screen failed rc=${sae_rc}; skipping targeted"
   exit "$sae_rc"
+fi
+
+if past_deadline; then
+  log "deadline 5:30 PM ET reached before targeted; aborting"
+  exit 2
 fi
 
 run_screen experiments/distill/configs/screen-stage1-targeted.yaml "$TGT_LOG" "$TGT_EXIT"
