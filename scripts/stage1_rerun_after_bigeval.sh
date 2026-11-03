@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Wait for screen-bigeval-deloop-regionswap to finish, then rerun stage-1 SAE and targeted.
+# After screen-bigeval-regionswap-l0-split finishes, rerun stage-1 SAE and targeted
+# with a distill-volume method wipe and TARDIGRAD_FORCE_EDIT=1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIGEVAL_RUN="/root/projects/tardigrad-bigeval/experiments/distill/runs/screen-bigeval-deloop-regionswap"
-BIGEVAL_REPORT="${BIGEVAL_RUN}/bigeval_report.json"
-BIGEVAL_EXIT="${BIGEVAL_RUN}/job.exit"
+L0_SPLIT_RUN="/root/projects/tardigrad-bigeval/experiments/distill/runs/screen-bigeval-regionswap-l0-split"
+L0_SPLIT_EXIT="${L0_SPLIT_RUN}/job.exit"
 QWEN_MODEL_ID="${QWEN_MODEL_ID:-Qwen 3.8 27B UD-Q3_K_XL}"
 ROUTER_URL="${TEACHER_ROUTER_URL:-http://127.0.0.1:8080}"
 ORCH_DIR="experiments/distill/runs/_stage1-rerun"
@@ -16,44 +16,51 @@ SAE_LOG="${SAE_RUN}/rerun.log"
 TGT_LOG="${TGT_RUN}/rerun.log"
 SAE_EXIT="${SAE_RUN}/job.exit"
 TGT_EXIT="${TGT_RUN}/job.exit"
-DEADLINE_EPOCH=$(date -d '2026-11-03 17:30:00 EST' +%s 2>/dev/null || date -d '2026-11-03 17:30:00' +%s)
+POLL_SEC="${STAGE1_ORCH_POLL_SEC:-300}"
 
 mkdir -p "$ORCH_DIR" "$(dirname "$SAE_LOG")" "$(dirname "$TGT_LOG")"
 
 log() { echo "$(date -Is) $*" | tee -a "$LOG"; }
 
-bigeval_running() {
-  if docker ps --format '{{.Names}}' 2>/dev/null | rg -qx 'tardigrad-bigeval-run'; then
+l0_split_running() {
+  if docker ps --format '{{.Names}}' 2>/dev/null | rg -qx 'tardigrad-l0-split-run'; then
     return 0
   fi
-  if pgrep -f 'run_edit_job.sh run experiments/distill/configs/screen-bigeval-deloop-regionswap.yaml' >/dev/null 2>&1; then
+  if pgrep -f 'run_edit_job.sh run experiments/distill/configs/screen-bigeval-regionswap-l0-split.yaml' >/dev/null 2>&1; then
     return 0
   fi
-  if pgrep -f 'experiments.distill.edit_factor.*screen-bigeval-deloop-regionswap' >/dev/null 2>&1; then
+  if pgrep -f 'screen-bigeval-regionswap-l0-split' >/dev/null 2>&1; then
     return 0
   fi
   return 1
 }
 
-bigeval_done() {
-  if bigeval_running; then
+l0_split_done() {
+  if l0_split_running; then
     return 1
   fi
-  if [ ! -f "$BIGEVAL_EXIT" ] || [ ! -f "$BIGEVAL_REPORT" ]; then
+  if [ ! -f "$L0_SPLIT_EXIT" ]; then
     return 1
   fi
-  for path in \
-    deloop_ablation/matched/seed-0/eval.json \
-    deloop_ablation/matched/seed-1/eval.json \
-    region_swap/matched/seed-0/eval.json \
-    region_swap/matched/seed-1/eval.json
-  do
-    if [ ! -f "${BIGEVAL_RUN}/${path}" ]; then
-      log "bigeval job.exit present but missing ${path}; still waiting for a complete run"
-      return 1
-    fi
-  done
   return 0
+}
+
+gpu_edit_job_running() {
+  local names
+  names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  if echo "$names" | rg -q 'tardigrad-(l0-split|bigeval|edit|distill)-run'; then
+    return 0
+  fi
+  if pgrep -f 'scripts/run_distill.sh' >/dev/null 2>&1; then
+    return 0
+  fi
+  if pgrep -f 'scripts/run_edit_job.sh' >/dev/null 2>&1; then
+    return 0
+  fi
+  if pgrep -f 'experiments\.distill\.(screen|edit_factor)' >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
 }
 
 maybe_unload_qwen() {
@@ -82,13 +89,21 @@ for m in data.get('data') or []:
   fi
 }
 
-wait_gpu_mb() {
+wait_gpu_ready() {
   local need="${1:-6000}"
+  nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null \
+    | while read -r line; do log "nvidia-smi compute: ${line}"; done || true
   nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 \
     | while IFS=, read -r used free; do log "nvidia-smi used=${used}MB free=${free}MB"; done || true
   maybe_unload_qwen
   local tries=0
   while [ "$tries" -lt 480 ]; do
+    if gpu_edit_job_running; then
+      log "waiting: another edit/distill job still running"
+      tries=$((tries + 1))
+      sleep 30
+      continue
+    fi
     local used total free
     used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')"
     total="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')"
@@ -106,10 +121,6 @@ wait_gpu_mb() {
     sleep 30
   done
   return 1
-}
-
-past_deadline() {
-  [ "$(date +%s)" -ge "$DEADLINE_EPOCH" ]
 }
 
 clear_distill_volume_method_dirs() {
@@ -134,7 +145,7 @@ push_run_dirs_to_volume() {
 }
 
 prepare_rerun_dirs() {
-  log "preparing rerun directories on host"
+  log "preparing rerun directories on host and distill volume"
   rm -rf \
     "${SAE_RUN}/sae" \
     "${TGT_RUN}/targeted_train" \
@@ -159,8 +170,8 @@ run_screen() {
   local logfile="$2"
   local exitfile="$3"
   log "starting screen ${cfg}"
-  wait_gpu_mb 6000
-  echo "=== job start $(date -Is) ===" >>"$logfile"
+  wait_gpu_ready 6000
+  echo "=== job start $(date -Is) git=$(git rev-parse --short HEAD) ===" >>"$logfile"
   set +e
   TARDIGRAD_FORCE_EDIT=1 scripts/run_distill.sh python -u -m experiments.distill.screen \
     --config "$cfg" \
@@ -173,53 +184,35 @@ run_screen() {
   return "$rc"
 }
 
-log "orchestrator start deadline_epoch=${DEADLINE_EPOCH} (5:30 PM ET)"
+log "orchestrator start (wait L0-split then stage-1 SAE + targeted; poll=${POLL_SEC}s)"
 while true; do
-  now=$(date +%s)
-  if [ "$now" -ge "$DEADLINE_EPOCH" ]; then
-    log "deadline 5:30 PM ET reached; bigeval not confirmed done — aborting stage reruns"
-    exit 2
-  fi
-  if bigeval_done; then
-    log "bigeval finished job.exit=$(cat "$BIGEVAL_EXIT")"
+  if l0_split_done; then
+    log "L0-split finished job.exit=$(cat "$L0_SPLIT_EXIT")"
     break
   fi
   status="no job.exit"
-  if [ -f "$BIGEVAL_EXIT" ]; then
-    status="job.exit=$(cat "$BIGEVAL_EXIT") incomplete artifacts"
-  elif [ -f "${BIGEVAL_RUN}/job.log" ]; then
-    status="$(tail -1 "${BIGEVAL_RUN}/job.log" 2>/dev/null || echo job.log)"
+  if [ -f "$L0_SPLIT_EXIT" ]; then
+    status="job.exit=$(cat "$L0_SPLIT_EXIT") but container/process still running"
+  elif [ -f "${L0_SPLIT_RUN}/job.log" ]; then
+    status="$(tail -1 "${L0_SPLIT_RUN}/job.log" 2>/dev/null || echo job.log)"
   fi
-  if bigeval_running; then
+  if l0_split_running; then
     status="running … ${status}"
   fi
-  log "waiting for bigeval … ${status}"
-  sleep 300
+  nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null \
+    | head -3 | while read -r line; do log "gpu: ${line}"; done || true
+  log "waiting for L0-split … ${status}"
+  sleep "$POLL_SEC"
 done
 
-if past_deadline; then
-  log "deadline 5:30 PM ET reached after bigeval; not starting stage reruns"
-  exit 2
-fi
-
-wait_gpu_mb 6000
+wait_gpu_ready 6000
 prepare_rerun_dirs
-
-if past_deadline; then
-  log "deadline 5:30 PM ET reached before SAE; aborting"
-  exit 2
-fi
 
 run_screen experiments/distill/configs/screen-stage1-sae.yaml "$SAE_LOG" "$SAE_EXIT"
 sae_rc=$?
 if [ "$sae_rc" -ne 0 ]; then
   log "SAE screen failed rc=${sae_rc}; skipping targeted"
   exit "$sae_rc"
-fi
-
-if past_deadline; then
-  log "deadline 5:30 PM ET reached before targeted; aborting"
-  exit 2
 fi
 
 run_screen experiments/distill/configs/screen-stage1-targeted.yaml "$TGT_LOG" "$TGT_EXIT"
