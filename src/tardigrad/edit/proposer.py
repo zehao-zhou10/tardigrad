@@ -660,7 +660,7 @@ def run_proposer(
     try:
         logs.extend(run_arm("proposer", cards, True))
         shuffled = permute_labels(cards, random.Random(int(seed) + 29))
-        logs.extend(run_arm("shuffled", shuffled, True))
+        logs.extend(run_arm("shuffled", shuffled, False))
         logs.extend(run_arm("random", cards, False))
 
         def winner(source: str) -> dict | None:
