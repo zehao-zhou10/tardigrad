@@ -1,39 +1,56 @@
 #!/usr/bin/env bash
-# Wait for tardigrad-bigeval-run to finish, then rerun stage-1 SAE and targeted screens.
+# Wait for screen-bigeval-deloop-regionswap to finish, then rerun stage-1 SAE and targeted.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LOG=/tmp/stage1-rerun-orchestrator.log
-SAE_LOG=/tmp/stage1-sae-rerun.log
-TGT_LOG=/tmp/stage1-targeted-rerun.log
-SAE_EXIT=/tmp/stage1-sae-rerun.exit
-TGT_EXIT=/tmp/stage1-targeted-rerun.exit
-BIGEVAL_EXIT=/tmp/bigeval-run.exit
-DEADLINE_EPOCH=$(date -d '2026-11-03 16:00:00 America/Toronto' +%s 2>/dev/null || date -d '2026-11-03 16:00:00' +%s)
+BIGEVAL_RUN="/root/projects/tardigrad-bigeval/experiments/distill/runs/screen-bigeval-deloop-regionswap"
+BIGEVAL_EXIT="${BIGEVAL_RUN}/job.exit"
+ORCH_DIR="experiments/distill/runs/_stage1-rerun"
+SAE_RUN="experiments/distill/runs/screen-stage1-sae"
+TGT_RUN="experiments/distill/runs/screen-stage1-targeted"
+LOG="${ORCH_DIR}/orchestrator.log"
+SAE_LOG="${SAE_RUN}/rerun.log"
+TGT_LOG="${TGT_RUN}/rerun.log"
+SAE_EXIT="${SAE_RUN}/job.exit"
+TGT_EXIT="${TGT_RUN}/job.exit"
+DEADLINE_EPOCH=$(date -d '2026-11-03 17:30:00 EST' +%s 2>/dev/null || date -d '2026-11-03 17:30:00' +%s)
+
+mkdir -p "$ORCH_DIR" "$(dirname "$SAE_LOG")" "$(dirname "$TGT_LOG")"
 
 log() { echo "$(date -Is) $*" | tee -a "$LOG"; }
 
-bigeval_done() {
+bigeval_running() {
   if docker ps --format '{{.Names}}' 2>/dev/null | rg -qx 'tardigrad-bigeval-run'; then
-    return 1
-  fi
-  if [ -f "$BIGEVAL_EXIT" ]; then
     return 0
   fi
-  # Job uses a fixed container name; if it is gone and nothing is still running the config, treat as finished.
-  if ! pgrep -f 'screen-bigeval-deloop-regionswap' >/dev/null 2>&1; then
-    if [ -f /tmp/bigeval-run.log ] && rg -q 'unexpected EOF|error waiting for container' /tmp/bigeval-run.log 2>/dev/null; then
-      log "bigeval container exited abnormally (see /tmp/bigeval-run.log); proceeding because GPU is no longer held by that job"
-      return 0
-    fi
-    if [ -f /root/projects/tardigrad-bigeval/experiments/distill/runs/screen-bigeval-deloop-regionswap/baseline/eval.json ]; then
-      if ! docker ps --format '{{.Names}}' 2>/dev/null | rg -qx 'tardigrad-bigeval-run'; then
-        log "bigeval container gone and no matching process; assuming the other agent's job has stopped"
-        return 0
-      fi
-    fi
+  if pgrep -f 'run_edit_job.sh run experiments/distill/configs/screen-bigeval-deloop-regionswap.yaml' >/dev/null 2>&1; then
+    return 0
+  fi
+  if pgrep -f 'experiments.distill.edit_factor.*screen-bigeval-deloop-regionswap' >/dev/null 2>&1; then
+    return 0
   fi
   return 1
+}
+
+bigeval_done() {
+  if bigeval_running; then
+    return 1
+  fi
+  if [ ! -f "$BIGEVAL_EXIT" ]; then
+    return 1
+  fi
+  for path in \
+    deloop_ablation/matched/seed-0/eval.json \
+    deloop_ablation/matched/seed-1/eval.json \
+    region_swap/matched/seed-0/eval.json \
+    region_swap/matched/seed-1/eval.json
+  do
+    if [ ! -f "${BIGEVAL_RUN}/${path}" ]; then
+      log "bigeval job.exit present but missing ${path}; still waiting for a complete run"
+      return 1
+    fi
+  done
+  return 0
 }
 
 wait_gpu_mb() {
@@ -69,20 +86,19 @@ push_run_dirs_to_volume() {
 prepare_rerun_dirs() {
   log "preparing rerun directories on host"
   rm -rf \
-    experiments/distill/runs/screen-stage1-sae/sae \
-    experiments/distill/runs/screen-stage1-targeted/targeted_train \
-    experiments/distill/runs/screen-stage1-targeted/importance_map
-  mkdir -p experiments/distill/runs/screen-stage1-sae/_edit_cache/seed-0
-  mkdir -p experiments/distill/runs/screen-stage1-targeted/_edit_cache/seed-0
+    "${SAE_RUN}/sae" \
+    "${TGT_RUN}/targeted_train" \
+    "${TGT_RUN}/importance_map"
+  rm -f "$SAE_EXIT" "$TGT_EXIT"
+  mkdir -p "${SAE_RUN}/_edit_cache/seed-0" "${TGT_RUN}/_edit_cache/seed-0"
   local cache_src="experiments/distill/runs/screen-stage1-edit-tradeoff-2seed/_edit_cache/seed-0/importance.json"
-  local cache_tgt="experiments/distill/runs/screen-stage1-targeted/_edit_cache/seed-0/importance.json"
   if [ -f "$cache_src" ]; then
-    cp -f "$cache_src" "$cache_tgt"
-    log "reused warm importance map from tradeoff seed-0"
-  fi
-  if [ ! -f experiments/distill/runs/screen-stage1-sae/_edit_cache/seed-0/importance.json ] && [ -f "$cache_src" ]; then
-    cp -f "$cache_src" experiments/distill/runs/screen-stage1-sae/_edit_cache/seed-0/importance.json
-    log "seeded SAE localize cache (SAE ignores the map)"
+    cp -f "$cache_src" "${TGT_RUN}/_edit_cache/seed-0/importance.json"
+    log "reused warm importance map from tradeoff seed-0 for targeted"
+    if [ ! -f "${SAE_RUN}/_edit_cache/seed-0/importance.json" ]; then
+      cp -f "$cache_src" "${SAE_RUN}/_edit_cache/seed-0/importance.json"
+      log "seeded SAE localize cache (SAE ignores the map)"
+    fi
   fi
   push_run_dirs_to_volume
 }
@@ -93,11 +109,12 @@ run_screen() {
   local exitfile="$3"
   log "starting screen ${cfg}"
   wait_gpu_mb 6000
+  echo "=== job start $(date -Is) ===" >>"$logfile"
   set +e
   scripts/run_distill.sh python -u -m experiments.distill.screen \
     --config "$cfg" \
     --skip-lm-eval \
-    --skip-test 2>&1 | tee "$logfile"
+    --skip-test 2>&1 | tee -a "$logfile"
   local rc=${PIPESTATUS[0]}
   set -e
   echo "$rc" >"$exitfile"
@@ -105,19 +122,27 @@ run_screen() {
   return "$rc"
 }
 
-log "orchestrator start deadline_epoch=${DEADLINE_EPOCH}"
+log "orchestrator start deadline_epoch=${DEADLINE_EPOCH} (5:30 PM ET)"
 while true; do
   now=$(date +%s)
   if [ "$now" -ge "$DEADLINE_EPOCH" ]; then
-    log "deadline 4 PM ET reached; bigeval still running or not confirmed done — aborting stage reruns"
+    log "deadline 5:30 PM ET reached; bigeval not confirmed done — aborting stage reruns"
     exit 2
   fi
   if bigeval_done; then
-    log "bigeval finished (exit file=$(cat "$BIGEVAL_EXIT" 2>/dev/null || echo missing))"
+    log "bigeval finished job.exit=$(cat "$BIGEVAL_EXIT")"
     break
   fi
-  item="$(tmux capture-pane -pt tardigrad-bigeval-run -S -2 2>/dev/null | tail -1 || echo unknown)"
-  log "waiting for bigeval … ${item}"
+  status="no job.exit"
+  if [ -f "$BIGEVAL_EXIT" ]; then
+    status="job.exit=$(cat "$BIGEVAL_EXIT") incomplete artifacts"
+  elif [ -f "${BIGEVAL_RUN}/job.log" ]; then
+    status="$(tail -1 "${BIGEVAL_RUN}/job.log" 2>/dev/null || echo job.log)"
+  fi
+  if bigeval_running; then
+    status="running … ${status}"
+  fi
+  log "waiting for bigeval … ${status}"
   sleep 300
 done
 
