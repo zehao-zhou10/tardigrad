@@ -20,13 +20,26 @@ bigeval_done() {
   if [ -f "$BIGEVAL_EXIT" ]; then
     return 0
   fi
+  # Job uses a fixed container name; if it is gone and nothing is still running the config, treat as finished.
+  if ! pgrep -f 'screen-bigeval-deloop-regionswap' >/dev/null 2>&1; then
+    if [ -f /tmp/bigeval-run.log ] && rg -q 'unexpected EOF|error waiting for container' /tmp/bigeval-run.log 2>/dev/null; then
+      log "bigeval container exited abnormally (see /tmp/bigeval-run.log); proceeding because GPU is no longer held by that job"
+      return 0
+    fi
+    if [ -f /root/projects/tardigrad-bigeval/experiments/distill/runs/screen-bigeval-deloop-regionswap/baseline/eval.json ]; then
+      if ! docker ps --format '{{.Names}}' 2>/dev/null | rg -qx 'tardigrad-bigeval-run'; then
+        log "bigeval container gone and no matching process; assuming the other agent's job has stopped"
+        return 0
+      fi
+    fi
+  fi
   return 1
 }
 
 wait_gpu_mb() {
   local need="${1:-6000}"
   local tries=0
-  while [ "$tries" -lt 120 ]; do
+  while [ "$tries" -lt 480 ]; do
     local used total free
     used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')"
     total="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')"
