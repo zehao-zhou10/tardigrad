@@ -3,7 +3,10 @@
 name: screen-stage1-targeted-smoke
 free_teacher_vram: false
 allow_few_seeds: true
-base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+base_model: HuggingFaceTB/SmolLM2-135M
+
+student:
+  init: base
 
 seeds: [0]
 budgets:

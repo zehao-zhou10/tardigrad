@@ -5,7 +5,7 @@
 name: screen-edit-smoke
 free_teacher_vram: false
 allow_few_seeds: true
-base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+base_model: HuggingFaceTB/SmolLM2-135M
 
 seeds: [0]
 budgets:

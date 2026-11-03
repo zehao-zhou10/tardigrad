@@ -8,7 +8,7 @@
 # multi-teacher, and Magpie add about 3 GPU hours. Self-distillation
 # adds about 0.15 GPU hours. Answer checks add about 0.3 GPU hours.
 # The teacher-free edit plans are separate launches. The base model is
-# SmolLM2-135M-Instruct. The edit screen is 6.47 GPU hours (range 3.88-10.35).
+# SmolLM2-135M base. The edit screen is 6.47 GPU hours (range 3.88-10.35).
 # The proposer adds 1.51 GPU hours (range 0.91-2.42). Behaviour targets
 # add 0.55 GPU hours (range 0.33-0.88). Those three plans total 8.53 GPU
 # hours (range 5.12-13.65). The trade-off guard replaces the edit screen

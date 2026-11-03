@@ -206,6 +206,25 @@ while true; do
 done
 
 wait_gpu_ready 6000
+log "aborted partial Instruct SAE rerun (user: edit track uses SmolLM2-135M base only)"
+prepare_rerun_dirs
+
+run_screen experiments/distill/configs/screen-stage1-sae-smoke.yaml \
+  "${SAE_RUN}/smoke.log" "${SAE_RUN}/smoke.exit"
+smoke_sae_rc=$?
+if [ "$smoke_sae_rc" -ne 0 ]; then
+  log "SAE smoke failed rc=${smoke_sae_rc}; aborting real screens"
+  exit "$smoke_sae_rc"
+fi
+
+run_screen experiments/distill/configs/screen-stage1-targeted-smoke.yaml \
+  "${TGT_RUN}/smoke.log" "${TGT_RUN}/smoke.exit"
+smoke_tgt_rc=$?
+if [ "$smoke_tgt_rc" -ne 0 ]; then
+  log "targeted smoke failed rc=${smoke_tgt_rc}; aborting real screens"
+  exit "$smoke_tgt_rc"
+fi
+
 prepare_rerun_dirs
 
 run_screen experiments/distill/configs/screen-stage1-sae.yaml "$SAE_LOG" "$SAE_EXIT"

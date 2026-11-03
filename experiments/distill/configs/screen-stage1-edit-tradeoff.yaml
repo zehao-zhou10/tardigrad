@@ -14,7 +14,7 @@ name: screen-stage1-edit-tradeoff
 free_teacher_vram: false
 stage: 1
 allow_few_seeds: true
-base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+base_model: HuggingFaceTB/SmolLM2-135M
 model_revision: unpinned
 
 student:

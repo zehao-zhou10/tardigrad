@@ -1533,7 +1533,7 @@ def main(argv: list[str] | None = None) -> None:
     include_teacher = bool(baseline_cfg.get("include_teacher", True)) and not args.skip_baselines
     if not args.skip_eval and split_name in ("selection", "test") and (include_base or include_teacher):
         if include_base:
-            base_name = str(baseline_cfg.get("base_model") or "HuggingFaceTB/SmolLM2-135M-Instruct")
+            base_name = str(baseline_cfg.get("base_model") or "HuggingFaceTB/SmolLM2-135M")
             base_dir = out_dir / "_baselines" / "base"
             base_dir.mkdir(parents=True, exist_ok=True)
             base_eval = base_dir / "eval.json"
@@ -1567,7 +1567,7 @@ def main(argv: list[str] | None = None) -> None:
                     "eval_gpu_seconds": wall,
                     "split": "selection",
                     "base_model": base_name,
-                    "note": "untrained SmolLM2-135M-Instruct, same prompts as the students",
+                    "note": "untrained SmolLM2-135M base, same prompts as the students",
                 }, indent=2) + "\n")
         if include_teacher and teacher_cfg.get("base_url"):
             teacher_dir = out_dir / "_baselines" / "teacher"
@@ -1715,7 +1715,7 @@ def main(argv: list[str] | None = None) -> None:
                     except subprocess.CalledProcessError as exc:
                         print(f"test lm-eval failed: {exc}")
         for label, model, url, served in (
-            ("base", str(baseline_cfg.get("base_model") or "HuggingFaceTB/SmolLM2-135M-Instruct"), None, None),
+            ("base", str(baseline_cfg.get("base_model") or "HuggingFaceTB/SmolLM2-135M"), None, None),
             ("teacher", None, teacher_cfg.get("base_url"), teacher_cfg.get("model")),
         ):
             if label == "base" and not include_base:
