@@ -76,7 +76,14 @@ DOCKER_EXTRA=()
 if [ "$MODE" = "smoke" ] || [ "$MODE" = "run" ]; then
   GPU_ARGS=(--gpus all --ipc=host --shm-size=16g)
   ENV_ARGS=(-e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e HF_DATASETS_OFFLINE=1)
-  DOCKER_EXTRA=(-v /var/run/docker.sock:/var/run/docker.sock)
+  DOCKER_BIN="$(command -v docker)"
+  DOCKER_EXTRA=(
+    -v /var/run/docker.sock:/var/run/docker.sock
+    --add-host=host.docker.internal:host-gateway
+  )
+  if [ -n "$DOCKER_BIN" ] && [ -x "$DOCKER_BIN" ]; then
+    DOCKER_EXTRA+=(-v "${DOCKER_BIN}:/usr/bin/docker:ro")
+  fi
 fi
 
 if [ "$MODE" = "test" ]; then
