@@ -14,31 +14,11 @@ DEADLINE_EPOCH=$(date -d '2026-11-03 16:00:00 America/Toronto' +%s 2>/dev/null |
 log() { echo "$(date -Is) $*" | tee -a "$LOG"; }
 
 bigeval_done() {
-  if docker ps --format '{{.Names}}' 2>/dev/null | rg -q '^tardigrad-bigeval-run$'; then
+  if docker ps --format '{{.Names}}' 2>/dev/null | rg -qx 'tardigrad-bigeval-run'; then
     return 1
-  fi
-  if tmux has-session -t tardigrad-bigeval-run 2>/dev/null; then
-    local pane
-    pane="$(tmux list-panes -t tardigrad-bigeval-run -F '#{pane_current_command}' 2>/dev/null | head -1 || true)"
-    if [ "$pane" = "docker" ] || [ "$pane" = "bash" ]; then
-      # Session may still exist while container is gone; treat exit file as authoritative.
-      :
-    fi
   fi
   if [ -f "$BIGEVAL_EXIT" ]; then
     return 0
-  fi
-  if ! tmux has-session -t tardigrad-bigeval-run 2>/dev/null; then
-    return 0
-  fi
-  if ! docker ps --format '{{.Names}}' 2>/dev/null | rg -q '^tardigrad-bigeval-run$'; then
-    if tmux capture-pane -pt tardigrad-bigeval-run -S -5 2>/dev/null | rg -q 'EXIT:|exit code|error|Traceback'; then
-      return 0
-    fi
-    # Container gone and session idle — likely finished.
-    if ! pgrep -f 'screen-bigeval-deloop-regionswap' >/dev/null 2>&1; then
-      return 0
-    fi
   fi
   return 1
 }
