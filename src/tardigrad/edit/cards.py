@@ -48,6 +48,25 @@ def effect_interval(mean: float, std: float, n: int) -> tuple[float, float]:
     return float(mean) - half, float(mean) + half
 
 
+LOG10_PPL_CAP = 6.0
+
+
+def log10_ppl_delta(baseline_logprob: float, zero_effect: float) -> tuple[float, bool]:
+    """log10 of the perplexity ratio after the same log-prob clamp as ``ppl_delta``.
+
+    The displayed value stays inside +/- 6 (a million-fold ratio). The flag
+    is set when that cap or the log-prob clamp binds.
+    """
+    base_raw = float(baseline_logprob)
+    ablated_raw = base_raw - float(zero_effect)
+    base = max(-20.0, min(0.0, base_raw))
+    ablated = max(-20.0, min(0.0, ablated_raw))
+    raw = (base - ablated) / math.log(10.0)
+    clamped = abs(raw) > LOG10_PPL_CAP or base != base_raw or ablated != ablated_raw
+    shown = max(-LOG10_PPL_CAP, min(LOG10_PPL_CAP, raw))
+    return float(shown), bool(clamped)
+
+
 def ppl_delta(baseline_logprob: float, zero_effect: float) -> float:
     """Change in perplexity when the component is zeroed.
 
@@ -90,6 +109,9 @@ def index_effects(report: dict) -> dict[str, dict]:
             effect = {"zero": _round(mean), "lo": _round(lo), "hi": _round(hi), "n": n}
             if skill == "general_ppl":
                 effect["ppl_delta"] = _round(ppl_delta(base, mean))
+                shown, clamped = log10_ppl_delta(base, mean)
+                effect["log10_ppl_delta"] = _round(shown)
+                effect["log10_ppl_clamped"] = clamped
             slot["effects"][skill] = effect
             slot["rank"] = max(float(slot["rank"]), mean)
     return found
@@ -394,8 +416,18 @@ def render_card(card: dict) -> str:
     effects = []
     for skill, effect in card.get("effects", {}).items():
         effects.append(f"{skill}={effect['zero']:.3f}[{effect['lo']:.3f},{effect['hi']:.3f}]")
-    ppl = card.get("ppl_delta")
-    ppl_text = f" pplΔ={float(ppl):.3f}" if isinstance(ppl, (int, float)) else ""
+    general = (card.get("effects") or {}).get("general_ppl") or {}
+    log_ppl = card.get("log10_ppl_delta")
+    if not isinstance(log_ppl, (int, float)):
+        log_ppl = general.get("log10_ppl_delta")
+    clamped = card.get("log10_ppl_clamped")
+    if clamped is None:
+        clamped = general.get("log10_ppl_clamped")
+    if isinstance(log_ppl, (int, float)):
+        mark = " clamp" if clamped else ""
+        ppl_text = f" log10pplΔ={float(log_ppl):.3f}{mark}"
+    else:
+        ppl_text = ""
     up = ",".join(card.get("tokens_up") or [])
     down = ",".join(card.get("tokens_down") or [])
     snippet = (card.get("snippets") or [""])[0]
@@ -453,17 +485,16 @@ def build_cards(
         comp = _component(row)
         direction = output_direction(model, comp)
         up, down = vocab_poles(model, tokenizer, direction, k=token_k)
-        ppl = None
         general = row["effects"].get("general_ppl") or {}
-        if "ppl_delta" in general:
-            ppl = general["ppl_delta"]
         card = {
             "name": comp.name,
             "kind": comp.kind,
             "layer": comp.layer,
             "head": comp.head,
             "effects": row["effects"],
-            "ppl_delta": ppl,
+            "ppl_delta": general.get("ppl_delta"),
+            "log10_ppl_delta": general.get("log10_ppl_delta"),
+            "log10_ppl_clamped": bool(general.get("log10_ppl_clamped")),
             "tokens_up": up,
             "tokens_down": down,
             "snippets": [snippets.get(comp.name, "")] if snippets.get(comp.name) else [],

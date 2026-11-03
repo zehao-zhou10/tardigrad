@@ -463,6 +463,8 @@ def apply_edit(model, tokenizer, op: dict, examples: dict[str, list[SkillExample
         return _edit_beam(model, tokenizer, op, examples, report, ledger, edit_cfg, focus, max_length)
     if name == "edit_proposer":
         return _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, edit_cfg, focus, max_length)
+    if name == "behaviour_targets":
+        return _behaviour_targets(model, tokenizer, op, examples, ledger, edit_cfg)
     raise ValueError(f"unknown edit op: {name}")
 
 
@@ -625,6 +627,7 @@ def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, e
             router_load=bool(op.get("router_load", True)),
             min_free_mb=int(op.get("qwen_min_free_mb") or 14000),
             max_tokens=int(op.get("proposal_max_tokens") or 900),
+            target_lines=_target_lines(op.get("target_cards")),
         )
     finally:
         if donor is not None:
@@ -632,6 +635,46 @@ def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, e
             del donor
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+
+def _target_lines(path: str | None) -> list[str]:
+    if not path:
+        return []
+    file = Path(path)
+    if not file.exists():
+        return []
+    return [line for line in file.read_text().splitlines() if line.strip()]
+
+
+def _behaviour_targets(model, tokenizer, op, examples, ledger, edit_cfg) -> dict:
+    from tardigrad.edit.targets import run_behaviour_targets
+
+    max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    max_length = int(edit_cfg.get("max_length") or 128)
+    higher = _higher_flags(examples)
+    alphas = [float(value) for value in (op.get("dial_alphas") or [-1.0, -0.5, 0.0, 0.5, 1.0])]
+    kinds = tuple(op.get("patch_kinds") or ["mlp", "head"])
+
+    def score_fn():
+        return _score_split(model, tokenizer, examples, "val", ledger, max_new)
+
+    return run_behaviour_targets(
+        model,
+        tokenizer,
+        ledger,
+        pairs=int(op.get("pairs") or 256),
+        fit_pairs=int(op.get("fit_pairs") or 192),
+        alphas=alphas,
+        patch_pairs=int(op.get("patch_pairs") or 4),
+        patch_kinds=kinds,
+        max_length=max_length,
+        seed=int(op.get("seed") or 0),
+        sample_n=int(op.get("sample_n") or 4),
+        max_new=int(op.get("sample_tokens") or min(max_new, 16)),
+        score_fn=score_fn,
+        higher=higher,
+        target_dir=op.get("target_dir"),
+    )
 
 
 def region_swap_names(model, donor, rows: list[dict], alpha: float) -> list[str]:
@@ -822,6 +865,8 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
         run_dir = out_dir / str(method["name"]) / budget / f"seed-{seed}"
         if op.get("op") == "edit_proposer":
             op["card_dir"] = str(run_dir / "cards")
+        if op.get("op") == "behaviour_targets":
+            op["target_dir"] = str(run_dir / "targets")
         started = time.perf_counter()
         detail = apply_edit(model, tokenizer, op, examples, report, directions, ledger, edit_cfg)
         if parameter_count(model) != base_count or list(model.state_dict()) != base_keys:

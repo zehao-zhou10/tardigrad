@@ -162,7 +162,7 @@ def permute_labels(cards: list[dict], rng: random.Random) -> list[dict]:
     return relabel_cards(cards, order)
 
 
-def build_prompt(cards: list[dict], history: list[dict], batch: int) -> str:
+def build_prompt(cards: list[dict], history: list[dict], batch: int, target_lines: list[str] | None = None) -> str:
     """Prompt for one round. History carries search-split results only."""
     lines = [render_card(card) for card in cards]
     past = []
@@ -174,6 +174,9 @@ def build_prompt(cards: list[dict], history: list[dict], batch: int) -> str:
         )
     history_text = "\n".join(past) if past else "(none)"
     names = ", ".join(card["name"] for card in cards)
+    target_text = ""
+    if target_lines:
+        target_text = "Behaviour targets:\n" + "\n".join(target_lines) + "\n"
     return (
         f"Propose {int(batch)} weight edits for the student model.\n"
         "Reply with JSON only, no markdown.\n"
@@ -186,7 +189,9 @@ def build_prompt(cards: list[dict], history: list[dict], batch: int) -> str:
         "behavior run_on is the looping direction. Keep each rationale under 20 words.\n"
         "Cards:\n"
         + "\n".join(lines)
-        + "\nSearch history:\n"
+        + "\n"
+        + target_text
+        + "Search history:\n"
         + history_text
         + "\nJSON:"
     )
@@ -446,6 +451,7 @@ def run_proposer(
     control_ops: tuple[str, ...] = OPS,
     opener=None,
     complete=None,
+    target_lines: list[str] | None = None,
 ) -> dict:
     """Run the proposer, the shuffled-card control, and the random-edit control.
 
@@ -570,7 +576,7 @@ def run_proposer(
         rng = random.Random(int(seed) + (0 if source == "proposer" else 17 if source == "random" else 29))
         for round_index in range(int(rounds)):
             if use_llm:
-                prompt = build_prompt(view, history, batch)
+                prompt = build_prompt(view, history, batch, target_lines)
                 raw = ask(prompt)
                 proposals, dropped = parse_proposals(raw, {card["name"] for card in view}, batch)
             else:

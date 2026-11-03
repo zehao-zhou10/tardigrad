@@ -557,12 +557,16 @@ def test_beam_scores_held_out_only_after_both_searches():
 
 
 def test_effect_interval_and_card_line():
-    from tardigrad.edit.cards import effect_interval, pattern_scores, ppl_delta, render_card
+    from tardigrad.edit.cards import effect_interval, log10_ppl_delta, pattern_scores, ppl_delta, render_card
 
     assert effect_interval(1.0, 0.0, 1) == (1.0, 1.0)
     lo, hi = effect_interval(1.0, 2.0, 4)
     assert lo < 1.0 < hi
     assert ppl_delta(-1.0, 0.5) > 0.0
+    shown, clamped = log10_ppl_delta(0.0, 40.0)
+    assert clamped and shown == 6.0
+    quiet, quiet_flag = log10_ppl_delta(-5.0, 7.84)
+    assert quiet_flag is False and quiet < 4.0
     attn = pattern_scores(torch.eye(4), [1, 2, 1, 2])
     assert set(attn) == {"prev", "sink", "duplicate", "induction"}
     line = render_card(
@@ -570,7 +574,8 @@ def test_effect_interval_and_card_line():
             "name": "L0.MLP",
             "kind": "mlp",
             "effects": {"procedural": {"zero": 1.0, "lo": 0.5, "hi": 1.5, "n": 4}},
-            "ppl_delta": 2.0,
+            "log10_ppl_delta": 0.301,
+            "ppl_delta": 366630.0,
             "tokens_up": ["yes"],
             "tokens_down": ["no"],
             "snippets": ["the well"],
@@ -580,8 +585,24 @@ def test_effect_interval_and_card_line():
         }
     )
     assert line.startswith("L0.MLP mlp procedural=1.000")
-    assert "pplΔ=2.000" in line
+    assert "log10pplΔ=0.301" in line
+    assert "366630" not in line
     assert "run_on=0.25" in line
+    clamped_line = render_card(
+        {
+            "name": "L0.MLP",
+            "kind": "mlp",
+            "effects": {},
+            "log10_ppl_delta": 6.0,
+            "log10_ppl_clamped": True,
+            "ppl_delta": 366630.0,
+            "tokens_up": [],
+            "tokens_down": [],
+            "snippets": [],
+        }
+    )
+    assert "log10pplΔ=6.000 clamp" in clamped_line
+    assert "366630" not in clamped_line
 
 
 def test_proposal_parser_drops_invalid_rows_and_keeps_search_history():
@@ -801,4 +822,126 @@ def test_proposer_gpu_hour_estimate_matches_the_stage_config():
     text = Path("experiments/distill/configs/screen-stage1-proposer.yaml").read_text()
     assert estimate["summary"] in text
     assert estimate["qwen_loads"] == 6
+    assert estimate["hours"] > 0
+
+
+def test_dial_passes_only_when_the_curve_beats_random():
+    from tardigrad.edit.targets import judge_dial, render_target_card, suppressing_alpha
+
+    real = [{"alpha": -1.0, "score": 0.0}, {"alpha": 0.0, "score": 0.2}, {"alpha": 1.0, "score": 0.5}]
+    rand = [{"alpha": -1.0, "score": 0.2}, {"alpha": 0.0, "score": 0.2}, {"alpha": 1.0, "score": 0.21}]
+    judged = judge_dial(real, rand)
+    assert judged["passed"] and judged["monotone"]
+    assert judged["span"] > judged["random_span"]
+    flat = [{"alpha": -1.0, "score": 0.2}, {"alpha": 0.0, "score": 0.2}, {"alpha": 1.0, "score": 0.2}]
+    assert judge_dial(flat, rand)["passed"] is False
+    falling = [{"alpha": -1.0, "score": 0.5}, {"alpha": 0.0, "score": 0.2}, {"alpha": 1.0, "score": 0.0}]
+    assert judge_dial(falling, rand)["monotone"] is False
+    wiggle = [{"alpha": -1.0, "score": 0.0}, {"alpha": 0.0, "score": 0.004}, {"alpha": 1.0, "score": 0.008}]
+    quieter = [{"alpha": -1.0, "score": 0.0}, {"alpha": 0.0, "score": 0.0}, {"alpha": 1.0, "score": -0.01}]
+    assert judge_dial(wiggle, quieter)["passed"] is False
+    assert suppressing_alpha(real) == -1.0
+    assert suppressing_alpha(flat) == 0.0
+    line = render_target_card(
+        {
+            "name": "looping",
+            "layer": 3,
+            "span": judged["span"],
+            "random_span": judged["random_span"],
+            "best_alpha": -1.0,
+            "passed": True,
+            "dial": real,
+            "random_dial": rand,
+            "components": [{"name": "L3.MLP", "effect": 0.25}],
+        }
+    )
+    assert line.startswith("looping L3 span=")
+    assert "random_span=" in line and "L3.MLP=0.250" in line
+
+
+def test_target_card_line_can_enter_the_proposer_prompt():
+    from tardigrad.edit.proposer import build_prompt
+
+    prompt = build_prompt(
+        [{"name": "L0.MLP", "kind": "mlp", "effects": {}, "tokens_up": [], "tokens_down": [], "snippets": []}],
+        [],
+        2,
+        ["looping L3 span=0.500 random_span=0.010 best_alpha=-1.00 pass=1 dial -1.0:0.000 +1.0:0.500 random -1.0:0.000 +1.0:0.010 top L3.MLP=0.200"],
+    )
+    assert "Behaviour targets:" in prompt
+    assert "looping L3 span=0.500" in prompt
+    assert "validation" not in prompt
+
+
+def test_behaviour_targets_keep_fit_pairs_off_the_dial():
+    from tardigrad.edit.targets import (
+        TARGET_NAMES,
+        build_copy_pairs,
+        build_option_pairs,
+        run_behaviour_targets,
+        split_pairs,
+    )
+
+    class Tok:
+        eos_token_id = 0
+        pad_token_id = 0
+
+        def __call__(self, text, add_special_tokens=False, truncation=False, max_length=None, return_tensors=None):
+            ids = [min(120, 3 + (ord(ch) % 40)) for ch in text[: max_length or 48]] or [1, 2]
+            if return_tensors is not None:
+                return {"input_ids": torch.tensor([ids])}
+            return {"input_ids": ids}
+
+    fit, held = split_pairs(build_copy_pairs(4, torch.Generator().manual_seed(1)), 2)
+    assert len(fit) == 2 and len(held) == 2
+    assert fit[0]["positive"] != fit[0]["negative"]
+    notes = [row["note"] for row in build_option_pairs(4, torch.Generator().manual_seed(2))]
+    assert notes == ["position_a", "longest", "position_a", "longest"]
+
+    def sample_fn(problem, slot):
+        return problem["answer"] if slot == 0 else "0"
+
+    calls = {"n": 0}
+
+    def score_fn():
+        calls["n"] += 1
+        return {"toy": [1.0, 1.0], "general_ppl": [3.0, 3.0]}
+
+    result = run_behaviour_targets(
+        _tiny_llama(),
+        Tok(),
+        PassLedger(),
+        pairs=2,
+        fit_pairs=1,
+        alphas=[-1.0, 0.0, 1.0],
+        patch_pairs=1,
+        patch_kinds=("mlp",),
+        max_length=32,
+        seed=0,
+        sample_n=2,
+        max_new=2,
+        score_fn=score_fn,
+        higher={"toy": True, "general_ppl": False},
+        sample_fn=sample_fn,
+    )
+    assert [row["name"] for row in result["targets"]] == list(TARGET_NAMES)
+    for row in result["targets"]:
+        assert [item["alpha"] for item in row["dial"]] == [-1.0, 0.0, 1.0]
+        assert len(row["random_dial"]) == 3
+        assert row["n_fit"] == 1 and row["n_held"] == 1
+        assert row["guard"]["advance"] is True
+    wrong = next(row for row in result["targets"] if row["name"] == "wrong_reasoning")
+    assert wrong["student_pairs"] == 2
+    assert calls["n"] == 1 + len(TARGET_NAMES)
+    assert result["changed"] is False
+
+
+def test_targets_gpu_hour_estimate_matches_the_stage_config():
+    from tardigrad.edit.accounting import estimate_targets_gpu_hours
+
+    estimate = estimate_targets_gpu_hours()
+    text = Path("experiments/distill/configs/screen-stage1-targets.yaml").read_text()
+    assert estimate["summary"] in text
+    assert estimate["targets"] == 7
+    assert estimate["pairs"] == 256
     assert estimate["hours"] > 0

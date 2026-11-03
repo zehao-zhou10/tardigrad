@@ -168,3 +168,46 @@ def estimate_proposer_gpu_hours() -> dict[str, float | int | str]:
         "proposals": proposals,
         "summary": f"{hours:.2f} GPU hours (range {hours * 0.6:.2f}-{hours * 1.6:.2f})",
     }
+
+
+def estimate_targets_gpu_hours() -> dict[str, float | int | str]:
+    """Planning estimate for one behaviour-target seed. Qwen stays unloaded.
+
+    One importance map, then seven contrasts of 256 pairs. Directions use
+    192 fit pairs. The dial uses 64 held-out pairs, five alphas, and a
+    same-norm random direction. Patching covers heads and MLPs on 4 pairs.
+    """
+    components = 330
+    skills = 5
+    items = 32
+    batch = 8
+    forward_ms = 20.0
+    ablation_batches = components * 2 * skills * math.ceil(items / batch)
+    patch_map = components * skills * items
+    per_map_s = (ablation_batches + patch_map + 800) * forward_ms / 1000.0
+    per_map_s += (skills * items) * (3.0 * forward_ms) / 1000.0
+    targets = 7
+    fit_pairs = 192
+    held_pairs = 64
+    alphas = 5
+    patch_pairs = 4
+    patched = 300
+    direction_forwards = targets * fit_pairs * 2
+    patch_forwards = targets * patch_pairs * (1 + patched)
+    dial_forwards = targets * alphas * held_pairs * 2 * 2
+    sample_forwards = 256 * 4
+    guard_s = float(targets * 30)
+    work_s = (direction_forwards + patch_forwards + dial_forwards + sample_forwards) * forward_ms / 1000.0
+    total_s = per_map_s + work_s + guard_s
+    hours = round(total_s / 3600.0, 2)
+    return {
+        "hours": hours,
+        "low_hours": round(hours * 0.6, 2),
+        "high_hours": round(hours * 1.6, 2),
+        "map_hours": round(per_map_s / 3600.0, 2),
+        "target_hours": round((work_s + guard_s) / 3600.0, 2),
+        "targets": targets,
+        "pairs": fit_pairs + held_pairs,
+        "seeds": 1,
+        "summary": f"{hours:.2f} GPU hours (range {hours * 0.6:.2f}-{hours * 1.6:.2f})",
+    }

@@ -16,14 +16,23 @@ from tardigrad.edit.components import HookSession, decoder_layers
 from tardigrad.edit.localize import sequence_score
 
 
-def mean_difference(positive: list[Tensor], negative: list[Tensor]) -> Tensor:
+def _contrast(positive: list[Tensor], negative: list[Tensor]) -> tuple[Tensor, float, float]:
     if not positive or not negative:
         raise ValueError("a direction needs both sides of the contrast")
-    diff = torch.stack(positive).mean(dim=0) - torch.stack(negative).mean(dim=0)
-    norm = torch.linalg.vector_norm(diff)
-    if float(norm) < 1e-8:
-        return diff
-    return diff / norm
+    pos = torch.stack(positive).mean(dim=0)
+    neg = torch.stack(negative).mean(dim=0)
+    diff = pos - neg
+    scale = float(torch.linalg.vector_norm(diff))
+    denom = float(torch.linalg.vector_norm(pos) + torch.linalg.vector_norm(neg))
+    relative = scale / denom if denom > 1e-8 else 0.0
+    if scale < 1e-8:
+        return diff, scale, relative
+    return diff / scale, scale, relative
+
+
+def mean_difference(positive: list[Tensor], negative: list[Tensor]) -> Tensor:
+    unit, _scale, _relative = _contrast(positive, negative)
+    return unit
 
 
 def _last_token_states(model: nn.Module, input_ids: Tensor, ledger: PassLedger) -> tuple[dict[int, Tensor], dict[int, Tensor]]:
@@ -84,9 +93,30 @@ def fit_direction(
             neg_r.setdefault(layer, []).append(value)
             neg_m.setdefault(layer, []).append(mlp[layer])
     layers = sorted(set(pos_r) & set(neg_r))
-    residual_dir = torch.stack([mean_difference(pos_r[layer], neg_r[layer]) for layer in layers])
-    mlp_dir = torch.stack([mean_difference(pos_m[layer], neg_m[layer]) for layer in layers])
-    return {"layers": torch.tensor(layers), "residual": residual_dir, "mlp": mlp_dir}
+    residual_rows = []
+    residual_scale = []
+    residual_relative = []
+    mlp_rows = []
+    mlp_scale = []
+    mlp_relative = []
+    for layer in layers:
+        unit, scale, relative = _contrast(pos_r[layer], neg_r[layer])
+        residual_rows.append(unit)
+        residual_scale.append(scale)
+        residual_relative.append(relative)
+        unit, scale, relative = _contrast(pos_m[layer], neg_m[layer])
+        mlp_rows.append(unit)
+        mlp_scale.append(scale)
+        mlp_relative.append(relative)
+    return {
+        "layers": torch.tensor(layers),
+        "residual": torch.stack(residual_rows),
+        "mlp": torch.stack(mlp_rows),
+        "residual_scale": torch.tensor(residual_scale),
+        "mlp_scale": torch.tensor(mlp_scale),
+        "residual_relative": torch.tensor(residual_relative),
+        "mlp_relative": torch.tensor(mlp_relative),
+    }
 
 
 def induce_runon_prompt(prompt: str) -> str:
