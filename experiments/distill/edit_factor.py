@@ -996,14 +996,21 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
     val_examples = [item for rows in examples.values() for item in rows if item.split == "val"]
     score_ledger = PassLedger(max_seq_length=max_length)
     max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
-    print("scoring baseline skills", flush=True)
-    baseline_scores = score_examples(model, tokenizer, val_examples, score_ledger, max_new)
+    baseline_scores_path = cache / "baseline_scores.json"
+    if baseline_scores_path.exists() and not edit_cfg.get("rescore_baseline"):
+        print(f"resume skip baseline scoring seed-{seed} (cache present)", flush=True)
+        baseline_scores = json.loads(baseline_scores_path.read_text())
+    else:
+        print("scoring baseline skills", flush=True)
+        baseline_scores = score_examples(model, tokenizer, val_examples, score_ledger, max_new)
+        run_prompts = [item.prompt for item in examples.get("procedural", []) if item.split == "val"]
+        baseline_scores["run_on"] = run_on_rate(model, tokenizer, run_prompts, score_ledger, max_new)
+        baseline_scores_path.write_text(json.dumps(baseline_scores, indent=2) + "\n")
+        if "facts" in baseline_scores:
+            fact_vals = baseline_scores["facts"]
+            fact_acc = sum(fact_vals) / len(fact_vals) if fact_vals else 0.0
+            print(f"facts baseline n={len(fact_vals)} acc={fact_acc:.3f}", flush=True)
     run_prompts = [item.prompt for item in examples.get("procedural", []) if item.split == "val"]
-    baseline_scores["run_on"] = run_on_rate(model, tokenizer, run_prompts, score_ledger, max_new)
-    if "facts" in baseline_scores:
-        fact_vals = baseline_scores["facts"]
-        fact_acc = sum(fact_vals) / len(fact_vals) if fact_vals else 0.0
-        print(f"facts baseline n={len(fact_vals)} acc={fact_acc:.3f}", flush=True)
     higher = {skill: skill != "general_ppl" and skill != "run_on" for skill in baseline_scores}
     higher["general_ppl"] = False
     higher["run_on"] = False
