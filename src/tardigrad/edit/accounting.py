@@ -216,26 +216,31 @@ def estimate_targets_gpu_hours() -> dict[str, float | int | str]:
 def estimate_sae_gpu_hours() -> dict[str, float | int | str]:
     """Planning estimate for one SAE seed. Qwen stays unloaded.
 
-    Three residual layers, 1024 general-text rows, and 4000 TopK steps.
-    Seven contrasts are ranked on 64 fit pairs and dialled on 64 held-out
-    pairs, five alphas, and a same-norm random direction. The splice scores
-    the baseline and the reconstruction. One guard scores the saved model.
+    Three residual layers. The general-text pool is 32 sentences, forwarded
+    once. Training tiles those non-BOS tokens in memory. 4000 TopK steps
+    include AuxK. Seven contrasts are ranked on 64 fit pairs and dialled on
+    64 held-out pairs. The splice scores the baseline, the reconstruction,
+    and the mean-residual floor. One guard scores the saved model.
+
+    A cold importance map is about 0.83 GPU hours and is not in this figure.
+    The SAE does not read that map. The screen still builds it unless the
+    cache is already present.
     """
     layers = 3
-    texts = 1024
-    forward_ms = 20.0
+    unique_texts = 32
+    forward_s = 0.08
     steps = 4000
-    step_ms = 8.0
+    step_s = 0.02
     targets = 7
     pairs = 64
     alphas = 5
     splice_items = 128
-    collect_s = texts * forward_ms / 1000.0
-    train_s = layers * steps * step_ms / 1000.0
-    rank_s = targets * pairs * 2 * forward_ms / 1000.0
-    dial_s = targets * pairs * alphas * 2 * forward_ms / 1000.0
-    splice_s = layers * splice_items * 2 * forward_ms / 1000.0
-    guard_s = 20.0
+    collect_s = layers * unique_texts * forward_s
+    train_s = layers * steps * step_s
+    rank_s = targets * pairs * 2 * step_s
+    dial_s = targets * pairs * alphas * 2 * step_s
+    splice_s = layers * splice_items * 3 * step_s
+    guard_s = 30.0
     total_s = collect_s + train_s + rank_s + dial_s + splice_s + guard_s
     hours = round(total_s / 3600.0, 2)
     return {
@@ -246,7 +251,7 @@ def estimate_sae_gpu_hours() -> dict[str, float | int | str]:
         "train_hours": round(train_s / 3600.0, 2),
         "dial_hours": round((rank_s + dial_s) / 3600.0, 2),
         "layers": layers,
-        "texts": texts,
+        "texts": unique_texts,
         "steps": steps,
         "targets": targets,
         "pairs": pairs,
@@ -258,24 +263,17 @@ def estimate_sae_gpu_hours() -> dict[str, float | int | str]:
 def estimate_targeted_gpu_hours() -> dict[str, float | int | str]:
     """Planning estimate for one map-guided training seed. Qwen stays unloaded.
 
-    One importance map, then three arms of 40 steps: the mapped components,
-    the same count of random components, and an all-layer LoRA. Four score
-    passes cover the baseline and the three arms. The second map reuses the cache.
+    The importance map is the measured seed-0 cost, 2987 seconds. Three Adam
+    arms then take 40 steps each: the mapped components, the same count of
+    random components, and an all-layer LoRA. Four held-out score passes
+    cover the baseline and the three arms. A warm cache skips the map.
     """
-    components = 330
-    skills = 5
-    items = 32
-    batch = 8
-    forward_ms = 20.0
-    ablation_batches = components * 2 * skills * math.ceil(items / batch)
-    patch_map = components * skills * items
-    per_map_s = (ablation_batches + patch_map + 800) * forward_ms / 1000.0
-    per_map_s += (skills * items) * (3.0 * forward_ms) / 1000.0
+    per_map_s = 2987.0
     arms = 3
     steps = 40
-    step_s = 2.0
+    step_s = 5.0
     train_s = arms * steps * step_s
-    score_s = 4 * (256 * 4 * forward_ms / 1000.0 + 8.0)
+    score_s = 4 * 90.0
     total_s = per_map_s + train_s + score_s
     hours = round(total_s / 3600.0, 2)
     return {

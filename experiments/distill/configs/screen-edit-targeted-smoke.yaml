@@ -1,6 +1,6 @@
 # Plumbing smoke for map-guided targeted training.
 # Run with experiments.distill.edit_factor, not the screen.
-# This file does not load Qwen. One MLP, one step, both controls.
+# This file does not load Qwen. One MLP, Adam, both controls, held-out scores.
 name: screen-edit-targeted-smoke
 free_teacher_vram: false
 allow_few_seeds: true
@@ -28,8 +28,9 @@ methods:
     edit:
       op: targeted_train
       components: ["L0.MLP"]
-      max_steps: 1
-      lr: 0.01
+      max_steps: 20
+      lr: 0.001
+      optimizer: adam
       general_frac: 0.5
       mode: slices
       split: val

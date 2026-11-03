@@ -252,6 +252,16 @@ def _run_steps(model: nn.Module, batches: list[dict], optimizer, trainable: list
     return losses
 
 
+def _optimizer(name: str, params, lr: float) -> torch.optim.Optimizer:
+    """Adam or SGD. Weight decay stays zero so a masked slice cannot decay."""
+    opt_name = str(name or "adam")
+    if opt_name == "adam":
+        return torch.optim.Adam(params, lr=float(lr), weight_decay=0.0)
+    if opt_name == "sgd":
+        return torch.optim.SGD(params, lr=float(lr), weight_decay=0.0)
+    raise ValueError(f"unknown optimizer: {opt_name}")
+
+
 def train_selected(
     model: nn.Module,
     batches: list[dict],
@@ -260,8 +270,13 @@ def train_selected(
     *,
     steps: int,
     lr: float,
+    optimizer: str = "adam",
 ) -> dict:
-    """SGD on the selected slices. Frozen values stay bitwise equal."""
+    """Adam on the selected slices. Frozen values stay bitwise equal.
+
+    SGD with a global grad clip of 1 barely moves a wide slice at the usual
+    learning rate. Adam is the default. Pass ``sgd`` to compare.
+    """
     params = dict(model.named_parameters())
     plan = slice_plan(model, targets)
     if not plan:
@@ -279,14 +294,19 @@ def train_selected(
             if slices:
                 axis = int(spec["axis"])
                 handles.append(param.register_hook(lambda grad, slices=slices, axis=axis: _keep_mask(grad, slices, axis)))
-        optimizer = torch.optim.SGD(trainable, lr=float(lr), weight_decay=0.0)
-        losses = _run_steps(model, batches, optimizer, trainable, ledger, steps)
+        opt = _optimizer(optimizer, trainable, lr)
+        losses = _run_steps(model, batches, opt, trainable, ledger, steps)
     finally:
         for handle in handles:
             handle.remove()
         for param in model.parameters():
             param.requires_grad = True
-    return {"losses": losses, "trainable": trainable_numel(model, targets), "parameters": sorted(plan)}
+    return {
+        "losses": losses,
+        "trainable": trainable_numel(model, targets),
+        "parameters": sorted(plan),
+        "optimizer": str(optimizer or "adam"),
+    }
 
 
 def _adapter_mask(adapter: dict) -> None:
@@ -316,6 +336,7 @@ def train_lora(
     rank: int,
     plan: dict[str, dict] | None = None,
     merge: bool = True,
+    optimizer: str = "adam",
 ) -> dict:
     """LoRA on the planned linears, or on every layer when ``plan`` is omitted.
 
@@ -368,14 +389,14 @@ def train_lora(
                 return updated
 
             handles.append(linear.register_forward_hook(hook))
-        optimizer = torch.optim.SGD(trainable, lr=float(lr), weight_decay=0.0)
+        opt = _optimizer(optimizer, trainable, lr)
         # Mask after each step so a disallowed slice cannot drift.
         losses = []
         was = model.training
         model.train()
         try:
             for _step in range(int(steps)):
-                optimizer.zero_grad(set_to_none=True)
+                opt.zero_grad(set_to_none=True)
                 total = None
                 tokens = 0
                 for batch in batches:
@@ -386,7 +407,7 @@ def train_lora(
                 total = total / len(batches)
                 total.backward()
                 torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-                optimizer.step()
+                opt.step()
                 for adapter in adapters:
                     _adapter_mask(adapter)
                 ledger.note_forward(tokens)
@@ -402,7 +423,13 @@ def train_lora(
                     update = adapter["B"].detach() @ adapter["A"].detach()
                     weight.add_(update.to(dtype=weight.dtype))
         count = sum(int(item["A"].numel()) + int(item["B"].numel()) for item in adapters)
-        return {"losses": losses, "trainable": int(count), "rank": int(rank), "merged": bool(merge)}
+        return {
+            "losses": losses,
+            "trainable": int(count),
+            "rank": int(rank),
+            "merged": bool(merge),
+            "optimizer": str(optimizer or "adam"),
+        }
     finally:
         for handle in handles:
             handle.remove()
@@ -465,6 +492,13 @@ def judge_targeted(
     return result
 
 
+def _copy_scores(score_fn) -> dict[str, list[float]] | None:
+    if score_fn is None:
+        return None
+    scored = score_fn()
+    return {str(key): [float(value) for value in values] for key, values in scored.items()}
+
+
 def run_targeted_train(
     model: nn.Module,
     targets: list[TrainTarget],
@@ -479,13 +513,18 @@ def run_targeted_train(
     mode: str = "slices",
     split: str = "val",
     wall_seconds: float = 0.0,
+    optimizer: str = "adam",
+    score_fn=None,
 ) -> dict:
     """Train the selected arm and the two matched controls. The selected arm stays.
 
+    All three arms use the same optimizer, learning rate, and step count.
     Controls are restored away, so the saved weights are the selected arm.
+    ``score_fn`` scores each arm on the held-out split before that arm is restored.
     """
     assert_allowed_split(split)
     name = str(mode or "slices")
+    opt_name = str(optimizer or "adam")
     if name not in {"slices", "lora"}:
         raise ValueError(f"unknown targeted mode: {name}")
     mixed = mix_batches(list(general_batches), list(skill_batches), float(general_frac))
@@ -496,6 +535,17 @@ def run_targeted_train(
     rank = match_lora_rank(model, budget)
     base = snapshot_state(model)
     keys = list(model.state_dict())
+
+    def hold_scores():
+        if score_fn is None:
+            return None
+        was = model.training
+        model.eval()
+        try:
+            return _copy_scores(score_fn)
+        finally:
+            model.train(was)
+
     try:
         if name == "lora":
             selected = train_lora(
@@ -507,12 +557,17 @@ def run_targeted_train(
                 rank=rank,
                 plan=slice_plan(model, targets),
                 merge=True,
+                optimizer=opt_name,
             )
         else:
-            selected = train_selected(model, mixed, targets, ledger, steps=steps, lr=lr)
+            selected = train_selected(model, mixed, targets, ledger, steps=steps, lr=lr, optimizer=opt_name)
+        edited_scores = hold_scores()
         selected_state = snapshot_state(model)
         restore_state(model, base)
-        random_detail = train_selected(model, mixed, random_targets, ledger, steps=steps, lr=lr)
+        random_detail = train_selected(
+            model, mixed, random_targets, ledger, steps=steps, lr=lr, optimizer=opt_name
+        )
+        random_scores = hold_scores()
         restore_state(model, base)
         lora_detail = train_lora(
             model,
@@ -523,7 +578,9 @@ def run_targeted_train(
             rank=rank,
             plan=None,
             merge=True,
+            optimizer=opt_name,
         )
+        lora_scores = hold_scores()
         restore_state(model, selected_state)
     finally:
         if list(model.state_dict()) != keys:
@@ -534,10 +591,28 @@ def run_targeted_train(
         wall_seconds=float(wall_seconds),
         gpu=next(model.parameters()).device.type == "cuda",
     )
-    return {
+    random_arm = {
+        "components": [item.component.name for item in random_targets],
+        "count": len(random_targets),
+        "trainable": trainable_numel(model, random_targets),
+        "steps": int(steps),
+        "losses": random_detail["losses"],
+    }
+    lora_arm = {
+        "rank": int(rank),
+        "trainable": int(lora_detail["trainable"]),
+        "steps": int(steps),
+        "losses": lora_detail["losses"],
+    }
+    if random_scores is not None:
+        random_arm["scores"] = random_scores
+    if lora_scores is not None:
+        lora_arm["scores"] = lora_scores
+    result = {
         "op": "targeted_train",
         "changed": True,
         "mode": name,
+        "optimizer": opt_name,
         "split": str(split),
         "components": [normalize_target(item).component.name for item in targets],
         "trainable": int(budget),
@@ -549,20 +624,15 @@ def run_targeted_train(
             "n_mixed": len(mixed),
             "general_frac": float(general_frac),
         },
-        "controls": {
-            "random": {
-                "components": [item.component.name for item in random_targets],
-                "count": len(random_targets),
-                "trainable": trainable_numel(model, random_targets),
-                "steps": int(steps),
-                "losses": random_detail["losses"],
-            },
-            "lora_all": {
-                "rank": int(rank),
-                "trainable": int(lora_detail["trainable"]),
-                "steps": int(steps),
-                "losses": lora_detail["losses"],
-            },
-        },
+        "controls": {"random": random_arm, "lora_all": lora_arm},
         "compute": record,
     }
+    if edited_scores is not None:
+        result["edited_scores"] = edited_scores
+    print(
+        f"targeted {opt_name} loss {selected['losses'][0]:.4f}->{selected['losses'][-1]:.4f} "
+        f"random {random_detail['losses'][0]:.4f}->{random_detail['losses'][-1]:.4f} "
+        f"lora {lora_detail['losses'][0]:.4f}->{lora_detail['losses'][-1]:.4f}",
+        flush=True,
+    )
+    return result

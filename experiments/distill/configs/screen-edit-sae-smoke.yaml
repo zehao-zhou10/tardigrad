@@ -1,6 +1,7 @@
 # Plumbing smoke for residual sparse autoencoders.
 # Run with experiments.distill.edit_factor, not the screen.
-# This file does not load Qwen. Tiny corpus, one layer, two steps.
+# This file does not load Qwen. One middle layer, a few hundred steps.
+# The token budget repeats the non-BOS cache. It does not add new text.
 # link_targets dials one contrast. A clamp is not baked.
 name: screen-edit-sae-smoke
 free_teacher_vram: false
@@ -28,14 +29,19 @@ methods:
     kind: edit
     edit:
       op: sae
-      layers: [0]
-      corpus: 4
-      expansion: 2
+      layers: [10]
+      corpus: 32
+      token_budget: 2048
+      expansion: 4
       kind: topk
-      k: 4
-      steps: 2
-      splice_items: 1
-      top_features: 2
+      k: 16
+      steps: 400
+      batch: 128
+      aux_k: 128
+      resample_every: 25
+      dead_window: 8
+      splice_items: 8
+      top_features: 4
       link_targets: true
       targets: [looping]
       pairs: 2

@@ -1,10 +1,15 @@
 # Stage-1 sparse autoencoders. Not launched.
-# Estimate: 0.07 GPU hours (range 0.04-0.11) on one RTX 4090, one seed.
-# Three middle layers (10, 15, 20), 1024 general-text rows, TopK, width 8x
-# of 576 (4608 features). Width 16x is 9216 features and is not this plan.
+# Estimate: 0.11 GPU hours (range 0.07-0.18) on one RTX 4090, one seed.
+# A cold importance map is about 0.83 GPU hours and is not in that figure.
+# Three middle layers (10, 15, 20). The pool is 32 sentences, forwarded once.
+# Non-BOS tokens are cached and tiled to token_budget. TopK, width 8x of
+# 576 (4608 features). Width 16x is 9216 features and is not this plan.
+# Inputs are centered, scaled to unit mean norm, and whitened per dimension.
+# The splice undoes that scale. AuxK and resampling revive dead features.
 # 4000 train steps. Seven contrasts, 64 fit pairs and 64 dial pairs, five
 # alphas, the one-sided rule, and a same-norm random direction.
-# The splice scores the baseline and the reconstruction.
+# The splice scores the baseline, the reconstruction, and the mean floor.
+# ce_recovered is the quality gate. Position 0 is left unchanged.
 # Ablate and scale bake (I - alpha d d^T) W into o_proj and down_proj.
 # A per-feature clamp reads the current residual, so it is not baked.
 # bake_passing is false. The saved model is the unedited student unless
@@ -43,11 +48,17 @@ baseline:
   edit:
     op: sae
     layers: [10, 15, 20]
-    corpus: 1024
+    corpus: 32
+    token_budget: 200000
     expansion: 8
     kind: topk
     k: 32
     steps: 4000
+    batch: 256
+    aux_k: 256
+    aux_coef: 0.03125
+    resample_every: 200
+    dead_window: 32
     splice_items: 128
     top_features: 32
     link_targets: true

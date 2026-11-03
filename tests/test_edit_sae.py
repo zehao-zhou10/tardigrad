@@ -18,6 +18,7 @@ from tardigrad.edit.sae import (
     SparseAutoencoder,
     apply_feature_edit,
     clamp_feature_delta,
+    ce_recovered,
     collect_residuals,
     dead_feature_count,
     dictionary_size,
@@ -42,6 +43,7 @@ from tardigrad.edit.targeted import (
     slice_plan,
     targets_from_spec,
     train_lora,
+    train_selected,
     trainable_numel,
 )
 
@@ -142,10 +144,114 @@ def test_train_sae_reduces_reconstruction_error():
             row[pick] = torch.rand(k) + 0.4
         data = teacher.decode(codes)
     before = sae_metrics(SparseAutoencoder(width, count, kind="topk", k=k), data)["mse"]
-    fitted = train_sae(data, n_features=count, kind="topk", k=k, steps=400, lr=2e-2, batch=32, seed=0)
+    fitted = train_sae(
+        data, n_features=count, kind="topk", k=k, steps=400, lr=2e-2, batch=32, seed=0, normalize=False
+    )
     after = sae_metrics(fitted, data)["mse"]
     assert after < before
     assert after == after
+
+
+def test_normalized_training_reports_outlier_variance_and_a_round_trip():
+    torch.manual_seed(0)
+    rows = torch.randn(80, 6)
+    rows[:, 0] = torch.rand(80) * 40 + 40
+    before = sae_metrics(SparseAutoencoder(6, 12, kind="topk", k=2), rows)["mse"]
+    fitted = train_sae(
+        rows,
+        n_features=12,
+        kind="topk",
+        k=2,
+        steps=200,
+        lr=2e-2,
+        batch=32,
+        seed=0,
+        normalize=True,
+        aux_k=0,
+        resample_every=0,
+    )
+    metrics = sae_metrics(fitted, rows)
+    assert metrics["mse"] < before
+    assert metrics["outlier_dims"] >= 1
+    assert metrics["explained_variance_per_dim"] == metrics["explained_variance_per_dim"]
+    assert metrics["explained_variance_non_outlier"] == metrics["explained_variance_non_outlier"]
+    assert torch.allclose(fitted._color(fitted._whiten(rows)), rows, atol=1e-4, rtol=1e-4)
+
+
+def test_total_variance_can_hide_a_missed_dimension():
+    torch.manual_seed(0)
+    rows = torch.randn(64, 4)
+    rows[:, 0] = torch.rand(64) * 40 + 40
+    sae = SparseAutoencoder(4, 4, kind="topk", k=1)
+    with torch.no_grad():
+        sae.encoder.weight.zero_()
+        sae.encoder.bias.zero_()
+        sae.decoder.weight.zero_()
+        sae.decoder.bias.copy_(rows.mean(0))
+        sae.decoder.bias[0] = 0
+        sae.encoder.weight[0, 0] = 1
+        sae.decoder.weight[0, 0] = 1
+    metrics = sae_metrics(sae, rows)
+    assert metrics["explained_variance"] > 0.9
+    assert metrics["explained_variance_non_outlier"] < 0.2
+    assert metrics["explained_variance_per_dim"] < metrics["explained_variance"]
+    assert metrics["outlier_dims"] >= 1
+
+
+def test_ce_recovered_is_the_gap_from_the_floor():
+    assert ce_recovered(1.0, 1.0, 0.0) == 1.0
+    assert ce_recovered(1.0, 0.0, 0.0) == 0.0
+    assert ce_recovered(1.0, 0.5, 0.0) == 0.5
+    assert ce_recovered(2.0, 2.0, 2.0) == 1.0
+
+
+def test_collect_skips_the_first_position_and_tiles_to_the_budget():
+    model = _tiny_llama()
+    tok = TinyTok()
+    collected = collect_residuals(
+        model,
+        tok,
+        ["abcd", "ef", "abcd"],
+        [0],
+        PassLedger(),
+        max_length=16,
+        token_budget=20,
+    )
+    assert collected["unique_texts"] == 2
+    assert collected["unique_tokens"] == 4
+    assert collected["tokens"] == 20
+    assert all(int(row["position"]) != 0 for row in collected["records"][:4])
+    assert collected["skipped_bos"] is True
+
+
+def test_auxk_and_resample_leave_fewer_dead_features():
+    torch.manual_seed(0)
+    width, active, k = 8, 4, 2
+    teacher = SparseAutoencoder(width, active, kind="topk", k=k)
+    with torch.no_grad():
+        codes = torch.zeros(160, active)
+        for row in codes:
+            pick = torch.randperm(active)[:k]
+            row[pick] = torch.rand(k) + 0.5
+        data = teacher.decode(codes)
+    common = dict(
+        n_features=24,
+        kind="topk",
+        k=k,
+        steps=80,
+        lr=1e-2,
+        batch=40,
+        seed=1,
+        normalize=False,
+        dead_window=4,
+    )
+    plain = train_sae(data, aux_k=0, resample_every=0, **common)
+    revived = train_sae(data, aux_k=8, resample_every=8, **common)
+    plain_dead = sae_metrics(plain, data)["dead_features"]
+    revived_dead = sae_metrics(revived, data)["dead_features"]
+    assert plain_dead >= 12
+    assert revived_dead < plain_dead
+    assert revived.dead_trace[-1] <= revived.dead_trace[0] or revived_dead < plain_dead
 
 
 def test_feature_cards_and_proposer_lines():
@@ -446,6 +552,55 @@ def test_apply_edit_wires_sae_and_targeted(tmp_path: Path):
             PassLedger(),
             {"max_length": 32},
         )
+
+
+def test_adam_drops_the_loss_and_the_controls_are_scored():
+    """SGD with a grad clip of 1 stays flat. Adam at the same rate moves."""
+    torch.manual_seed(0)
+    model = _tiny_llama()
+    ids = torch.randint(1, 128, (16,))
+    row = {"input_ids": ids, "labels": ids.clone()}
+    base = snapshot_state(model)
+    target = [TrainTarget(Component("layer", 0))]
+    adam_model = _tiny_llama()
+    adam_model.load_state_dict(base)
+    sgd_model = _tiny_llama()
+    sgd_model.load_state_dict(base)
+    adam = train_selected(adam_model, [row], target, PassLedger(), steps=40, lr=1e-3, optimizer="adam")
+    sgd = train_selected(sgd_model, [row], target, PassLedger(), steps=40, lr=1e-3, optimizer="sgd")
+    assert adam["optimizer"] == "adam"
+    assert adam["losses"][-1] < adam["losses"][0] * 0.92
+    assert adam["losses"][-1] < sgd["losses"][-1]
+    assert sgd["losses"][-1] > sgd["losses"][0] * 0.99
+
+    calls = {"n": 0}
+
+    def score_fn():
+        calls["n"] += 1
+        return {"procedural": [float(calls["n"])], "general_ppl": [30.0], "facts": [0.25]}
+
+    scored = _tiny_llama()
+    detail = run_targeted_train(
+        scored,
+        target,
+        [row],
+        [row],
+        PassLedger(),
+        steps=1,
+        lr=1e-3,
+        seed=0,
+        optimizer="adam",
+        score_fn=score_fn,
+    )
+    assert calls["n"] == 3
+    assert detail["optimizer"] == "adam"
+    assert "control_scores" not in detail
+    assert detail["edited_scores"]["procedural"] == [1.0]
+    assert detail["edited_scores"]["facts"] == [0.25]
+    assert detail["controls"]["random"]["scores"]["procedural"] == [2.0]
+    assert detail["controls"]["random"]["scores"]["general_ppl"] == [30.0]
+    assert detail["controls"]["lora_all"]["scores"]["procedural"] == [3.0]
+    assert detail["losses"][-1] == detail["losses"][-1]
 
 
 def test_cost_estimates_match_the_stage_configs():

@@ -776,6 +776,11 @@ def _targeted_train(model, tokenizer, op, examples, report, ledger, edit_cfg, fo
             for item in rows_
             if item.split == "train" and item.checker != "ppl"
         ]
+    max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+
+    def score_fn():
+        return _score_split(model, tokenizer, examples, split, ledger, max_new)
+
     detail = run_targeted_train(
         model,
         targets,
@@ -788,6 +793,8 @@ def _targeted_train(model, tokenizer, op, examples, report, ledger, edit_cfg, fo
         seed=int(op.get("seed") or 0),
         mode=str(op.get("mode") or "slices"),
         split=split,
+        optimizer=str(op.get("optimizer") or "adam"),
+        score_fn=score_fn,
     )
     detail["guard_mode"] = str(op.get("guard") or "regression")
     return detail

@@ -1,7 +1,9 @@
 """Sparse autoencoders on residual-stream activations.
 
 The corpus is the fixed general-text pool. It is not a test split.
-TopK and ReLU+L1 are both available. A feature edit that is a linear
+Training uses every non-BOS token, centered and scaled to unit mean
+norm, then whitened per dimension. TopK training adds an AuxK loss so
+dead features still get a gradient. A feature edit that is a linear
 scale of the decoder direction uses the same writer bake as the dials.
 A per-feature clamp reads the current residual, so it is not baked.
 """
@@ -65,8 +67,14 @@ class SparseAutoencoder(nn.Module):
         self.kind = name
         self.k = max(1, int(k))
         self.l1 = float(l1)
+        self.normalized = False
         self.encoder = nn.Linear(int(width), int(n_features))
         self.decoder = nn.Linear(int(n_features), int(width))
+        self.register_buffer("input_mean", torch.zeros(int(width)))
+        self.register_buffer("input_std", torch.ones(int(width)))
+        self.register_buffer("input_scale", torch.ones(()))
+        self.register_buffer("outlier_dim", torch.zeros(int(width), dtype=torch.bool))
+        self.dead_features_initial = int(n_features)
         self.reset_tied()
 
     def reset_tied(self) -> None:
@@ -78,15 +86,42 @@ class SparseAutoencoder(nn.Module):
             norm = torch.linalg.vector_norm(self.decoder.weight, dim=0, keepdim=True).clamp(min=1e-8)
             self.decoder.weight.div_(norm)
 
-    def encode(self, hidden: Tensor) -> Tensor:
+    def preactivations(self, hidden: Tensor) -> Tensor:
         centered = hidden.float() - self.decoder.bias.float()
-        pre = centered.matmul(self.encoder.weight.float().transpose(0, 1)) + self.encoder.bias.float()
+        return centered.matmul(self.encoder.weight.float().transpose(0, 1)) + self.encoder.bias.float()
+
+    def encode(self, hidden: Tensor) -> Tensor:
+        pre = self.preactivations(hidden)
         if self.kind == "relu":
             return torch.relu(pre)
         k = min(self.k, int(pre.shape[-1]))
         values, index = torch.topk(pre, k, dim=-1)
         dense = torch.zeros_like(pre)
         return dense.scatter(-1, index, values)
+
+    def _whiten(self, flat: Tensor) -> Tensor:
+        if not self.normalized:
+            return flat
+        scale = self.input_scale.to(device=flat.device, dtype=flat.dtype).clamp(min=1e-8)
+        std = self.input_std.to(device=flat.device, dtype=flat.dtype).clamp(min=1e-4)
+        mean = self.input_mean.to(device=flat.device, dtype=flat.dtype)
+        return (flat - mean) / scale / std
+
+    def _color(self, white: Tensor) -> Tensor:
+        if not self.normalized:
+            return white
+        scale = self.input_scale.to(device=white.device, dtype=white.dtype)
+        std = self.input_std.to(device=white.device, dtype=white.dtype)
+        mean = self.input_mean.to(device=white.device, dtype=white.dtype)
+        return white * std * scale + mean
+
+    def reconstruct(self, hidden: Tensor) -> tuple[Tensor, Tensor]:
+        """Raw-space reconstruction and features. Training rows are already whitened."""
+        flat = hidden.detach().float().reshape(-1, int(self.encoder.in_features))
+        white = self._whiten(flat)
+        recon, features = self.forward(white)
+        raw = self._color(recon).reshape_as(hidden.float())
+        return raw, features
 
     def decode(self, features: Tensor) -> Tensor:
         return features.float().matmul(self.decoder.weight.float().transpose(0, 1)) + self.decoder.bias.float()
@@ -95,15 +130,51 @@ class SparseAutoencoder(nn.Module):
         features = self.encode(hidden)
         return self.decode(features), features
 
-    def loss(self, hidden: Tensor) -> Tensor:
+    def loss(self, hidden: Tensor, dead_mask: Tensor | None = None, *, aux_k: int = 0, aux_coef: float = 0.03125) -> Tensor:
+        """Reconstruction loss. AuxK reconstructs the error with dead features only."""
         recon, features = self.forward(hidden)
         mse = (recon - hidden.float()).pow(2).mean()
         if self.kind == "relu":
-            return mse + self.l1 * features.abs().mean()
-        return mse
+            mse = mse + self.l1 * features.abs().mean()
+        if dead_mask is None or int(aux_k) < 1 or not bool(dead_mask.any()):
+            return mse
+        error = (hidden.float() - recon).detach()
+        pre = self.preactivations(error)
+        allowed = dead_mask.to(device=pre.device).view(1, -1)
+        pre = pre.masked_fill(~allowed, -1e30)
+        k = min(int(aux_k), int(dead_mask.sum()))
+        values, index = torch.topk(pre, k, dim=-1)
+        aux_feat = torch.zeros_like(pre)
+        if self.kind == "relu":
+            values = values.clamp(min=0)
+        aux_feat.scatter_(-1, index, values)
+        aux_recon = self.decode(aux_feat)
+        return mse + float(aux_coef) * (aux_recon - error).pow(2).mean()
 
     def direction(self, feature: int) -> Tensor:
-        return self.decoder.weight.detach().float()[:, int(feature)].cpu().contiguous()
+        """Decoder column in raw residual space."""
+        column = self.decoder.weight.detach().float()[:, int(feature)]
+        if self.normalized:
+            column = column * self.input_std.detach().float() * self.input_scale.detach().float()
+        return column.cpu().contiguous()
+
+
+def _unit_columns(weight: Tensor) -> None:
+    norm = torch.linalg.vector_norm(weight, dim=0, keepdim=True).clamp(min=1e-8)
+    weight.div_(norm)
+
+
+def _fit_scale(rows: Tensor, *, outlier_ratio: float = 10.0) -> dict[str, Tensor]:
+    """Center, scale to unit mean norm, then record per-dim std and outlier dims."""
+    mean = rows.mean(dim=0)
+    centered = rows - mean
+    scale = centered.norm(dim=-1).mean().clamp(min=1e-8)
+    normal = centered / scale
+    std = normal.std(dim=0, unbiased=False).clamp(min=1e-4)
+    raw_std = centered.std(dim=0, unbiased=False)
+    median = raw_std.median().clamp(min=1e-8)
+    outlier = raw_std > float(outlier_ratio) * median
+    return {"mean": mean, "scale": scale, "std": std, "outlier": outlier, "white": normal / std}
 
 
 def train_sae(
@@ -117,44 +188,143 @@ def train_sae(
     lr: float = 1e-3,
     batch: int = 64,
     seed: int = 0,
+    normalize: bool = True,
+    aux_k: int = 0,
+    aux_coef: float = 0.03125,
+    resample_every: int = 0,
+    dead_window: int = 32,
 ) -> SparseAutoencoder:
-    """Fit one SAE on cached residual rows. The student is not in this loop."""
-    rows = activations.detach().float().cpu()
+    """Fit one SAE on cached residual rows. The student is not in this loop.
+
+    Rows are whitened when ``normalize`` is set. The decoder columns stay
+    unit length. AuxK and resampling give dead features a gradient.
+    """
+    rows = activations.detach().float()
     if rows.ndim != 2:
         raise ValueError("activations must be [rows, width]")
-    sae = SparseAutoencoder(int(rows.shape[1]), int(n_features), kind=kind, k=k, l1=l1)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rows = rows.to(device)
+    sae = SparseAutoencoder(int(rows.shape[1]), int(n_features), kind=kind, k=k, l1=l1).to(device)
+    if normalize:
+        stats = _fit_scale(rows)
+        sae.normalized = True
+        sae.input_mean.copy_(stats["mean"])
+        sae.input_std.copy_(stats["std"])
+        sae.input_scale.copy_(stats["scale"].reshape(()))
+        sae.outlier_dim.copy_(stats["outlier"])
+        rows = stats["white"]
     opt = torch.optim.Adam(sae.parameters(), lr=float(lr))
-    generator = torch.Generator()
+    generator = torch.Generator(device="cpu")
     generator.manual_seed(int(seed))
     count = int(rows.shape[0])
     width = min(int(batch), count)
-    for _step in range(int(steps)):
-        index = torch.randint(0, count, (width,), generator=generator)
+    since_fire = torch.zeros(int(n_features), dtype=torch.long)
+    probe = rows[: min(count, 2048)]
+    with torch.no_grad():
+        sae.dead_features_initial = _dead_on(sae, probe)
+    sae.dead_trace = [int(sae.dead_features_initial)]
+    log_every = max(1, int(resample_every) if int(resample_every) > 0 else 25)
+    for step in range(int(steps)):
+        draw = torch.randint(0, count, (width,), generator=generator)
+        batch_rows = rows[draw.to(rows.device)]
+        dead = since_fire >= max(1, int(dead_window))
         opt.zero_grad(set_to_none=True)
-        loss = sae.loss(rows[index])
+        loss = sae.loss(batch_rows, dead.to(device), aux_k=int(aux_k), aux_coef=float(aux_coef))
         loss.backward()
         opt.step()
-        if sae.kind == "topk":
-            with torch.no_grad():
-                norm = torch.linalg.vector_norm(sae.decoder.weight, dim=0, keepdim=True).clamp(min=1e-8)
-                sae.decoder.weight.div_(norm)
+        with torch.no_grad():
+            if sae.kind == "topk":
+                _unit_columns(sae.decoder.weight)
+            fired = (sae.encode(batch_rows).abs() > 1e-8).any(dim=0).cpu()
+            since_fire = torch.where(fired, torch.zeros_like(since_fire), since_fire + 1)
+            if int(resample_every) > 0 and step > 0 and step % int(resample_every) == 0:
+                _resample_dead(sae, batch_rows, since_fire >= max(1, int(dead_window)))
+            if step == int(steps) - 1 or (step > 0 and step % log_every == 0):
+                sae.dead_trace.append(_dead_on(sae, probe))
     return sae
 
 
-def sae_metrics(sae: SparseAutoencoder, activations: Tensor, *, dead_eps: float = 1e-8) -> dict:
-    """Reconstruction, explained variance, L0, and dead features on these rows."""
+def _dead_on(sae: SparseAutoencoder, rows: Tensor, *, chunk: int = 4096) -> int:
+    """Features that never fire on these rows. Rows are already in training space."""
+    alive = torch.zeros(int(sae.encoder.out_features), dtype=torch.bool)
+    pieces = max(1, int(chunk))
+    for start in range(0, int(rows.shape[0]), pieces):
+        batch = rows[start : start + pieces]
+        fired = sae.encode(batch).abs().amax(dim=0).detach().cpu() > 1e-8
+        alive |= fired
+    return int((~alive).sum())
+
+
+def _resample_dead(sae: SparseAutoencoder, rows: Tensor, dead: Tensor) -> None:
+    """Point dead decoder columns at high-error residuals and tie the encoder."""
+    index = dead.nonzero().flatten()
+    if index.numel() == 0 or rows.shape[0] == 0:
+        return
+    recon, _features = sae(rows)
+    error = (rows - recon).detach()
+    order = torch.argsort(error.norm(dim=-1), descending=True)
+    for slot, feature in enumerate(index.tolist()):
+        direction = error[int(order[slot % int(order.numel())])]
+        norm = torch.linalg.vector_norm(direction).clamp(min=1e-8)
+        unit = direction / norm
+        sae.decoder.weight[:, int(feature)] = unit.to(dtype=sae.decoder.weight.dtype)
+        sae.encoder.weight[int(feature)] = unit.to(dtype=sae.encoder.weight.dtype)
+        sae.encoder.bias[int(feature)] = 0
+
+
+def sae_metrics(sae: SparseAutoencoder, activations: Tensor, *, dead_eps: float = 1e-8, chunk: int = 4096) -> dict:
+    """Reconstruction, per-dim variance, L0, and dead features on these rows.
+
+    ``explained_variance`` uses every dimension. ``explained_variance_non_outlier``
+    drops dimensions whose raw standard deviation is at least 10 times the median.
+    ``explained_variance_per_dim`` is the mean of the per-dimension scores.
+    """
     rows = activations.detach().float()
-    recon, features = sae(rows)
-    error = (recon - rows).pow(2)
-    mse = float(error.mean())
-    variance = float((rows - rows.mean(dim=0, keepdim=True)).pow(2).mean().clamp(min=1e-12))
-    alive = features.abs().amax(dim=0)
+    if rows.ndim != 2:
+        raise ValueError("activations must be [rows, width]")
+    device = next(sae.parameters()).device
+    feat_max = None
+    l0_sum = 0.0
+    centered_sq = torch.zeros(int(rows.shape[1]), dtype=torch.float32)
+    error_sq = torch.zeros(int(rows.shape[1]), dtype=torch.float32)
+    mean = rows.mean(dim=0)
+    pieces = max(1, int(chunk))
+    for start in range(0, int(rows.shape[0]), pieces):
+        batch = rows[start : start + pieces].to(device)
+        recon, features = sae.reconstruct(batch)
+        recon = recon.cpu()
+        features = features.detach().cpu()
+        batch = batch.cpu()
+        error = (recon - batch).pow(2)
+        error_sq += error.sum(dim=0)
+        centered_sq += (batch - mean).pow(2).sum(dim=0)
+        alive = features.abs().amax(dim=0)
+        feat_max = alive if feat_max is None else torch.maximum(feat_max, alive)
+        l0_sum += float((features.abs() > float(dead_eps)).float().sum())
+    n_rows = max(1, int(rows.shape[0]))
+    var_d = (centered_sq / n_rows).clamp(min=1e-12)
+    mse_d = error_sq / n_rows
+    mse = float(mse_d.mean())
+    variance = float(var_d.mean())
+    per_dim = 1.0 - mse_d / var_d
+    outlier = sae.outlier_dim.detach().cpu() if sae.normalized else var_d > 10.0 * var_d.median()
+    keep = ~outlier
+    if bool(keep.any()) and bool(outlier.any()):
+        non_outlier = float(1.0 - mse_d[keep].mean() / var_d[keep].mean().clamp(min=1e-12))
+    else:
+        non_outlier = float(1.0 - mse / variance)
+    alive = feat_max if feat_max is not None else torch.zeros(int(sae.encoder.out_features))
     return {
-        "mse": mse,
+        "mse": float(mse),
         "explained_variance": float(1.0 - mse / variance),
-        "l0": float((features.abs() > dead_eps).float().sum(dim=-1).mean()),
-        "dead_features": int((alive <= dead_eps).sum()),
-        "n_features": int(features.shape[-1]),
+        "explained_variance_per_dim": float(per_dim.mean()),
+        "explained_variance_non_outlier": non_outlier,
+        "outlier_dims": int(outlier.sum()),
+        "l0": l0_sum / max(1, int(rows.shape[0])),
+        "dead_features": int((alive <= float(dead_eps)).sum()),
+        "dead_features_initial": int(getattr(sae, "dead_features_initial", alive.numel())),
+        "dead_trace": [int(item) for item in getattr(sae, "dead_trace", [])],
+        "n_features": int(alive.numel()),
         "rows": int(rows.shape[0]),
     }
 
@@ -176,22 +346,36 @@ def collect_residuals(
     ledger: PassLedger,
     *,
     max_length: int = 64,
+    token_budget: int | None = None,
+    skip_bos: bool = True,
 ) -> dict:
-    """Last-token residual at each layer, plus a short snippet for each row."""
+    """Non-BOS residuals at each layer. Unique texts are cached, then repeated.
+
+    Position 0 is the BOS or attention-sink slot and is left out when the
+    sequence has another token. ``token_budget`` repeats the cache until
+    that many rows exist. The repeat stays in memory and does not re-forward.
+    """
     chosen = resolve_layers(len(decoder_layers(model)), layers)
     acts: dict[int, list[Tensor]] = {layer: [] for layer in chosen}
     records: list[dict] = []
     decoder = decoder_layers(model)
     device = next(model.parameters()).device
-    for text_index, text in enumerate(texts):
-        encoded = tokenizer(str(text), return_tensors="pt", truncation=True, max_length=int(max_length))
+    seen: set[str] = set()
+    unique: list[str] = []
+    for text in texts:
+        item = str(text)
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    for text_index, text in enumerate(unique):
+        encoded = tokenizer(text, return_tensors="pt", truncation=True, max_length=int(max_length))
         ids = encoded["input_ids"].to(device)
         captured: dict[int, Tensor] = {}
 
         def make(layer: int):
             def post(module, args, output, layer=layer):
                 hidden = output[0] if isinstance(output, tuple) else output
-                captured[layer] = hidden.detach()[0, -1].float().cpu()
+                captured[layer] = hidden.detach()[0].float().cpu()
                 return output
 
             return post
@@ -205,12 +389,50 @@ def collect_residuals(
             ledger.note_forward(int(ids.numel()))
         finally:
             session.close()
-        words = str(text).split()
-        records.append({"text_index": text_index, "snippet": _snippet(str(text), max(0, len(words) - 6), len(words))})
-        for layer in chosen:
-            acts[layer].append(captured[layer])
+        words = text.split()
+        snippet = _snippet(text, max(0, len(words) - 6), len(words))
+        length = int(captured[chosen[0]].shape[0]) if chosen else 0
+        start = 1 if skip_bos and length > 1 else 0
+        for pos in range(start, length):
+            records.append({"text_index": text_index, "position": pos, "snippet": snippet})
+            for layer in chosen:
+                acts[layer].append(captured[layer][pos])
+        if token_budget is not None and len(records) >= int(token_budget):
+            break
     stacked = {layer: torch.stack(rows) for layer, rows in acts.items() if rows}
-    return {"layers": chosen, "acts": stacked, "records": records}
+    seen_unique = len(records)
+    budget = 0 if token_budget is None else int(token_budget)
+    if seen_unique > 0 and budget > seen_unique:
+        repeats = (budget + seen_unique - 1) // seen_unique
+        stacked = {layer: rows.repeat((repeats, 1))[:budget] for layer, rows in stacked.items()}
+        records = [records[index % seen_unique] for index in range(budget)]
+        unique_tokens = seen_unique
+    elif seen_unique > 0 and 0 < budget < seen_unique:
+        stacked = {layer: rows[:budget] for layer, rows in stacked.items()}
+        records = records[:budget]
+        unique_tokens = budget
+    else:
+        unique_tokens = seen_unique
+    return {
+        "layers": chosen,
+        "acts": stacked,
+        "records": records,
+        "tokens": len(records),
+        "unique_tokens": unique_tokens,
+        "unique_texts": len(unique),
+        "skipped_bos": bool(skip_bos),
+    }
+
+
+def ce_recovered(baseline_logprob: float, spliced_logprob: float, floor_logprob: float) -> float:
+    """Fraction of the gap from the floor reconstruction back to the baseline.
+
+    One means the splice matches the baseline. Zero means it matches the floor.
+    """
+    gap = float(baseline_logprob) - float(floor_logprob)
+    if abs(gap) < 1e-8:
+        return 1.0 if abs(float(spliced_logprob) - float(baseline_logprob)) < 1e-6 else 0.0
+    return (float(spliced_logprob) - float(floor_logprob)) / gap
 
 
 def splice_perplexity(
@@ -223,46 +445,79 @@ def splice_perplexity(
     *,
     max_length: int = 64,
 ) -> dict:
-    """Log-prob and perplexity change when this layer's residual is replaced by the SAE."""
+    """Perplexity when this layer's residual is replaced by the SAE.
+
+    The floor replaces later positions with the training mean. Position 0
+    stays, matching the tokens the SAE did not train on. ``ce_recovered``
+    is the fraction of that gap the SAE wins back. It is the quality gate.
+    """
     device = next(model.parameters()).device
     block = decoder_layers(model)[int(layer)]
+    sae_device = next(sae.parameters()).device
 
-    def post(module, args, output):
+    def replace(hidden: Tensor, values: Tensor) -> Tensor:
+        updated = hidden.clone()
+        start = 1 if int(hidden.shape[1]) > 1 else 0
+        piece = values.reshape_as(hidden)[:, start:]
+        updated[:, start:] = piece.to(device=hidden.device, dtype=hidden.dtype)
+        return updated
+
+    def sae_hook(module, args, output):
         hidden = output[0] if isinstance(output, tuple) else output
-        flat = hidden.detach().float().reshape(-1, hidden.shape[-1])
-        recon, _features = sae(flat.to(next(sae.parameters()).device))
-        updated = recon.reshape_as(hidden).to(device=hidden.device, dtype=hidden.dtype)
+        recon, _features = sae.reconstruct(hidden.to(sae_device))
+        updated = replace(hidden, recon)
         if isinstance(output, tuple):
             return (updated,) + tuple(output[1:])
         return updated
 
-    base_lp = []
-    edit_lp = []
-    for text in texts:
-        encoded = tokenizer(str(text), return_tensors="pt", truncation=True, max_length=int(max_length))
-        ids = encoded["input_ids"].to(device)
-        prompt_len = 1 if int(ids.shape[-1]) < 2 else int(ids.shape[-1]) // 2
-        with torch.no_grad():
-            base_lp.append(float(sequence_score(model, ids[0], prompt_len, ledger).detach()))
-        handle = block.register_forward_hook(post)
-        try:
-            with torch.no_grad():
-                edit_lp.append(float(sequence_score(model, ids[0], prompt_len, ledger).detach()))
-        finally:
-            handle.remove()
+    def floor_hook(module, args, output):
+        hidden = output[0] if isinstance(output, tuple) else output
+        if sae.normalized:
+            mean = sae.input_mean.detach().float().to(hidden.device)
+            values = mean.view(1, 1, -1).expand_as(hidden.float())
+        else:
+            values = torch.zeros_like(hidden.float())
+        updated = replace(hidden, values)
+        if isinstance(output, tuple):
+            return (updated,) + tuple(output[1:])
+        return updated
+
+    def score(hook) -> list[float]:
+        found = []
+        for text in texts:
+            encoded = tokenizer(str(text), return_tensors="pt", truncation=True, max_length=int(max_length))
+            ids = encoded["input_ids"].to(device)
+            prompt_len = 1 if int(ids.shape[-1]) < 2 else int(ids.shape[-1]) // 2
+            handle = None if hook is None else block.register_forward_hook(hook)
+            try:
+                with torch.no_grad():
+                    found.append(float(sequence_score(model, ids[0], prompt_len, ledger).detach()))
+            finally:
+                if handle is not None:
+                    handle.remove()
+        return found
+
+    base_lp = score(None)
+    edit_lp = score(sae_hook)
+    floor_lp = score(floor_hook)
     base_mean = sum(base_lp) / len(base_lp) if base_lp else 0.0
     edit_mean = sum(edit_lp) / len(edit_lp) if edit_lp else 0.0
+    floor_mean = sum(floor_lp) / len(floor_lp) if floor_lp else 0.0
     base_ppl = float(torch.exp(torch.tensor(-base_mean)))
     edit_ppl = float(torch.exp(torch.tensor(-edit_mean)))
+    recovered = ce_recovered(base_mean, edit_mean, floor_mean)
     return {
         "layer": int(layer),
         "n": len(texts),
         "baseline_logprob": base_mean,
         "spliced_logprob": edit_mean,
+        "floor_logprob": floor_mean,
         "delta_logprob": edit_mean - base_mean,
         "baseline_ppl": base_ppl,
         "spliced_ppl": edit_ppl,
         "ppl_hit": edit_ppl - base_ppl,
+        "ce_recovered": recovered,
+        "quality_gate": recovered,
     }
 
 
@@ -283,7 +538,7 @@ def feature_cards(
     top_snippets: int = 3,
 ) -> list[dict]:
     """Top snippets and, when a model is present, top boosted output tokens."""
-    _recon, features = sae(activations.detach().float())
+    _recon, features = sae.reconstruct(activations.detach().float())
     energy = features.abs().mean(dim=0)
     count = min(int(top_features), int(energy.numel()))
     if count < 1:
@@ -335,8 +590,8 @@ def write_feature_cards(directory: Path, cards: list[dict], *, layer: int) -> No
 
 def separate_features(sae: SparseAutoencoder, positive: Tensor, negative: Tensor) -> list[dict]:
     """Rank features by the mean activation gap between the two sets."""
-    pos = sae.encode(positive.detach().float()).mean(dim=0)
-    neg = sae.encode(negative.detach().float()).mean(dim=0)
+    pos = sae.reconstruct(positive.detach().float())[1].mean(dim=0)
+    neg = sae.reconstruct(negative.detach().float())[1].mean(dim=0)
     gap = pos - neg
     order = torch.argsort(gap.abs(), descending=True).tolist()
     ranked = []
@@ -444,10 +699,14 @@ def clamp_feature_delta(sae: SparseAutoencoder, hidden: Tensor, feature: int, ce
     """Input-dependent residual change for a clamp. This is a hook, not a weight edit."""
     rows = hidden.detach().float()
     flat = rows.reshape(-1, rows.shape[-1])
-    features = sae.encode(flat)
+    _raw, features = sae.reconstruct(flat)
     clamped = features.clone()
     clamped[:, int(feature)] = clamped[:, int(feature)].clamp(max=float(ceiling))
     delta = sae.decode(clamped) - sae.decode(features)
+    if sae.normalized:
+        scale = sae.input_scale.detach().float()
+        std = sae.input_std.detach().float()
+        delta = delta * std * scale
     return delta.reshape_as(rows)
 
 
@@ -598,9 +857,21 @@ def run_sae_edit(model: nn.Module, tokenizer, op: dict, ledger: PassLedger) -> d
     """Train one SAE per selected layer and write feature cards. Weights stay put."""
     layers = resolve_layers(len(decoder_layers(model)), op.get("layers"))
     texts = fixed_corpus(int(op.get("corpus") or 32))
-    collected = collect_residuals(model, tokenizer, texts, layers, ledger, max_length=int(op.get("max_length") or 64))
+    budget = None if op.get("token_budget") is None else int(op["token_budget"])
+    collected = collect_residuals(
+        model,
+        tokenizer,
+        texts,
+        layers,
+        ledger,
+        max_length=int(op.get("max_length") or 64),
+        token_budget=budget,
+    )
     expansion = int(op.get("expansion") or 8)
     kind = str(op.get("kind") or "topk")
+    k = int(op.get("k") or 32)
+    aux_k = int(op["aux_k"]) if op.get("aux_k") is not None else max(4 * k, 32)
+    resample_every = int(op["resample_every"]) if op.get("resample_every") is not None else 100
     directory = Path(op["card_dir"]) if op.get("card_dir") else None
     layer_rows = []
     lines: list[str] = []
@@ -613,23 +884,49 @@ def run_sae_edit(model: nn.Module, tokenizer, op: dict, ledger: PassLedger) -> d
             acts,
             n_features=n_features,
             kind=kind,
-            k=int(op.get("k") or 32),
+            k=k,
             l1=float(op.get("l1") or 1e-3),
             steps=int(op.get("steps") or 100),
             lr=float(op.get("lr") or 1e-3),
-            batch=int(op.get("batch") or 32),
+            batch=int(op.get("batch") or 256),
             seed=int(op.get("seed") or 0),
+            aux_k=aux_k,
+            aux_coef=float(op.get("aux_coef") or 0.03125),
+            resample_every=resample_every,
+            dead_window=int(op.get("dead_window") or 32),
         )
         metrics = sae_metrics(sae, acts)
         splice_n = min(len(texts), int(op.get("splice_items") or 4))
-        metrics["splice"] = splice_perplexity(model, tokenizer, sae, layer, texts[:splice_n], ledger)
+        metrics["splice"] = splice_perplexity(
+            model, tokenizer, sae, layer, texts[:splice_n], ledger, max_length=int(op.get("max_length") or 64)
+        )
+        card_n = min(int(acts.shape[0]), int(op.get("card_rows") or 2048))
+        if card_n < int(acts.shape[0]):
+            picker = torch.Generator()
+            picker.manual_seed(int(op.get("seed") or 0) + int(layer))
+            index = torch.randperm(int(acts.shape[0]), generator=picker)[:card_n]
+            card_acts = acts[index]
+            card_records = [collected["records"][int(item)] for item in index.tolist()]
+        else:
+            card_acts = acts
+            card_records = collected["records"]
         cards = feature_cards(
             sae,
-            acts,
-            collected["records"],
+            card_acts,
+            card_records,
             model=model,
             tokenizer=tokenizer,
             top_features=int(op.get("top_features") or 4),
+        )
+        splice = metrics["splice"]
+        print(
+            f"sae L{int(layer)} tokens={collected['tokens']} unique={collected['unique_tokens']} "
+            f"dead {metrics['dead_features_initial']}->{metrics['dead_features']}/{metrics['n_features']} "
+            f"trace={metrics['dead_trace']} ev={metrics['explained_variance']:.3f} "
+            f"per_dim={metrics['explained_variance_per_dim']:.3f} "
+            f"non_outlier={metrics['explained_variance_non_outlier']:.3f} "
+            f"ppl {splice['baseline_ppl']:.2f}->{splice['spliced_ppl']:.2f} ce={splice['ce_recovered']:.3f}",
+            flush=True,
         )
         for card in cards:
             lines.append(render_feature_card(card, layer=layer))
@@ -690,6 +987,11 @@ def run_sae_edit(model: nn.Module, tokenizer, op: dict, ledger: PassLedger) -> d
         "layers": layer_rows,
         "sae_lines": lines,
         "corpus": len(texts),
+        "tokens": int(collected["tokens"]),
+        "unique_tokens": int(collected["unique_tokens"]),
+        "unique_texts": int(collected["unique_texts"]),
+        "aux_k": int(aux_k),
+        "resample_every": int(resample_every),
         "contrasts": linked,
         "feature_edit": baked,
         "clamp_baked": False,

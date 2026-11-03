@@ -1,8 +1,9 @@
 # Stage-1 map-guided targeted training. Not launched.
-# Estimate: 0.47 GPU hours (range 0.28-0.75) on one RTX 4090, one seed.
-# One importance map, then three arms of 40 steps: the mapped components,
-# the same count of random components, and a LoRA over all layers at the
-# closest parameter count. The second map reuses the cache.
+# Estimate: 1.10 GPU hours (range 0.66-1.76) on one RTX 4090, one seed.
+# The importance map is the measured 2987 seconds. A warm cache skips it.
+# Three Adam arms of 40 steps: the mapped components, the same count of
+# random components, and a LoRA over all layers at the closest parameter
+# count. Each arm is scored on the held-out split.
 # The mix is skill data plus general-text replay.
 # The saved arm is the mapped one. The regression guard always runs.
 # guard: tradeoff adds the facts trade-off on the val split.
@@ -53,6 +54,7 @@ methods:
       top_k: 4
       max_steps: 40
       lr: 0.0001
+      optimizer: adam
       general_frac: 0.5
       mode: slices
       split: val
