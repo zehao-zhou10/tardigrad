@@ -95,10 +95,16 @@ def build_report(run_dir: Path) -> dict:
         "run_dir": str(run_dir),
         "gpu_hours": gpu_hours(run_dir),
         "job_exit": (run_dir / "job.exit").read_text().strip() if (run_dir / "job.exit").exists() else None,
+        "base_pretrained": {},
         "methods": {},
     }
+    for seed_dir in sorted((run_dir / "base_pretrained").glob("matched/seed-*")) if (run_dir / "base_pretrained").exists() else []:
+        seed = seed_dir.name.split("-")[-1]
+        path = seed_dir / "scores.json"
+        if path.exists():
+            out["base_pretrained"][seed] = load_json(path)
     for method_dir in sorted(run_dir.iterdir()):
-        if not method_dir.is_dir() or method_dir.name in {"baseline", "_edit_cache"}:
+        if not method_dir.is_dir() or method_dir.name in {"baseline", "_edit_cache", "base_pretrained"}:
             continue
         method = method_dir.name
         seed_rows: dict[str, dict] = {}

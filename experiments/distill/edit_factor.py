@@ -180,6 +180,20 @@ def _component(row: dict) -> Component:
     return Component(str(row["kind"]), int(row["layer"]), None if head is None else int(head))
 
 
+def _region_swap_components(op: dict) -> list[Component]:
+    if op.get("region") is None:
+        return []
+    layer = int(op.get("layer") if op.get("layer") is not None else 0)
+    region = str(op["region"])
+    if region == "attn":
+        return [Component("attn", layer)]
+    if region == "mlp":
+        return [Component("mlp", layer)]
+    if region in ("layer", "full", "block"):
+        return [Component("layer", layer)]
+    raise ValueError(f"unknown region swap part: {region}")
+
+
 def _repair_batches(tokenizer, examples: dict[str, list[SkillExample]], focus: str, max_length: int, general_frac: float) -> list[dict]:
     """General text plus a small skill mix. The skill side skips perplexity rows."""
     general = [
@@ -511,15 +525,29 @@ def apply_edit(model, tokenizer, op: dict, examples: dict[str, list[SkillExample
         dtype = next(model.parameters()).dtype
         donor, _tok = load_student(donor_path, device, dtype)
         try:
-            rows = select_rows(report, focus, int(op.get("top_k") or 2), broken=False)
-            rows = [row for row in rows if row["kind"] in ("mlp", "layer", "head")]
-            detail_names = region_swap_names(model, donor, rows, float(op.get("alpha") or 1.0))
+            fixed = _region_swap_components(op)
+            if fixed:
+                from tardigrad.edit.edits import region_swap
+
+                detail_names = region_swap(model, donor, fixed, float(op.get("alpha") or 1.0))
+                component_names = [comp.name for comp in fixed]
+            else:
+                rows = select_rows(report, focus, int(op.get("top_k") or 2), broken=False)
+                rows = [row for row in rows if row["kind"] in ("mlp", "layer", "head")]
+                detail_names = region_swap_names(model, donor, rows, float(op.get("alpha") or 1.0))
+                component_names = [row["name"] for row in rows]
         finally:
             donor.to("cpu")
             del donor
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-        return {"op": name, "components": detail_names, "donor": donor_path}
+        return {
+            "op": name,
+            "components": component_names,
+            "donor": donor_path,
+            "region": op.get("region"),
+            "layer": op.get("layer"),
+        }
     if name == "targeted_ft":
         rows = select_rows(report, focus, int(op.get("top_k") or 4), broken=False)
         if not rows:
@@ -925,6 +953,69 @@ def _method_run_dir(out_dir: Path, method_name: str, budget: str, seed: int) -> 
     return out_dir / str(method_name) / budget / f"seed-{seed}"
 
 
+def _score_base_pretrained(
+    *,
+    out_dir: Path,
+    budget: str,
+    seed: int,
+    base_path: str,
+    device,
+    dtype,
+    val_examples: list,
+    baseline_scores: dict[str, list[float]],
+    max_new: int,
+    run_prompts: list[str],
+) -> None:
+    from experiments.distill.stats import mean
+
+    ref_dir = out_dir / "base_pretrained" / budget / f"seed-{seed}"
+    scores_path = ref_dir / "scores.json"
+    if scores_path.exists():
+        print(f"resume skip base_pretrained seed-{seed}", flush=True)
+        return
+    ledger = PassLedger(max_seq_length=128)
+    base_model, base_tok = load_student(base_path, device, dtype)
+    try:
+        scores = score_examples(base_model, base_tok, val_examples, ledger, max_new)
+        scores["run_on"] = run_on_rate(base_model, base_tok, run_prompts, ledger, max_new)
+    finally:
+        _move(base_model, torch.device("cpu"))
+        del base_model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    per_skill: dict = {}
+    vs_instruct: dict = {}
+    for skill, vals in scores.items():
+        if not vals:
+            continue
+        floats = [float(v) for v in vals]
+        per_skill[skill] = {"mean": mean(floats), "n": len(floats)}
+        base_vals = baseline_scores.get(skill) or []
+        if len(base_vals) == len(floats):
+            vs_instruct[skill] = {
+                "delta": mean([b - a for b, a in zip(floats, [float(x) for x in base_vals])]),
+                "n": len(floats),
+            }
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    scores_path.write_text(
+        json.dumps(
+            {
+                "model": base_path,
+                "seed": seed,
+                "per_skill": per_skill,
+                "vs_instruct": vs_instruct,
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    if "facts" in per_skill:
+        print(
+            f"base_pretrained facts n={per_skill['facts']['n']} acc={per_skill['facts']['mean']:.3f}",
+            flush=True,
+        )
+
+
 def _method_complete(run_dir: Path, *, tradeoff: bool) -> bool:
     if not (run_dir / "meta.json").exists() or not (run_dir / "eval.json").exists():
         return False
@@ -978,7 +1069,15 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
     cache = out_dir / "_edit_cache" / f"seed-{seed}"
     cache.mkdir(parents=True, exist_ok=True)
     report_path = cache / "importance.json"
-    if report_path.exists() and not edit_cfg.get("relocalize"):
+    if edit_cfg.get("skip_localize"):
+        report = {
+            "skills": {
+                skill: {"components": [], "baseline_logprob": 0.0}
+                for skill in map_examples
+            }
+        }
+        print("skip localize (fixed region edits)", flush=True)
+    elif report_path.exists() and not edit_cfg.get("relocalize"):
         report = json.loads(report_path.read_text())
     else:
         started = time.perf_counter()
@@ -1020,14 +1119,30 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
     eval_limit = int(limit or edit_cfg.get("eval_limit") or eval_cfg.get("limit") or 0)
     baseline_eval = out_dir / "baseline" / "eval.json"
     eval_seconds = 0.0
+    budget = str((config.get("budgets") or [{"name": "edit"}])[0].get("name", "edit"))
     if not skip_eval and not baseline_eval.exists():
         _move(model, torch.device("cpu"))
         eval_seconds += procedural_eval(model_path, baseline_eval, eval_cfg, data_cfg, eval_limit)
         _move(model, device)
 
+    base_cfg = dict(config.get("baselines") or {})
+    if base_cfg.get("include_base"):
+        base_path = str(base_cfg.get("base_model") or "HuggingFaceTB/SmolLM2-135M")
+        _score_base_pretrained(
+            out_dir=out_dir,
+            budget=budget,
+            seed=seed,
+            base_path=base_path,
+            device=device,
+            dtype=dtype,
+            val_examples=val_examples,
+            baseline_scores=baseline_scores,
+            max_new=max_new,
+            run_prompts=run_prompts,
+        )
+
     summaries = []
     saved_snaps: dict[str, dict] = {}
-    budget = str((config.get("budgets") or [{"name": "edit"}])[0].get("name", "edit"))
     for method in methods:
         op = dict(edit_cfg)
         op.update(method.get("edit") or {})

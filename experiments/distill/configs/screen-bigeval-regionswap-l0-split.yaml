@@ -1,0 +1,127 @@
+# Layer-0 region_swap split: attn-only, MLP-only, full block (reference).
+# Student = SmolLM2-135M-Instruct, donor = base SmolLM2-135M, alpha 1.0, no training.
+# Also scores plain base SmolLM2-135M on the same val items (include_base).
+# Same tradeoff guard and val sizes as screen-bigeval-deloop-regionswap.
+# skip_localize: fixed L0 parts; no importance map GPU cost.
+# GPU estimate (one RTX 4090): about 0.95 GPU hours (range 0.7-1.15), 2 seeds, 3 arms.
+# Do not start until stage-1 SAE/targeted reruns finish and the GPU is free.
+name: screen-bigeval-regionswap-l0-split
+free_teacher_vram: false
+stage: 1
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+model_revision: unpinned
+
+student:
+  init: base
+
+teacher:
+  base_url: ""
+  model: ""
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 8
+  shots: 1
+  lengths: [2]
+  seed: 11
+
+factors: {}
+
+methods:
+  - name: region_swap_l0_attn
+    kind: edit
+    source: answer
+    edit:
+      op: region_swap
+      donor: HuggingFaceTB/SmolLM2-135M
+      layer: 0
+      region: attn
+      alpha: 1.0
+  - name: region_swap_l0_mlp
+    kind: edit
+    source: answer
+    edit:
+      op: region_swap
+      donor: HuggingFaceTB/SmolLM2-135M
+      layer: 0
+      region: mlp
+      alpha: 1.0
+  - name: region_swap_l0_full
+    kind: edit
+    source: answer
+    edit:
+      op: region_swap
+      donor: HuggingFaceTB/SmolLM2-135M
+      layer: 0
+      region: layer
+      alpha: 1.0
+
+edit:
+  device: cuda
+  dtype: bfloat16
+  guard: tradeoff
+  skip_localize: true
+  skills: [procedural, gsm8k, ifeval, arc, general_ppl]
+  items_per_skill: 32
+  val_items: 128
+  search_items: 32
+  facts_train: 32
+  facts_val: 256
+  facts_search: 32
+  facts_budget: 0.02
+  exchange_rate: 1.0
+  ppl_tolerance: 1.0
+  control_facts_slack: 0.0
+  localize_facts: false
+  reasoning_skills: [gsm8k, arc, procedural]
+  max_length: 128
+  top_k_validate: 8
+  max_new: 24
+  min_free_mb: 6000
+  behaviors: [run_on, success, format]
+  focus_skill: procedural
+  alphas: [0.0, -0.5, -1.0, -2.0]
+
+budgets:
+  - name: matched
+    max_steps: 400
+    max_tokens: 819200
+
+seeds: [0, 1]
+
+compute:
+  train_token_cap: 819200
+  top_k: 0
+
+decontaminate:
+  ngram: 8
+  download_benchmarks: false
+
+baselines:
+  include_teacher: false
+  include_base: true
+  base_model: HuggingFaceTB/SmolLM2-135M
+
+train:
+  batch_size: 8
+  grad_accum: 1
+  lr: 1.0e-4
+  lr_scheduler: cosine
+  max_seq_length: 512
+  gradient_checkpointing: true
+
+eval:
+  split: selection
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 20
+  shots: 1
+  lengths: [2]
+  batch_size: 8
+  max_tokens: 24
+
+lm_eval:
+  enabled: false
+  tasks: [gsm8k, ifeval, arc_easy, arc_challenge]

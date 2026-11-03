@@ -147,6 +147,21 @@ def test_region_swap_replaces_or_averages_one_block():
     assert torch.allclose(student.model.layers[0].mlp.down_proj.weight, torch.ones_like(untouched))
 
 
+def test_region_swap_attn_only():
+    student = _tiny_llama()
+    donor = _tiny_llama()
+    with torch.no_grad():
+        student.model.layers[0].self_attn.q_proj.weight.zero_()
+        donor.model.layers[0].self_attn.q_proj.weight.fill_(3)
+        student.model.layers[0].mlp.down_proj.weight.zero_()
+        donor.model.layers[0].mlp.down_proj.weight.fill_(9)
+    changed = region_swap(student, donor, [Component("attn", 0)], alpha=1.0)
+    assert torch.allclose(student.model.layers[0].self_attn.q_proj.weight, torch.full_like(student.model.layers[0].self_attn.q_proj.weight, 3))
+    assert student.model.layers[0].mlp.down_proj.weight.sum() == 0
+    assert any("self_attn.q_proj" in name for name in changed)
+    assert not any(".mlp." in name for name in changed)
+
+
 def test_targeted_finetune_trains_one_mlp_and_keeps_the_count():
     torch.manual_seed(3)
     model = _tiny_llama()

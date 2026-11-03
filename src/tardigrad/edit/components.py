@@ -21,7 +21,7 @@ class Component:
     head: int | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in ("head", "mlp", "layer"):
+        if self.kind not in ("head", "mlp", "layer", "attn"):
             raise ValueError(f"unknown component kind: {self.kind}")
         if self.kind == "head" and self.head is None:
             raise ValueError("a head component needs a head index")
@@ -32,6 +32,8 @@ class Component:
             return f"L{self.layer}.H{self.head}"
         if self.kind == "mlp":
             return f"L{self.layer}.MLP"
+        if self.kind == "attn":
+            return f"L{self.layer}.ATTN"
         return f"L{self.layer}.LAYER"
 
 
