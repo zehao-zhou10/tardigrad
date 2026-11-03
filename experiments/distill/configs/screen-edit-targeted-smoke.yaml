@@ -1,0 +1,67 @@
+# Plumbing smoke for map-guided targeted training.
+# Run with experiments.distill.edit_factor, not the screen.
+# This file does not load Qwen. One MLP, one step, both controls.
+name: screen-edit-targeted-smoke
+free_teacher_vram: false
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+
+seeds: [0]
+budgets:
+  - name: smoke
+
+edit:
+  device: cuda
+  dtype: bfloat16
+  skills: [procedural, general_ppl]
+  items_per_skill: 1
+  val_items: 2
+  search_items: 0
+  max_length: 64
+  max_new: 8
+  min_free_mb: 3000
+  focus_skill: procedural
+
+methods:
+  - name: targeted_train
+    kind: edit
+    edit:
+      op: targeted_train
+      components: ["L0.MLP"]
+      max_steps: 1
+      lr: 0.01
+      general_frac: 0.5
+      mode: slices
+      split: val
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 4
+  shots: 1
+  lengths: [2]
+  seed: 11
+
+eval:
+  split: selection
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 4
+  shots: 1
+  lengths: [2]
+  batch_size: 4
+  max_tokens: 8
+  limit: 4
+
+baselines:
+  include_teacher: false
+  include_base: false
+
+compute:
+  top_k: 0
+
+lm_eval:
+  enabled: false
+
+decontaminate:
+  download_benchmarks: false

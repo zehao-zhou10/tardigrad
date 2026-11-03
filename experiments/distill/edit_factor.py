@@ -558,6 +558,10 @@ def apply_edit(model, tokenizer, op: dict, examples: dict[str, list[SkillExample
         return _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, edit_cfg, focus, max_length)
     if name == "behaviour_targets":
         return _behaviour_targets(model, tokenizer, op, examples, ledger, edit_cfg)
+    if name == "sae":
+        return _sae(model, tokenizer, op, ledger)
+    if name == "targeted_train":
+        return _targeted_train(model, tokenizer, op, examples, report, ledger, edit_cfg, focus, max_length)
     raise ValueError(f"unknown edit op: {name}")
 
 
@@ -721,6 +725,7 @@ def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, e
             min_free_mb=int(op.get("qwen_min_free_mb") or 14000),
             max_tokens=int(op.get("proposal_max_tokens") or 900),
             target_lines=_target_lines(op.get("target_cards")),
+            sae_lines=_target_lines(op.get("sae_cards")),
         )
     finally:
         if donor is not None:
@@ -728,6 +733,58 @@ def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, e
             del donor
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+
+def _sae(model, tokenizer, op, ledger) -> dict:
+    from tardigrad.edit.sae import run_sae_edit
+
+    return run_sae_edit(model, tokenizer, op, ledger)
+
+
+def _targeted_train(model, tokenizer, op, examples, report, ledger, edit_cfg, focus: str, max_length: int) -> dict:
+    from tardigrad.edit.data import assert_allowed_split
+    from tardigrad.edit.targeted import run_targeted_train, targets_from_spec
+
+    split = str(op.get("split") or "val")
+    assert_allowed_split(split)
+    rows = []
+    if not any(op.get(key) for key in ("components", "heads", "mlps", "sae_layers")):
+        rows = select_rows(report, focus, int(op.get("top_k") or 4), broken=False)
+    targets = targets_from_spec(op, rows)
+    if not targets:
+        return {"op": "targeted_train", "changed": False, "split": split, "reason": "no components"}
+    general = [
+        sft_batch(tokenizer, item, max_length)
+        for item in examples.get("general_ppl", [])
+        if item.split == "train"
+    ]
+    skill = [
+        sft_batch(tokenizer, item, max_length)
+        for item in examples.get(focus, [])
+        if item.split == "train" and item.checker != "ppl"
+    ]
+    if not skill:
+        skill = [
+            sft_batch(tokenizer, item, max_length)
+            for rows_ in examples.values()
+            for item in rows_
+            if item.split == "train" and item.checker != "ppl"
+        ]
+    detail = run_targeted_train(
+        model,
+        targets,
+        skill,
+        general,
+        ledger,
+        steps=int(op.get("max_steps") or 8),
+        lr=float(op.get("lr") or 1e-4),
+        general_frac=float(op.get("general_frac") if op.get("general_frac") is not None else 0.5),
+        seed=int(op.get("seed") or 0),
+        mode=str(op.get("mode") or "slices"),
+        split=split,
+    )
+    detail["guard_mode"] = str(op.get("guard") or "regression")
+    return detail
 
 
 def _target_lines(path: str | None) -> list[str]:
@@ -970,6 +1027,8 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             op["card_dir"] = str(run_dir / "cards")
         if op.get("op") == "behaviour_targets":
             op["target_dir"] = str(run_dir / "targets")
+        if op.get("op") == "sae":
+            op["card_dir"] = str(run_dir / "sae")
         started = time.perf_counter()
         detail = apply_edit(model, tokenizer, op, examples, report, directions, ledger, edit_cfg)
         if parameter_count(model) != base_count or list(model.state_dict()) != base_keys:
