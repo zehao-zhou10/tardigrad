@@ -8,6 +8,7 @@
 #   scripts/run_edit_job.sh test
 #   scripts/run_edit_job.sh smoke
 #   scripts/run_edit_job.sh smoke experiments/distill/configs/screen-edit-heal-smoke.yaml
+#   scripts/run_edit_job.sh run experiments/distill/configs/screen-bigeval-deloop-regionswap.yaml
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -73,7 +74,7 @@ docker run --rm \
 
 GPU_ARGS=()
 ENV_ARGS=(-e CUDA_VISIBLE_DEVICES= -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e HF_DATASETS_OFFLINE=1)
-if [ "$MODE" = "smoke" ]; then
+if [ "$MODE" = "smoke" ] || [ "$MODE" = "run" ]; then
   GPU_ARGS=(--gpus all --ipc=host --shm-size=16g)
   ENV_ARGS=(-e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e HF_DATASETS_OFFLINE=1)
 fi
@@ -83,8 +84,11 @@ if [ "$MODE" = "test" ]; then
 elif [ "$MODE" = "smoke" ]; then
   CONFIG="${2:-experiments/distill/configs/screen-edit-smoke.yaml}"
   CMD=(python -u -m experiments.distill.edit_factor --config "$CONFIG")
+elif [ "$MODE" = "run" ]; then
+  CONFIG="${2:?usage: scripts/run_edit_job.sh run <config>}"
+  CMD=(python -u -m experiments.distill.edit_factor --config "$CONFIG")
 else
-  echo "usage: scripts/run_edit_job.sh test|smoke [config]" >&2
+  echo "usage: scripts/run_edit_job.sh test|smoke|run [config]" >&2
   exit 2
 fi
 

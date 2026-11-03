@@ -1,0 +1,85 @@
+# Plumbing smoke for screen-bigeval-deloop-regionswap.yaml (same two methods and guard).
+name: screen-bigeval-deloop-regionswap-smoke
+free_teacher_vram: false
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M-Instruct
+
+seeds: [0]
+budgets:
+  - name: smoke
+
+edit:
+  device: cuda
+  dtype: bfloat16
+  guard: tradeoff
+  skills: [procedural, gsm8k, general_ppl]
+  items_per_skill: 2
+  val_items: 4
+  search_items: 2
+  facts_train: 2
+  facts_val: 8
+  facts_search: 2
+  facts_budget: 0.02
+  exchange_rate: 1.0
+  ppl_tolerance: 1.0
+  control_facts_slack: 0.0
+  localize_facts: false
+  reasoning_skills: [gsm8k, procedural]
+  max_length: 128
+  top_k_validate: 4
+  max_new: 8
+  min_free_mb: 3072
+  behaviors: [run_on]
+  focus_skill: procedural
+  eval_limit: 4
+  n_boot: 200
+
+methods:
+  - name: deloop_ablation
+    kind: edit
+    edit:
+      op: direction_ablation
+      behavior: run_on
+      max_layers: 2
+      writers: [mlp]
+  - name: region_swap
+    kind: edit
+    edit:
+      op: region_swap
+      donor: HuggingFaceTB/SmolLM2-135M
+      focus_skill: procedural
+      top_k: 2
+      alpha: 1.0
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 2
+  shots: 1
+  lengths: [2]
+  seed: 11
+
+eval:
+  split: selection
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 2
+  shots: 1
+  lengths: [2]
+  batch_size: 1
+  max_tokens: 8
+  limit: 4
+
+baselines:
+  include_teacher: false
+  include_base: false
+
+compute:
+  top_k: 0
+
+lm_eval:
+  enabled: false
+
+decontaminate:
+  ngram: 8
+  download_benchmarks: false
