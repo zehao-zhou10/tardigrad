@@ -170,6 +170,17 @@ mark_sae_smoke_done_if_present() {
   fi
 }
 
+seed_importance_cache() {
+  local run_root="$1"
+  local cache_src="experiments/distill/runs/screen-stage1-edit-tradeoff-2seed/_edit_cache/seed-0/importance.json"
+  if [ ! -f "$cache_src" ]; then
+    return 0
+  fi
+  mkdir -p "${run_root}/_edit_cache/seed-0"
+  cp -f "$cache_src" "${run_root}/_edit_cache/seed-0/importance.json"
+  log "seeded importance map from tradeoff seed-0 into ${run_root}"
+}
+
 mark_targeted_smoke_done_if_present() {
   if [ -f "experiments/distill/runs/screen-stage1-targeted-smoke/targeted_train/smoke/seed-0/eval.json" ]; then
     echo 0 >"$TGT_SMOKE_EXIT"
@@ -202,6 +213,7 @@ fi
 
 mark_targeted_smoke_done_if_present
 if [ ! -f "$TGT_SMOKE_EXIT" ] || [ "$(cat "$TGT_SMOKE_EXIT")" != "0" ]; then
+  seed_importance_cache "experiments/distill/runs/screen-stage1-targeted-smoke"
   run_screen experiments/distill/configs/screen-stage1-targeted-smoke.yaml \
     "${TGT_RUN}/smoke.log" "$TGT_SMOKE_EXIT" \
     "experiments/distill/runs/screen-stage1-targeted-smoke"
