@@ -30,15 +30,6 @@ log() {
   echo "$(TZ=America/Toronto date '+%Y-%m-%d %H:%M:%S %Z') $*"
 }
 
-write_status() {
-  python3 - "$STATUS" "$1" <<'PY'
-import json, sys
-path, payload = sys.argv[1], sys.argv[2]
-from pathlib import Path
-Path(path).write_text(payload)
-PY
-}
-
 TARGETS_CONFIG="experiments/distill/configs/screen-stage1-targets.yaml"
 EDIT_CONFIG="experiments/distill/configs/screen-stage1-edit-tradeoff-2seed.yaml"
 TARGETS_RUN="experiments/distill/runs/screen-stage1-targets"
