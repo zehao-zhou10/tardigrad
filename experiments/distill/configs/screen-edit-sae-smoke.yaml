@@ -23,6 +23,7 @@ edit:
   max_new: 8
   min_free_mb: 3000
   focus_skill: procedural
+  skip_localize: true
 
 methods:
   - name: sae

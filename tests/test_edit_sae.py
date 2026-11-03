@@ -616,4 +616,5 @@ def test_cost_estimates_match_the_stage_configs():
         smoke = Path("experiments/distill/configs") / name
         text = smoke.read_text()
         assert "free_teacher_vram: false" in text
+        assert "skip_localize: true" in text
         assert "\nstage:" not in text

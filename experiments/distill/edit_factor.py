@@ -963,7 +963,11 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
     cache = out_dir / "_edit_cache" / f"seed-{seed}"
     cache.mkdir(parents=True, exist_ok=True)
     report_path = cache / "importance.json"
-    if report_path.exists() and not edit_cfg.get("relocalize"):
+    if edit_cfg.get("skip_localize"):
+        report = {"skills": {}, "skipped_localize": True}
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+        print("skip localize (edit.skip_localize)", flush=True)
+    elif report_path.exists() and not edit_cfg.get("relocalize"):
         report = json.loads(report_path.read_text())
     else:
         started = time.perf_counter()
