@@ -51,13 +51,13 @@ def _device_dtype(cfg: dict) -> tuple[torch.device, torch.dtype]:
     return device, torch.bfloat16
 
 
-def wait_for_gpu(min_free_mb: int = 4500) -> None:
+def wait_for_gpu(min_free_mb: int = 4500, *, max_waits: int = 240) -> None:
     """Wait while another job leaves too little free memory. Do not stop it."""
     import subprocess
 
     if not torch.cuda.is_available():
         return
-    for _ in range(120):
+    for _ in range(max_waits):
         try:
             used = subprocess.check_output(
                 ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
@@ -921,6 +921,28 @@ def _load_packs(path: Path) -> dict:
     return packs
 
 
+def _method_run_dir(out_dir: Path, method_name: str, budget: str, seed: int) -> Path:
+    return out_dir / str(method_name) / budget / f"seed-{seed}"
+
+
+def _method_complete(run_dir: Path, *, tradeoff: bool) -> bool:
+    if not (run_dir / "meta.json").exists() or not (run_dir / "eval.json").exists():
+        return False
+    if tradeoff and not (run_dir / "tradeoff.json").exists():
+        return False
+    return True
+
+
+def seed_complete(out_dir: Path, seed: int, methods: list[dict], budget: str, edit_cfg: dict) -> bool:
+    for method in methods:
+        op = dict(edit_cfg)
+        op.update(method.get("edit") or {})
+        run_dir = _method_run_dir(out_dir, str(method["name"]), budget, seed)
+        if not _method_complete(run_dir, tradeoff=guard_mode(op) == "tradeoff"):
+            return False
+    return bool(methods)
+
+
 def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool, limit: int, only: set[str] | None) -> dict:
     edit_cfg = dict(config.get("edit") or {})
     methods = [dict(method) for method in config.get("methods") or [] if str(method.get("kind", "edit")) == "edit"]
@@ -1027,8 +1049,12 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
                 directions = _fit_directions(model, tokenizer, examples, edit_cfg, ledger)
                 _save_packs(directions, pack_path)
                 (cache / "directions.json").write_text(json.dumps(_plain_directions(directions), indent=2) + "\n")
+        run_dir = _method_run_dir(out_dir, str(method["name"]), budget, seed)
+        if _method_complete(run_dir, tradeoff=guard_mode(op) == "tradeoff"):
+            print(f"resume skip {method['name']} seed-{seed} (outputs present)", flush=True)
+            summaries.append(json.loads((run_dir / "meta.json").read_text()))
+            continue
         print(f"edit {method['name']} op={op.get('op')}", flush=True)
-        run_dir = out_dir / str(method["name"]) / budget / f"seed-{seed}"
         if op.get("op") == "edit_proposer":
             op["card_dir"] = str(run_dir / "cards")
         if op.get("op") == "behaviour_targets":
@@ -1149,6 +1175,7 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
 
         summary["facts"] = dict(getattr(load_facts, "stats", {}))
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out_dir / f".seed-{seed}-complete").write_text("ok\n")
     return summary
 
 
@@ -1261,10 +1288,19 @@ def main(argv: list[str] | None = None) -> None:
     out_dir = args.out_dir or Path("experiments/distill/runs") / str(config.get("name") or args.config.stem)
     only = {part.strip() for part in args.only.split(",") if part.strip()} if args.only else None
     seeds = list(config.get("seeds") or [0])
+    edit_cfg = dict(config.get("edit") or {})
+    methods = [dict(method) for method in config.get("methods") or [] if str(method.get("kind", "edit")) == "edit"]
+    if only:
+        methods = [method for method in methods if method["name"] in only]
+    budget = str((config.get("budgets") or [{"name": "edit"}])[0].get("name", "edit"))
     summary = {}
     for seed in seeds:
+        seed = int(seed)
+        if not args.dry_run and seed_complete(out_dir, seed, methods, budget, edit_cfg):
+            print(f"resume skip seed-{seed} (all methods complete)", flush=True)
+            continue
         one = dict(config)
-        one["seeds"] = [int(seed)]
+        one["seeds"] = [seed]
         summary = execute_seed(one, out_dir, dry_run=args.dry_run, skip_eval=args.skip_eval, limit=args.limit, only=only)
     print(json.dumps({key: summary[key] for key in summary if key != "highlights"}, indent=2, default=str))
 

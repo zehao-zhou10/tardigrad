@@ -72,6 +72,32 @@ docker run --rm \
     fi
   '
 
+wait_host_gpu() {
+  local min_free="${1:-6000}"
+  local max_waits="${2:-240}"
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    return 0
+  fi
+  local wait=0
+  while [ "$wait" -lt "$max_waits" ]; do
+    local used total free
+    used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')"
+    total="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')"
+    if [ -z "$used" ] || [ -z "$total" ]; then
+      return 0
+    fi
+    free=$((total - used))
+    echo "host gpu free ${free} MB (need ${min_free})" >&2
+    if [ "$free" -ge "$min_free" ]; then
+      return 0
+    fi
+    sleep 30
+    wait=$((wait + 1))
+  done
+  echo "host gpu still below ${min_free} MB free after waiting" >&2
+  return 1
+}
+
 GPU_ARGS=()
 ENV_ARGS=(-e CUDA_VISIBLE_DEVICES= -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e HF_DATASETS_OFFLINE=1)
 if [ "$MODE" = "smoke" ] || [ "$MODE" = "run" ]; then
@@ -86,18 +112,38 @@ elif [ "$MODE" = "smoke" ]; then
   CMD=(python -u -m experiments.distill.edit_factor --config "$CONFIG")
 elif [ "$MODE" = "run" ]; then
   CONFIG="${2:?usage: scripts/run_edit_job.sh run <config>}"
+  wait_host_gpu "${TARDIGRAD_EDIT_MIN_FREE_MB:-6000}"
   CMD=(python -u -m experiments.distill.edit_factor --config "$CONFIG")
 else
   echo "usage: scripts/run_edit_job.sh test|smoke|run [config]" >&2
   exit 2
 fi
 
-docker run --rm --name "$NAME" \
-  "${GPU_ARGS[@]}" \
-  -v "$PWD":/work \
-  -v "${CACHE_VOL}:/cache" \
-  -w /work \
-  -e HF_HOME=/cache/huggingface \
-  -e PYTHONUNBUFFERED=1 \
-  "${ENV_ARGS[@]}" \
-  "$IMAGE" "${CMD[@]}"
+LOG_FILE="${TARDIGRAD_EDIT_LOG:-}"
+EXIT_FILE="${TARDIGRAD_EDIT_EXIT_FILE:-}"
+
+run_container() {
+  docker run --rm --name "$NAME" \
+    "${GPU_ARGS[@]}" \
+    -v "$PWD":/work \
+    -v "${CACHE_VOL}:/cache" \
+    -w /work \
+    -e HF_HOME=/cache/huggingface \
+    -e PYTHONUNBUFFERED=1 \
+    "${ENV_ARGS[@]}" \
+    "$IMAGE" "${CMD[@]}"
+}
+
+if [ -n "$LOG_FILE" ]; then
+  set -o pipefail
+  run_container 2>&1 | tee "$LOG_FILE"
+  rc=${PIPESTATUS[0]}
+else
+  run_container
+  rc=$?
+fi
+
+if [ -n "$EXIT_FILE" ]; then
+  echo "$rc" >"$EXIT_FILE"
+fi
+exit "$rc"
