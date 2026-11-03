@@ -14,6 +14,7 @@ from torch import Tensor, nn
 from tardigrad.edit.accounting import PassLedger
 from tardigrad.edit.components import HookSession, decoder_layers
 from tardigrad.edit.localize import sequence_score
+from tardigrad.edit.prompts import render_generation_prompt
 
 
 def _contrast(positive: list[Tensor], negative: list[Tensor]) -> tuple[Tensor, float, float]:
@@ -173,9 +174,11 @@ def generate_text(
     *,
     max_new: int,
     ledger: PassLedger,
+    use_chat_template: bool = False,
 ) -> str:
     device = next(model.parameters()).device
-    encoded = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
+    rendered = render_generation_prompt(tokenizer, prompt, use_chat=use_chat_template)
+    encoded = tokenizer(rendered, return_tensors="pt", truncation=True, max_length=512)
     encoded = {key: value.to(device) for key, value in encoded.items()}
     previous = getattr(model.config, "use_cache", None)
     model.config.use_cache = True
@@ -195,7 +198,7 @@ def generate_text(
     width = int(encoded["input_ids"].shape[1])
     new_tokens = output[0, width:]
     ledger.note_forward(int(encoded["input_ids"].numel() + new_tokens.numel()), passes=1 + int(new_tokens.numel()))
-    return tokenizer.decode(new_tokens, skip_special_tokens=True)
+    return tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
 
 
 def runs_past_answer(completion: str) -> bool:

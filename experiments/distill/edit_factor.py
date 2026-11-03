@@ -21,6 +21,7 @@ from tardigrad.edit.beam import run_edit_beam, top_candidates
 from tardigrad.edit.components import Component, iter_components, model_dims, parameter_count, restore_state, snapshot_state
 from tardigrad.edit.data import SkillExample, load_skill, load_skills, passes_ifeval
 from tardigrad.edit.heal import average_means, credit_edit, excluded_layers, macro_score, mix_batches, run_ablate_and_heal
+from tardigrad.edit.prompts import use_chat_template
 from tardigrad.edit.directions import (
     choose_alpha,
     fit_behaviors,
@@ -206,11 +207,20 @@ def _repair_batches(tokenizer, examples: dict[str, list[SkillExample]], focus: s
     return batches
 
 
-def _score_split(model, tokenizer, examples: dict[str, list[SkillExample]], split: str, ledger: PassLedger, max_new: int) -> dict[str, list[float]]:
+def _score_split(
+    model,
+    tokenizer,
+    examples: dict[str, list[SkillExample]],
+    split: str,
+    ledger: PassLedger,
+    max_new: int,
+    *,
+    use_chat: bool = False,
+) -> dict[str, list[float]]:
     rows = [item for skill_rows in examples.values() for item in skill_rows if item.split == split]
-    scores = score_examples(model, tokenizer, rows, ledger, max_new)
+    scores = score_examples(model, tokenizer, rows, ledger, max_new, use_chat_template=use_chat)
     prompts = [item.prompt for item in examples.get("procedural", []) if item.split == split]
-    scores["run_on"] = run_on_rate(model, tokenizer, prompts, ledger, max_new)
+    scores["run_on"] = run_on_rate(model, tokenizer, prompts, ledger, max_new, use_chat_template=use_chat)
     return scores
 
 
@@ -266,7 +276,7 @@ def _map_examples(examples: dict[str, list[SkillExample]], edit_cfg: dict) -> di
     return {skill: rows for skill, rows in examples.items() if skill != "facts"}
 
 
-def _score_tradeoff(model, tokenizer, examples, baseline_scores, edited_scores, higher, before_edit, op, ledger, max_new, seed) -> dict:
+def _score_tradeoff(model, tokenizer, examples, baseline_scores, edited_scores, higher, before_edit, op, ledger, max_new, seed, *, use_chat: bool = False) -> dict:
     from tardigrad.edit.components import restore_state, snapshot_state
     from tardigrad.edit.tradeoff import apply_matched_random_edit
 
@@ -282,9 +292,12 @@ def _score_tradeoff(model, tokenizer, examples, baseline_scores, edited_scores, 
             [item for rows in examples.values() for item in rows if item.split == "val"],
             ledger,
             max_new,
+            use_chat_template=use_chat,
         )
         prompts = [item.prompt for item in examples.get("procedural", []) if item.split == "val"]
-        control_scores["run_on"] = run_on_rate(model, tokenizer, prompts, ledger, max_new)
+        control_scores["run_on"] = run_on_rate(
+            model, tokenizer, prompts, ledger, max_new, use_chat_template=use_chat
+        )
     finally:
         restore_state(model, edited_state)
         model.train(training)
@@ -319,7 +332,15 @@ def select_rows(report: dict, skill: str, count: int, *, broken: bool) -> list[d
     return rows[:count]
 
 
-def score_examples(model, tokenizer, examples: list[SkillExample], ledger: PassLedger, max_new: int) -> dict[str, list[float]]:
+def score_examples(
+    model,
+    tokenizer,
+    examples: list[SkillExample],
+    ledger: PassLedger,
+    max_new: int,
+    *,
+    use_chat_template: bool = False,
+) -> dict[str, list[float]]:
     """Per-skill scores. Perplexity is lower-better. Other skills are accuracy."""
     from tardigrad.eval import number_match, score
 
@@ -334,7 +355,14 @@ def score_examples(model, tokenizer, examples: list[SkillExample], ledger: PassL
 
             value = score_facts_item(model, tokenizer, example, ledger)
         else:
-            text = generate_text(model, tokenizer, example.prompt, max_new=max_new, ledger=ledger)
+            text = generate_text(
+                model,
+                tokenizer,
+                example.prompt,
+                max_new=max_new,
+                ledger=ledger,
+                use_chat_template=use_chat_template,
+            )
             if example.checker == "procedural":
                 value = float(bool(score(text, (example.answer,), example.match)))
             elif example.checker == "number":
@@ -349,10 +377,25 @@ def score_examples(model, tokenizer, examples: list[SkillExample], ledger: PassL
     return grouped
 
 
-def run_on_rate(model, tokenizer, prompts: list[str], ledger: PassLedger, max_new: int) -> list[float]:
+def run_on_rate(
+    model,
+    tokenizer,
+    prompts: list[str],
+    ledger: PassLedger,
+    max_new: int,
+    *,
+    use_chat_template: bool = False,
+) -> list[float]:
     rates = []
     for prompt in prompts:
-        text = generate_text(model, tokenizer, prompt, max_new=max_new, ledger=ledger)
+        text = generate_text(
+            model,
+            tokenizer,
+            prompt,
+            max_new=max_new,
+            ledger=ledger,
+            use_chat_template=use_chat_template,
+        )
         rates.append(1.0 if runs_past_answer(text) else 0.0)
     return rates
 
@@ -581,10 +624,11 @@ def _ablate_and_heal(model, tokenizer, op: dict, examples, report, directions, l
     general_frac = 0.5 if op.get("repair_general_frac") is None else float(op.get("repair_general_frac"))
     batches = _repair_batches(tokenizer, examples, focus, max_length, general_frac)
     max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    render_chat = use_chat_template(edit_cfg)
     chosen = op.get("repair_layers")
 
     def score_fn():
-        return _score_split(model, tokenizer, examples, "val", ledger, max_new)
+        return _score_split(model, tokenizer, examples, "val", ledger, max_new, use_chat=render_chat)
 
     means = None
     pack = None
@@ -647,13 +691,17 @@ def _edit_beam(model, tokenizer, op: dict, examples, report, ledger, edit_cfg, f
     general_frac = 0.5 if op.get("repair_general_frac") is None else float(op.get("repair_general_frac"))
     batches = _repair_batches(tokenizer, examples, focus, max_length, general_frac)
     max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    render_chat = use_chat_template(edit_cfg)
     higher = _higher_flags(examples)
 
     def score_search() -> float:
-        return macro_score(_score_split(model, tokenizer, examples, "search", ledger, max_new), higher)
+        return macro_score(
+            _score_split(model, tokenizer, examples, "search", ledger, max_new, use_chat=render_chat),
+            higher,
+        )
 
     def score_heldout() -> dict:
-        return _score_split(model, tokenizer, examples, "val", ledger, max_new)
+        return _score_split(model, tokenizer, examples, "val", ledger, max_new, use_chat=render_chat)
 
     return run_edit_beam(
         model,
@@ -683,6 +731,7 @@ def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, e
     general_frac = 0.5 if op.get("repair_general_frac") is None else float(op.get("repair_general_frac"))
     batches = _repair_batches(tokenizer, examples, focus, max_length, general_frac)
     max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    render_chat = use_chat_template(edit_cfg)
     higher = _higher_flags(examples)
     train_items = [item for item in examples.get(focus, []) if item.split == "train"]
     card_items = [tokenize_example(tokenizer, item, max_length) for item in train_items[: int(op.get("interaction_items") or 4)]]
@@ -698,7 +747,7 @@ def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, e
         donor, _donor_tok = load_student(donor_path, torch.device("cpu"), torch.float32)
 
     def score_split(split: str) -> dict:
-        return _score_split(model, tokenizer, examples, split, ledger, max_new)
+        return _score_split(model, tokenizer, examples, split, ledger, max_new, use_chat=render_chat)
 
     try:
         return run_proposer(
@@ -778,9 +827,10 @@ def _targeted_train(model, tokenizer, op, examples, report, ledger, edit_cfg, fo
             if item.split == "train" and item.checker != "ppl"
         ]
     max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    render_chat = use_chat_template(edit_cfg)
 
     def score_fn():
-        return _score_split(model, tokenizer, examples, split, ledger, max_new)
+        return _score_split(model, tokenizer, examples, split, ledger, max_new, use_chat=render_chat)
 
     detail = run_targeted_train(
         model,
@@ -814,13 +864,14 @@ def _behaviour_targets(model, tokenizer, op, examples, ledger, edit_cfg) -> dict
     from tardigrad.edit.targets import run_behaviour_targets
 
     max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    render_chat = use_chat_template(edit_cfg)
     max_length = int(edit_cfg.get("max_length") or 128)
     higher = _higher_flags(examples)
     alphas = [float(value) for value in (op.get("dial_alphas") or [-1.0, -0.5, 0.0, 0.5, 1.0])]
     kinds = tuple(op.get("patch_kinds") or ["mlp", "head"])
 
     def score_fn():
-        return _score_split(model, tokenizer, examples, "val", ledger, max_new)
+        return _score_split(model, tokenizer, examples, "val", ledger, max_new, use_chat=render_chat)
 
     return run_behaviour_targets(
         model,
@@ -986,10 +1037,15 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
     val_examples = [item for rows in examples.values() for item in rows if item.split == "val"]
     score_ledger = PassLedger(max_seq_length=max_length)
     max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    render_chat = use_chat_template(edit_cfg)
     print("scoring baseline skills", flush=True)
-    baseline_scores = score_examples(model, tokenizer, val_examples, score_ledger, max_new)
+    baseline_scores = score_examples(
+        model, tokenizer, val_examples, score_ledger, max_new, use_chat_template=render_chat
+    )
     run_prompts = [item.prompt for item in examples.get("procedural", []) if item.split == "val"]
-    baseline_scores["run_on"] = run_on_rate(model, tokenizer, run_prompts, score_ledger, max_new)
+    baseline_scores["run_on"] = run_on_rate(
+        model, tokenizer, run_prompts, score_ledger, max_new, use_chat_template=render_chat
+    )
     if "facts" in baseline_scores:
         fact_vals = baseline_scores["facts"]
         fact_acc = sum(fact_vals) / len(fact_vals) if fact_vals else 0.0
@@ -1054,8 +1110,12 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
         if isinstance(detail, dict) and detail.get("edited_scores"):
             edited_scores = detail["edited_scores"]
         else:
-            edited_scores = score_examples(model, tokenizer, val_examples, ledger, max_new)
-            edited_scores["run_on"] = run_on_rate(model, tokenizer, run_prompts, ledger, max_new)
+            edited_scores = score_examples(
+                model, tokenizer, val_examples, ledger, max_new, use_chat_template=render_chat
+            )
+            edited_scores["run_on"] = run_on_rate(
+                model, tokenizer, run_prompts, ledger, max_new, use_chat_template=render_chat
+            )
         guard = regression_guard(baseline_scores, edited_scores, higher)
         advance = bool(guard["advance"])
         raw_guard = None
@@ -1080,6 +1140,7 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
                 ledger,
                 max_new,
                 seed,
+                use_chat=render_chat,
             )
             advance = bool(tradeoff["advance"])
         wall = time.perf_counter() - started
