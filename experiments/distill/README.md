@@ -218,9 +218,15 @@ little room for a frozen 1.7B teacher. A 400-step LoRA step at batch 8
 is about 2.6x shorter than batch 2 with gradient accumulation 2, and it
 sees twice the tokens. `screen-real` is about 3 GPU hours (range 2-4).
 This stage-1 file is about 8.5 GPU hours (range 6-12). The edit screen
-is 3.89 GPU hours (range 2.33-6.22). Combined stage 1 is 12.4 GPU hours
-(range 8-18). Stage 2 is about 3.5 (range 2.5-5), stage 3 about 2
-(range 1-3), and the recovery check about 2 (range 1.5-3).
+is 6.47 GPU hours (range 3.88-10.35). The proposer adds 1.51 GPU hours
+(range 0.91-2.42). Behaviour targets add 0.55 GPU hours (range 0.33-0.88).
+Those three plans total 8.53 GPU hours (range 5.12-13.65). The trade-off
+guard replaces the edit screen with 6.81 GPU hours (range 4.09-10.90).
+That set totals 8.87 GPU hours (range 5.33-14.20). Combined stage 1 is
+17.03 GPU hours (range 11.12-25.65). With the trade-off guard, combined
+stage 1 is 17.37 GPU hours (range 11.33-26.20). Stage 2 is about 3.5
+(range 2.5-5), stage 3 about 2 (range 1-3), and the recovery check about
+2 (range 1.5-3).
 Launch the two stage-1 screens in order. Do not merge them. Their base
 models differ.
 

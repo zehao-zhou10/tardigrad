@@ -4,7 +4,8 @@
 # pairs. Directions use 192 fit pairs. The dial uses 64 pairs, five alphas,
 # and a same-norm random direction. Patching covers every head and MLP on
 # 4 pairs. Qwen stays unloaded. This plan is separate from the 6.47 hour
-# edit screen and the 1.51 hour proposer.
+# edit screen and the 1.51 hour proposer. With those two plans, the edit
+# plans total 8.53 GPU hours (range 5.12-13.65).
 # Passed dials are written as cards. A proposer reads them when
 # edit.target_cards points at that file.
 # The guard bakes (I - alpha d d^T) W into o_proj and down_proj.

@@ -1,6 +1,8 @@
 # Stage 1 edit screen with the opt-in trade-off guard. Not launched.
 # Estimate: 6.81 GPU hours (range 4.09-10.90) on one RTX 4090.
 # The base edit screen is 6.47 GPU hours. Trade-off mode adds 0.34 GPU hour.
+# With the proposer (1.51) and behaviour targets (0.55), this set totals
+# 8.87 GPU hours (range 5.33-14.20).
 # Facts are a closed-book recall set. They are scored by choice log-prob
 # and are not localized. Validation uses 256 items. Each choice is one forward.
 # Each of the eight weight edits also scores one random edit of the same size.

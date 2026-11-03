@@ -6,6 +6,8 @@
 # Qwen load/generate/unload cycles at 188s + 40s + 2s. Load and unload
 # come from the smoke. Generate stays at 40s.
 # The 6.47 hour edit screen is a separate plan and is not part of this total.
+# With that screen and the 0.55 hour targets, the edit plans total
+# 8.53 GPU hours (range 5.12-13.65).
 # Qwen is loaded only to propose, then unloaded before scoring.
 # free_teacher_vram stays false so the screen wrapper does not load Qwen.
 name: screen-stage1-proposer

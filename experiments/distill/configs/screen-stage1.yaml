@@ -7,9 +7,14 @@
 # and the 1.7B hidden-state run dominate. Short traces, long traces,
 # multi-teacher, and Magpie add about 3 GPU hours. Self-distillation
 # adds about 0.15 GPU hours. Answer checks add about 0.3 GPU hours.
-# The teacher-free edit screen is a second launch. Its base model is
-# SmolLM2-135M-Instruct. That screen is 3.89 GPU hours (range 2.33-6.22).
-# Combined stage 1 is 12.4 GPU hours (range 8-18).
+# The teacher-free edit plans are separate launches. The base model is
+# SmolLM2-135M-Instruct. The edit screen is 6.47 GPU hours (range 3.88-10.35).
+# The proposer adds 1.51 GPU hours (range 0.91-2.42). Behaviour targets
+# add 0.55 GPU hours (range 0.33-0.88). Those three plans total 8.53 GPU
+# hours (range 5.12-13.65). The trade-off guard replaces the edit screen
+# with 6.81 GPU hours (range 4.09-10.90). That set totals 8.87 GPU hours
+# (range 5.33-14.20). Combined stage 1 is 17.03 GPU hours (range 11.12-25.65).
+# With the trade-off guard, combined stage 1 is 17.37 GPU hours (range 11.33-26.20).
 # Launch this file, then the edit file. Do not launch them from here.
 #   scripts/run_distill.sh python -u -m experiments.distill.screen --config experiments/distill/configs/screen-stage1.yaml
 #   scripts/run_distill.sh python -u -m experiments.distill.screen --config experiments/distill/configs/screen-stage1-edit.yaml

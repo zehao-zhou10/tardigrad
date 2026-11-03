@@ -5,6 +5,8 @@
 # control) and a depth-3 beam (N=8, B=3) with a matched random control.
 # It assumes 20 ms per forward, three seeds, and the same six maps,
 # full SFT, short fine-tunes, and steering sweeps as the 3.89 plan.
+# With the proposer (1.51) and behaviour targets (0.55), these edit
+# plans total 8.53 GPU hours (range 5.12-13.65).
 # A 2-item smoke measured 19.0 ms per forward (9950 forwards, 189 s).
 # Qwen stays unloaded. free_teacher_vram is false. This screen does not
 # call the teacher, the official test harness, or a test split.
