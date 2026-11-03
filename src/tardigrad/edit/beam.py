@@ -25,8 +25,20 @@ def chain_eval_count(n_candidates: int, beam: int, depth: int) -> int:
     return total
 
 
-def top_candidates(report: dict, skill: str, count: int, kinds: tuple[str, ...]) -> list[Component]:
-    rows = [row for row in report["skills"][skill]["components"] if row["kind"] in kinds]
+def top_candidates(
+    report: dict,
+    skill: str,
+    count: int,
+    kinds: tuple[str, ...],
+    *,
+    exclude_layers: tuple[int, ...] = (),
+) -> list[Component]:
+    blocked = {int(layer) for layer in exclude_layers}
+    rows = [
+        row
+        for row in report["skills"][skill]["components"]
+        if row["kind"] in kinds and int(row["layer"]) not in blocked
+    ]
     rows.sort(key=lambda row: float(row["zero_effect"]), reverse=True)
     chosen = []
     for row in rows[: max(0, int(count))]:

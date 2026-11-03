@@ -19,7 +19,7 @@ from tardigrad.edit.accounting import PassLedger
 from tardigrad.edit.beam import run_edit_beam, top_candidates
 from tardigrad.edit.components import Component, iter_components, model_dims, parameter_count, restore_state, snapshot_state
 from tardigrad.edit.data import SkillExample, load_skill, load_skills, passes_ifeval
-from tardigrad.edit.heal import average_means, credit_edit, macro_score, mix_batches, run_ablate_and_heal
+from tardigrad.edit.heal import average_means, credit_edit, excluded_layers, macro_score, mix_batches, run_ablate_and_heal
 from tardigrad.edit.directions import (
     choose_alpha,
     fit_behaviors,
@@ -568,7 +568,13 @@ def apply_edit(model, tokenizer, op: dict, examples: dict[str, list[SkillExample
 def _ablate_and_heal(model, tokenizer, op: dict, examples, report, directions, ledger, edit_cfg, focus: str, max_length: int) -> dict:
     mode = str(op.get("cut") or "zero")
     kinds = tuple(op.get("candidate_kinds") or ["mlp", "head"])
-    components = top_candidates(report, focus, int(op.get("top_k") or 1), kinds)
+    components = top_candidates(
+        report,
+        focus,
+        int(op.get("top_k") or 1),
+        kinds,
+        exclude_layers=excluded_layers(op),
+    )
     if not components:
         return {"op": "ablate_and_heal", "changed": False, "mode": mode}
     general_frac = 0.5 if op.get("repair_general_frac") is None else float(op.get("repair_general_frac"))

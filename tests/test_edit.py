@@ -399,6 +399,32 @@ def test_repair_layers_follow_the_cut_and_do_not_wrap():
     assert mix_batches(general, [], 0.5) == general
 
 
+def test_heal_candidates_skip_layer_zero_by_default():
+    """L0.MLP and the L0 heads are the default exclusion. An empty list keeps them."""
+    from tardigrad.edit.beam import top_candidates
+    from tardigrad.edit.heal import excluded_layers
+
+    report = {
+        "skills": {
+            "procedural": {
+                "components": [
+                    {"name": "L0.MLP", "kind": "mlp", "layer": 0, "head": None, "zero_effect": 9.0},
+                    {"name": "L0.H0", "kind": "head", "layer": 0, "head": 0, "zero_effect": 8.0},
+                    {"name": "L1.MLP", "kind": "mlp", "layer": 1, "head": None, "zero_effect": 3.0},
+                    {"name": "L2.H1", "kind": "head", "layer": 2, "head": 1, "zero_effect": 2.0},
+                ]
+            }
+        }
+    }
+    assert excluded_layers({}) == (0,)
+    assert excluded_layers({"exclude_layers": []}) == ()
+    assert excluded_layers({"exclude_layers": [0, 1]}) == (0, 1)
+    skipped = top_candidates(report, "procedural", 2, ("mlp", "head"), exclude_layers=excluded_layers({}))
+    assert [comp.name for comp in skipped] == ["L1.MLP", "L2.H1"]
+    kept = top_candidates(report, "procedural", 2, ("mlp", "head"), exclude_layers=excluded_layers({"exclude_layers": []}))
+    assert [comp.name for comp in kept] == ["L0.MLP", "L0.H0"]
+
+
 def test_credit_requires_the_guard_and_a_win_over_the_control():
     from tardigrad.edit.heal import credit_edit
 

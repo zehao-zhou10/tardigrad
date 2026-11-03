@@ -18,6 +18,18 @@ from tardigrad.edit.components import Component, capture_means, decoder_layers, 
 from tardigrad.edit.edits import ablate_component_weights, apply_direction_ablation, region_swap, targeted_finetune
 
 
+def excluded_layers(op: dict) -> tuple[int, ...]:
+    """Layers left out of an ablate-and-heal cut.
+
+    Layer 0 is excluded unless the config sets ``exclude_layers``.
+    An empty list keeps every layer, including layer 0.
+    """
+    raw = op.get("exclude_layers")
+    if raw is None:
+        return (0,)
+    return tuple(int(layer) for layer in raw)
+
+
 def repair_layer_ids(n_layers: int, edited_layers: list[int], k: int) -> list[int]:
     """The next ``k`` layers after the deepest cut. No wrap.
 
