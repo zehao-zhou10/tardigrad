@@ -13,6 +13,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MODE="${1:-test}"
+LOG_FILE=""
+EXIT_FILE=""
 IMAGE="${TARDIGRAD_DISTILL_IMAGE:-tardigrad-distill:latest}"
 CACHE_VOL="${TARDIGRAD_EDIT_CACHE:-tardigrad-edit-cache}"
 SRC_VOL="${TARDIGRAD_DISTILL_VOLUME:-tardigrad-distill}"
@@ -113,14 +115,22 @@ elif [ "$MODE" = "smoke" ]; then
 elif [ "$MODE" = "run" ]; then
   CONFIG="${2:?usage: scripts/run_edit_job.sh run <config>}"
   wait_host_gpu "${TARDIGRAD_EDIT_MIN_FREE_MB:-6000}"
+  RUN_NAME="$(grep -E '^name:' "$CONFIG" | head -1 | sed 's/^name:[[:space:]]*//;s/[[:space:]]*$//')"
+  RUN_NAME="${RUN_NAME:-$(basename "$CONFIG" .yaml)}"
+  RUN_DIR="experiments/distill/runs/${RUN_NAME}"
+  mkdir -p "$RUN_DIR"
+  LOG_FILE="${TARDIGRAD_EDIT_LOG:-$RUN_DIR/job.log}"
+  EXIT_FILE="${TARDIGRAD_EDIT_EXIT_FILE:-$RUN_DIR/job.exit}"
   CMD=(python -u -m experiments.distill.edit_factor --config "$CONFIG")
 else
   echo "usage: scripts/run_edit_job.sh test|smoke|run [config]" >&2
   exit 2
 fi
 
-LOG_FILE="${TARDIGRAD_EDIT_LOG:-}"
-EXIT_FILE="${TARDIGRAD_EDIT_EXIT_FILE:-}"
+if [ -n "${LOG_FILE:-}" ]; then
+  mkdir -p "$(dirname "$LOG_FILE")"
+  echo "=== job start $(date -Is) ===" >>"$LOG_FILE"
+fi
 
 run_container() {
   docker run --rm --name "$NAME" \
@@ -136,14 +146,14 @@ run_container() {
 
 if [ -n "$LOG_FILE" ]; then
   set -o pipefail
-  run_container 2>&1 | tee "$LOG_FILE"
+  run_container 2>&1 | tee -a "$LOG_FILE"
   rc=${PIPESTATUS[0]}
 else
   run_container
   rc=$?
 fi
 
-if [ -n "$EXIT_FILE" ]; then
+if [ -n "${EXIT_FILE:-}" ]; then
   echo "$rc" >"$EXIT_FILE"
 fi
 exit "$rc"
