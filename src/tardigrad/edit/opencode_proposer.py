@@ -7,6 +7,7 @@ that container; this module never reads auth.json or service.json.
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -58,20 +59,11 @@ def complete_opencode(
         )
         if cp.returncode != 0:
             raise OpenCodeError(f"docker cp failed: {cp.stderr.strip() or cp.stdout.strip()}")
-        cmd = [
-            "docker",
-            "exec",
-            container,
-            "opencode",
-            "run",
-            "-m",
-            model,
-            "-f",
-            remote,
-            "--format",
-            "json",
-            "--auto",
-        ]
+        inner = (
+            f"opencode run -m {shlex.quote(model)} --format json --auto "
+            f"\"$(cat {shlex.quote(remote)})\""
+        )
+        cmd = ["docker", "exec", container, "sh", "-c", inner]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "")[:800]
