@@ -54,7 +54,7 @@ baseline:
     kind: topk
     k: 32
     steps: 4000
-    batch: 256
+    batch: 128
     aux_k: 256
     aux_coef: 0.03125
     resample_every: 200
