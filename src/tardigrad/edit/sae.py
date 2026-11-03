@@ -117,11 +117,12 @@ class SparseAutoencoder(nn.Module):
 
     def reconstruct(self, hidden: Tensor) -> tuple[Tensor, Tensor]:
         """Raw-space reconstruction and features. Training rows are already whitened."""
-        flat = hidden.detach().float().reshape(-1, int(self.encoder.in_features))
+        device = next(self.parameters()).device
+        flat = hidden.detach().float().reshape(-1, int(self.encoder.in_features)).to(device)
         white = self._whiten(flat)
         recon, features = self.forward(white)
         raw = self._color(recon).reshape_as(hidden.float())
-        return raw, features
+        return raw.to(hidden.device), features
 
     def decode(self, features: Tensor) -> Tensor:
         return features.float().matmul(self.decoder.weight.float().transpose(0, 1)) + self.decoder.bias.float()
