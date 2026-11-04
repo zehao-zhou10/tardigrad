@@ -14,6 +14,8 @@ label_free:
   subspace_rank: 3
   profile_top_units: 24
   probe_profile_top_units: 12
+  probe_max_train_items: 48
+  probe_max_batches_per_skill: 4
   n_clusters: 5
   probe_max_batches_per_skill: 4
   data:

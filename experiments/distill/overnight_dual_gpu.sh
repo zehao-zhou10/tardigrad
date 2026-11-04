@@ -74,7 +74,12 @@ run_job1_full() {
   local seeds=1
   if [[ -f "$JOB1_DIR/probe/probe.json" ]]; then
     seeds=$(python3 -c "import json;print(json.load(open('$JOB1_DIR/probe/probe.json')).get('recommended_stage_b_seeds',1))")
-    within=$(python3 -c "import json;print(json.load(open('$JOB1_DIR/probe/probe.json')).get('within_5_5h_wall_parallel',False))")
+    within=$(python3 -c "import json;print(json.load(open('$JOB1_DIR/probe/probe.json')).get('within_4_gpu_h', False))")
+    ok=$(python3 -c "import json;print(json.load(open('$JOB1_DIR/probe/probe.json')).get('ok', True))")
+    if [[ "$ok" != "True" ]]; then
+      log "Job1 probe ok=False; skipping full"
+      return 1
+    fi
     if [[ "$within" != "True" ]]; then
       cfg=experiments/distill/configs/primitive-retrieval-calibration-shrink.yaml
       if [[ ! -f "$cfg" ]]; then

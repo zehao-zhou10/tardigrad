@@ -191,6 +191,12 @@ def discover_and_cluster(
         if mapped:
             train_batches[skill] = mapped
     discover_cfg["reasoning_skills"] = list(train_batches.keys())
+    if cfg.get("progress") is not None:
+        discover_cfg["progress"] = cfg["progress"]
+    if int(cfg.get("max_train_items") or 0) > 0:
+        discover_cfg["max_train_items"] = int(cfg["max_train_items"])
+    if int(cfg.get("progress_every") or 0) > 0:
+        discover_cfg["progress_every"] = int(cfg["progress_every"])
     report = discover_circuit(model, train_batches, ledger, discover_cfg)
     units = default_units(model, discover_cfg)
     kinds = set(str(x) for x in (discover_cfg.get("unit_kinds") or ("head", "mlp")))

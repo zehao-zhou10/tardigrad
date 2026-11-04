@@ -42,19 +42,21 @@ class ProgressLog:
         sys.stderr.write(msg)
         sys.stderr.flush()
         if self._path is not None:
-            self._path.write_text(self._path.read_text() + msg if self._path.exists() else msg)
+            with self._path.open("a") as handle:
+                handle.write(msg)
         stack_path = self._path.parent / "watchdog_stack.txt" if self._path else Path("watchdog_stack.txt")
+        stack_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             import subprocess
 
-            pid = os.getpid()
-            subprocess.run(
-                ["py-spy", "dump", "--pid", str(pid)],
-                stdout=stack_path.open("w"),
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-                check=False,
-            )
+            with stack_path.open("w") as handle:
+                subprocess.run(
+                    ["py-spy", "dump", "--pid", str(os.getpid())],
+                    stdout=handle,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
         except Exception:
             with stack_path.open("w") as handle:
                 faulthandler.dump_traceback(file=handle, all_threads=True)

@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
+import traceback
 from pathlib import Path
 
 import torch
@@ -59,7 +61,12 @@ def extrapolate_gpu_hours(
     return total / max(parallel_share, 0.1)
 
 
-def _run(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
+def _write_probe_json(out_dir: Path, payload: dict) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "probe.json").write_text(json.dumps(payload, indent=2, default=str) + "\n")
+
+
+def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
     from tardigrad.circuits.label_free import discover_and_cluster
     from tardigrad.circuits.label_free_data import build_label_free_splits, split_counts
     from tardigrad.edit.accounting import PassLedger
@@ -72,6 +79,8 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
     seed = int(run_cfg.get("seed") or 0)
     data_cfg = dict(run_cfg.get("data") or {})
 
+    progress.line("data_build_start")
+    t_data = time.perf_counter()
     examples = build_label_free_splits(
         seed=seed,
         n_discovery_per_surface=int(data_cfg.get("n_discovery_per_surface") or 6),
@@ -81,9 +90,12 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
         reasoning_n_val=int(data_cfg.get("reasoning_n_val") or 6),
     )
     counts = split_counts(examples)
+    progress.line("data_build_done", seconds=round(time.perf_counter() - t_data, 3), **counts)
     (out_dir / "split_counts.json").write_text(json.dumps(counts, indent=2) + "\n")
 
+    progress.line("model_load_start", model=model_name)
     model, tokenizer = _load_model(model_name, device, dtype)
+    progress.line("model_load_done")
     ledger = PassLedger()
     t0 = time.perf_counter()
 
@@ -111,8 +123,13 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
         discover_cfg["unit_sample"] = int(run_cfg.get("probe_unit_sample") or 80)
         discover_cfg["mask_steps"] = int(run_cfg.get("probe_mask_steps") or 8)
         discover_cfg["profile_top_units"] = int(run_cfg.get("probe_profile_top_units") or 12)
+        discover_cfg["max_train_items"] = int(run_cfg.get("probe_max_train_items") or 48)
 
+    discover_cfg["progress"] = progress.line
+    discover_cfg["progress_every"] = int(run_cfg.get("progress_every") or 5)
+    progress.line("discovery_start", probe=probe)
     result = discover_and_cluster(model, batches, examples, examples, ledger, discover_cfg)
+    progress.line("discovery_done")
     gpu_h = (time.perf_counter() - t0) / 3600.0
     payload = {
         "split_counts": counts,
@@ -129,9 +146,10 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
             probe_mask_steps=int(run_cfg.get("probe_mask_steps") or 8),
             full_mask_steps=int(run_cfg.get("mask_steps") or 16),
         )
+        payload["ok"] = True
         payload["extrapolated_gpu_hours_parallel"] = extrap
         payload["within_5_5h_wall"] = extrap <= 5.5
-        (out_dir / "probe.json").write_text(json.dumps(payload, indent=2, default=str) + "\n")
+        _write_probe_json(out_dir, payload)
         return payload
     (out_dir / "label_free_report.json").write_text(json.dumps({**payload, **result}, indent=2, default=str) + "\n")
     return payload
@@ -147,8 +165,23 @@ def main() -> None:
     os.environ.setdefault("FORCE_RERUN", "1")
     cfg = yaml.safe_load(args.config.read_text())
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    out = _run(cfg, args.out_dir, probe=args.probe_only)
-    print(json.dumps(out, indent=2, default=str))
+    from tardigrad.run_progress import ProgressLog
+
+    stall = float(os.environ.get("TARDIGRAD_STALL_SECONDS") or 900)
+    progress = ProgressLog(args.out_dir / "progress.jsonl", stall_seconds=stall)
+    try:
+        out = _run(cfg, args.out_dir, probe=args.probe_only, progress=progress)
+        print(json.dumps(out, indent=2, default=str))
+    except Exception as exc:
+        if args.probe_only:
+            _write_probe_json(
+                args.out_dir,
+                {"ok": False, "error": str(exc), "traceback": traceback.format_exc()},
+            )
+        print(traceback.format_exc(), file=sys.stderr)
+        sys.exit(1)
+    finally:
+        progress.close()
 
 
 if __name__ == "__main__":
