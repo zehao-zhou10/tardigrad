@@ -53,6 +53,24 @@ wait_job1_probe() {
     log "Job1 probe.json present"
     return 0
   fi
+  log "Job1 probe start"
+  uv run --extra distill python -u -m experiments.distill.primitive_retrieval_calibration \
+    --config experiments/distill/configs/primitive-retrieval-calibration-probe.yaml \
+    --out-dir "$JOB1_DIR/probe" 2>&1 | tee "$JOB1_DIR/probe/run.log" || {
+      log "Job1 probe FAILED"; return 1; }
+  if [[ ! -f "$JOB1_DIR/probe/probe.json" ]]; then
+    log "Job1 probe missing probe.json"
+    return 1
+  fi
+  log "Job1 probe done"
+  return 0
+}
+
+wait_job1_probe_legacy() {
+  if [[ -f "$JOB1_DIR/probe/probe.json" ]]; then
+    log "Job1 probe.json present"
+    return 0
+  fi
   log "Waiting for Job1 probe (external process) ..."
   for _ in $(seq 1 720); do
     if [[ -f "$JOB1_DIR/probe/probe.json" ]]; then
