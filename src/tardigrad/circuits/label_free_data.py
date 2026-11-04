@@ -6,7 +6,7 @@ import random
 
 from tardigrad.edit.data import SkillExample, load_skills
 from tardigrad.primitives.catalog import OFF_TARGET_SKILL, PRIMITIVE_IDS
-from tardigrad.primitives.decontam import decontaminate_examples
+from tardigrad.primitives.calibration_decontam import decontaminate_skill_rows
 from tardigrad.primitives.suites import SURFACE_FORMS, _GENERATORS
 
 CALIBRATION_SPLITS = ("discovery", "confirmation", "held_out_eval")
@@ -119,7 +119,7 @@ def build_label_free_splits(
                 forbidden.append(f"{item.prompt} {item.answer}")
     cleaned: dict[str, list[SkillExample]] = {}
     for skill, items in rows.items():
-        cleaned[skill] = decontaminate_examples(items, forbidden, ngram=8)
+        cleaned[skill] = decontaminate_skill_rows(items, forbidden, ngram=8)
     return cleaned
 
 

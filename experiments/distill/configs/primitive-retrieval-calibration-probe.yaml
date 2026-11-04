@@ -11,6 +11,8 @@ calibration:
   probe_mask_steps: 12
   unit_sample: 0
   probe_unit_sample: 120
+  probe_max_train_items: 64
+  probe_structure_modes: [components, mask, subspace]
   subspace_rank: 3
   data:
     n_discovery: 50

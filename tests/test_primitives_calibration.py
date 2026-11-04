@@ -57,6 +57,42 @@ def test_expand_batches_aligns_filtered_calibration_rows():
     assert len(digits) >= len(batches.get("prim_retrieval_digits") or [])
 
 
+def test_retrieval_calibration_data_build_fast():
+    import time
+
+    t0 = time.perf_counter()
+    ex = build_retrieval_calibration_splits(
+        seed=0,
+        n_discovery=50,
+        n_confirmation_words=25,
+        n_confirmation_code=25,
+        n_stage_b_train=60,
+        n_held_out=30,
+        n_off_target=20,
+    )
+    elapsed = time.perf_counter() - t0
+    counts = split_counts(ex)
+    assert counts["held_out_eval"] == 30
+    assert elapsed < 5.0, f"data build took {elapsed:.1f}s"
+
+
+def test_label_free_calibration_data_held_out():
+    from tardigrad.circuits.label_free_data import build_label_free_splits, split_counts
+    from tardigrad.primitives.suites import SURFACE_FORMS
+    from tardigrad.primitives.catalog import PRIMITIVE_IDS
+
+    ex = build_label_free_splits(
+        seed=0,
+        n_discovery_per_surface=2,
+        n_confirmation_per_surface=2,
+        n_held_out_per_surface=2,
+        reasoning_n_train=2,
+        reasoning_n_val=2,
+    )
+    counts = split_counts(ex)
+    assert counts["held_out_eval"] == len(PRIMITIVE_IDS) * len(SURFACE_FORMS) * 2
+
+
 def test_patch_validation_fields():
     from tardigrad.circuits.discovery import _validate_component_set
     from tardigrad.circuits.patching import default_units

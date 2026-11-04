@@ -260,18 +260,29 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
         train = all_items
     if not train:
         raise ValueError("circuit discovery needs train TokenBatch rows")
+    max_items = int(cfg.get("max_train_items") or 0)
+    if max_items > 0 and len(train) > max_items:
+        rng = random.Random(seed + 501)
+        train = rng.sample(train, max_items)
     neuron_group_size = int(cfg.get("neuron_group_size") or 0)
     budget = int(cfg.get("circuit_size") or cfg.get("top_k") or 8)
     modes = [str(item) for item in (cfg.get("structure_modes") or ["components", "edges", "mask", "subspace"])]
+    skip_attribution = bool(cfg.get("skip_attribution"))
+    progress = cfg.get("progress")
     rows: list[dict] = []
-    for unit in units:
+    for unit_index, unit in enumerate(units):
         patch_vals: list[float] = []
         attr_vals: list[float] = []
         ablate_vals: list[float] = []
         for item in train:
             patch_vals.append(unit_patch_effect(model, item, unit, units, ledger, neuron_group_size=neuron_group_size))
-            attr_vals.append(unit_attribution(model, item, unit, units, ledger, neuron_group_size=neuron_group_size))
+            if skip_attribution:
+                attr_vals.append(patch_vals[-1])
+            else:
+                attr_vals.append(unit_attribution(model, item, unit, units, ledger, neuron_group_size=neuron_group_size))
             ablate_vals.append(unit_mean_ablation_effect(model, item, unit, units, ledger))
+        if progress is not None and unit_index % max(1, int(cfg.get("progress_every") or 5)) == 0:
+            progress("discovery_unit_scores", unit=unit_index + 1, n_units=len(units), n_train=len(train))
         patch_ci = bootstrap_ci(patch_vals, seed=seed)
         attr_ci = bootstrap_ci(attr_vals, seed=seed + 11)
         ablate_ci = bootstrap_ci(ablate_vals, seed=seed + 22)
@@ -293,6 +304,8 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
     left_effects = {str(row["name"]): float(row["patch_effect"]) for row in rows}
     candidates: list[dict] = []
     if "components" in modes:
+        if progress is not None:
+            progress("discovery_mode", mode="components")
         names = select_circuit(rows, budget=budget, seed=seed)
         structure = CircuitStructure("component_set", components=names)
         validation = validate_structure(
@@ -324,6 +337,8 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
         )
         candidates.append({"structure": edge_structure.to_dict(), "validation": validation, "edge_rows": edge_rows[:20]})
     if "mask" in modes:
+        if progress is not None:
+            progress("discovery_mode", mode="mask")
         mask_structure, mask_detail = discover_mask_global(
             model,
             train,
@@ -351,6 +366,8 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
             validation["ablation_by_skill_all"] = _skill_ablation_drops(model, all_items, units, mask_names, ledger)
         candidates.append({"structure": mask_structure.to_dict(), "validation": validation, "mask_detail": mask_detail})
     if "subspace" in modes:
+        if progress is not None:
+            progress("discovery_mode", mode="subspace")
         sub_structure, sub_detail = discover_subspace_global(
             model,
             train,

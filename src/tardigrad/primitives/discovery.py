@@ -52,6 +52,10 @@ def discover_primitive_circuit(
     discover_cfg = dict(cfg)
     discover_cfg.setdefault("reasoning_skills", target_skills)
     discover_cfg.setdefault("skills", list(merged.keys()))
+    if cfg.get("progress") is not None:
+        discover_cfg["progress"] = cfg["progress"]
+    if int(cfg.get("max_train_items") or 0) > 0:
+        discover_cfg["max_train_items"] = int(cfg["max_train_items"])
     payload = discover_circuit(model, merged, ledger, discover_cfg)
     payload["primitive"] = str(cfg.get("primitive_id") or "")
     payload["target_skills"] = target_skills

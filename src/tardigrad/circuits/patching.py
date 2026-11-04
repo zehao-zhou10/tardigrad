@@ -188,14 +188,12 @@ def unit_attribution(
     *,
     neuron_group_size: int,
 ) -> float:
-    comps = [comp for comp in (_u.as_component() for _u in units) if comp is not None]
     corrupt_acts = capture_all_activations(model, item.corrupted_ids, units, neuron_group_size=neuron_group_size)
     ledger.note_forward(int(item.corrupted_ids.numel()))
     comp = unit.as_component()
     if comp is not None:
-        scores = _attribute_one(model, item, comps, ledger, corrupt_acts)
+        scores = _attribute_one(model, item, [comp], ledger, corrupt_acts)
         return float(scores.get(comp.name, 0.0))
-    # Cheap group proxy: patch effect on a single forward without backward.
     return unit_patch_effect(model, item, unit, units, ledger, neuron_group_size=neuron_group_size)
 
 

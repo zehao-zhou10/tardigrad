@@ -22,6 +22,7 @@ def test_label_free_splits():
     )
     counts = split_counts(ex)
     assert counts["discovery"] > 0
+    assert counts["held_out_eval"] >= 15
 
 
 def test_label_free_cluster_and_tiny_discover():

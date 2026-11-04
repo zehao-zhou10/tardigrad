@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
+import traceback
 from pathlib import Path
 
 import torch
@@ -101,7 +103,6 @@ def extrapolate_retrieval_gpu_hours(
     probe_mask_steps: int,
     full_mask_steps: int,
     stage_b_seeds: int = 2,
-    parallel_share: float = 0.55,
 ) -> dict:
     full_units = full_unit_sample if full_unit_sample > 0 else 480
     unit_ratio = full_units / max(1, probe_unit_sample)
@@ -110,17 +111,20 @@ def extrapolate_retrieval_gpu_hours(
     proof = discovery * 0.22
     stage_b = discovery * 0.18 * int(stage_b_seeds)
     total = discovery + proof + stage_b
-    wall_parallel = total / max(parallel_share, 0.1)
     return {
         "discovery_gpu_h": discovery,
         "proof_gpu_h": proof,
         "stage_b_gpu_h": stage_b,
         "total_gpu_h": total,
-        "estimated_wall_h_parallel": wall_parallel,
     }
 
 
-def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
+def _write_probe_json(out_dir: Path, payload: dict) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "probe.json").write_text(json.dumps(payload, indent=2, default=str) + "\n")
+
+
+def _run_phase(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
     from tardigrad.edit.accounting import PassLedger
     from tardigrad.edit.data import load_skills
     from tardigrad.primitives.discovery import discover_primitive_circuit
@@ -128,7 +132,6 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
     from tardigrad.primitives.retrieval_data import build_retrieval_calibration_splits, split_counts
     from tardigrad.primitives.stage_b_primitive import run_primitive_stage_b
     from tardigrad.primitives.step_metrics import measure_primitive_step_accuracy
-    from tardigrad.primitives.tokenize import examples_to_batches, expand_batches_for_step_targets
 
     cal = dict(cfg.get("calibration") or {})
     device = torch.device(str(cal.get("device") or "cuda"))
@@ -141,6 +144,8 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
     if os.environ.get("TARDIGRAD_STAGE_B_SEEDS"):
         seeds_stage_b = int(os.environ["TARDIGRAD_STAGE_B_SEEDS"])
 
+    progress.line("data_build_start")
+    t_data = time.perf_counter()
     data_cfg = dict(cal.get("data") or {})
     examples = build_retrieval_calibration_splits(
         seed=seed,
@@ -152,12 +157,16 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
         n_off_target=int(data_cfg.get("n_off_target") or 20),
     )
     counts = split_counts(examples)
+    progress.line("data_build_done", seconds=round(time.perf_counter() - t_data, 3), **counts)
     (out_dir / "split_counts.json").write_text(json.dumps(counts, indent=2) + "\n")
 
+    progress.line("model_load_start", model=model_name)
     model, tokenizer = _load_model(model_name, device, dtype)
+    progress.line("model_load_done")
     ledger = PassLedger()
     t0 = time.perf_counter()
 
+    progress.line("baseline_start")
     baseline = measure_primitive_step_accuracy(
         model,
         tokenizer,
@@ -168,15 +177,18 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
         split=None,
         pool="held_out_eval",
     )
-    edit_by_skill = load_skills(
-        ["procedural", "gsm8k", "arc", "facts", "general_ppl"],
-        n_train=8,
-        n_val=8,
-        seed=seed,
-    )
-    from experiments.distill.edit_factor import score_examples
+    progress.line("baseline_done", n_step_tokens=baseline.get("n_step_tokens"))
 
+    edit_by_skill = {}
     if not probe:
+        edit_by_skill = load_skills(
+            ["procedural", "gsm8k", "arc", "facts", "general_ppl"],
+            n_train=8,
+            n_val=8,
+            seed=seed,
+        )
+        from experiments.distill.edit_factor import score_examples
+
         edit_flat = [row for rows in edit_by_skill.values() for row in rows if row.split == "val"]
         base_skill = score_examples(model, tokenizer, edit_flat, ledger, 16, use_chat_template=False)
         baseline_scores = {k: [float(v)] if isinstance(v, (int, float)) else [0.0] for k, v in base_skill.items()}
@@ -209,11 +221,18 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
         "unit_kinds": ["head", "mlp"],
         "unit_sample": int(cal.get("unit_sample") or 0),
         "seed": seed,
+        "progress": progress.line,
+        "progress_every": int(cal.get("progress_every") or 5),
     }
     if probe:
         discover_cfg["unit_sample"] = int(cal.get("probe_unit_sample") or 120)
         discover_cfg["mask_steps"] = int(cal.get("probe_mask_steps") or 12)
+        discover_cfg["max_train_items"] = int(cal.get("probe_max_train_items") or 64)
+        discover_cfg["structure_modes"] = list(
+            cal.get("probe_structure_modes") or ["components", "mask", "subspace"]
+        )
 
+    progress.line("discovery_start", probe=probe, unit_sample=discover_cfg.get("unit_sample"))
     discovery = discover_primitive_circuit(
         model,
         examples,
@@ -223,6 +242,7 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
         tokenizer=tokenizer,
         max_length=max_length,
     )
+    progress.line("discovery_done")
     gpu_probe = (time.perf_counter() - t0) / 3600.0
     if probe:
         extrap = extrapolate_retrieval_gpu_hours(
@@ -233,19 +253,21 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
             full_mask_steps=int(cal.get("mask_steps") or 24),
             stage_b_seeds=int(cal.get("stage_b_seeds") or 2),
         )
-        seeds = 2 if extrap["estimated_wall_h_parallel"] <= 5.5 else 1
+        seeds = 2 if extrap["total_gpu_h"] <= 4.0 else 1
         payload = {
+            "ok": True,
             "probe_gpu_hours": gpu_probe,
             "discovery_keys": list(discovery.keys()),
             "split_counts": counts,
             "baseline": baseline,
             "extrapolation": extrap,
             "recommended_stage_b_seeds": seeds,
-            "within_5_5h_wall_parallel": extrap["estimated_wall_h_parallel"] <= 5.5,
+            "within_4_gpu_h": extrap["total_gpu_h"] <= 4.0,
         }
-        (out_dir / "probe.json").write_text(json.dumps(payload, indent=2, default=str) + "\n")
+        _write_probe_json(out_dir, payload)
         return payload
 
+    progress.line("proof_start")
     proof = run_proof_battery(
         model,
         discovery,
@@ -257,10 +279,12 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
         max_length=max_length,
         focus_primitive="retrieval",
     )
+    progress.line("proof_done")
     winner = discovery.get("structure") or {}
     stage_results = []
     control_scores = None
     for s in range(seeds_stage_b):
+        progress.line("stage_b_start", seed_index=s, n_seeds=seeds_stage_b)
         score_fn = _score_fn_builder(
             model, tokenizer, examples, edit_by_skill, ledger, max_length, 16, "retrieval"
         )
@@ -281,6 +305,7 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
             control_scores=control_scores,
         )
         stage_results.append(stage)
+        progress.line("stage_b_done", seed_index=s)
         if control_scores is None:
             rand = stage["arms"].get("random_reset_train", {}).get("scores")
             if rand:
@@ -333,12 +358,29 @@ def main() -> None:
     os.environ["TARDIGRAD_FORCE_EDIT"] = "1"
     cfg = yaml.safe_load(args.config.read_text())
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    if args.probe_only:
-        out = _run_phase(cfg, args.out_dir, probe=True)
-        print(json.dumps(out, indent=2, default=str))
-        return
-    out = _run_phase(cfg, args.out_dir, probe=False)
-    print(json.dumps({"gpu_hours": out.get("gpu_hours"), "structure": out.get("discovery", {}).get("structure_summary")}, indent=2))
+    from tardigrad.run_progress import ProgressLog
+
+    stall = float(os.environ.get("TARDIGRAD_STALL_SECONDS") or 900)
+    progress = ProgressLog(args.out_dir / "progress.jsonl", stall_seconds=stall)
+    try:
+        if args.probe_only:
+            out = _run_phase(cfg, args.out_dir, probe=True, progress=progress)
+            print(json.dumps(out, indent=2, default=str))
+            return
+        out = _run_phase(cfg, args.out_dir, probe=False, progress=progress)
+        print(json.dumps({"gpu_hours": out.get("gpu_hours"), "structure": out.get("discovery", {}).get("structure_summary")}, indent=2))
+    except Exception as exc:
+        if args.probe_only:
+            err = {
+                "ok": False,
+                "error": str(exc),
+                "traceback": traceback.format_exc(),
+            }
+            _write_probe_json(args.out_dir, err)
+        print(traceback.format_exc(), file=sys.stderr)
+        sys.exit(1)
+    finally:
+        progress.close()
 
 
 if __name__ == "__main__":

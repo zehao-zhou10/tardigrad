@@ -15,6 +15,7 @@ log() { echo "[$(date -Iseconds)] $*" | tee -a "$LOG_DIR/orchestrator.log"; }
 
 run_job2_probe() {
   log "Job2 probe start"
+  mkdir -p "$JOB2_DIR/probe"
   uv run --extra distill python -u -m experiments.distill.label_free_structure_search \
     --config experiments/distill/configs/label-free-structure-probe.yaml \
     --out-dir "$JOB2_DIR/probe" 2>&1 | tee "$JOB2_DIR/probe/run.log" || {
@@ -41,6 +42,7 @@ PY
     fi
   fi
   log "Job2 full start cfg=$cfg"
+  mkdir -p "$JOB2_DIR/full"
   uv run --extra distill python -u -m experiments.distill.label_free_structure_search \
     --config "$cfg" \
     --out-dir "$JOB2_DIR/full" 2>&1 | tee "$JOB2_DIR/full/run.log" || {
@@ -54,6 +56,7 @@ wait_job1_probe() {
     return 0
   fi
   log "Job1 probe start"
+  mkdir -p "$JOB1_DIR/probe"
   uv run --extra distill python -u -m experiments.distill.primitive_retrieval_calibration \
     --config experiments/distill/configs/primitive-retrieval-calibration-probe.yaml \
     --out-dir "$JOB1_DIR/probe" 2>&1 | tee "$JOB1_DIR/probe/run.log" || {
@@ -64,29 +67,6 @@ wait_job1_probe() {
   fi
   log "Job1 probe done"
   return 0
-}
-
-wait_job1_probe_legacy() {
-  if [[ -f "$JOB1_DIR/probe/probe.json" ]]; then
-    log "Job1 probe.json present"
-    return 0
-  fi
-  log "Waiting for Job1 probe (external process) ..."
-  for _ in $(seq 1 720); do
-    if [[ -f "$JOB1_DIR/probe/probe.json" ]]; then
-      log "Job1 probe finished"
-      return 0
-    fi
-    if ! pgrep -f "primitive_retrieval_calibration.*probe-only" >/dev/null 2>&1; then
-      if [[ -f "$JOB1_DIR/probe/probe.log" ]] && grep -q Traceback "$JOB1_DIR/probe/probe.log" 2>/dev/null; then
-        log "Job1 probe process gone with traceback"
-        return 1
-      fi
-    fi
-    sleep 30
-  done
-  log "Job1 probe wait timeout"
-  return 1
 }
 
 run_job1_full() {
@@ -113,6 +93,7 @@ PY
   fi
   export TARDIGRAD_STAGE_B_SEEDS="$seeds"
   log "Job1 full start seeds=$seeds cfg=$cfg"
+  mkdir -p "$JOB1_DIR/full"
   uv run --extra distill python -u -m experiments.distill.primitive_retrieval_calibration \
     --config "$cfg" \
     --out-dir "$JOB1_DIR/full" 2>&1 | tee "$JOB1_DIR/full/run.log" || {

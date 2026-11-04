@@ -6,7 +6,7 @@ import random
 
 from tardigrad.edit.data import SkillExample
 from tardigrad.primitives.catalog import OFF_TARGET_SKILL, PRIMITIVE_IDS, primitive_spec
-from tardigrad.primitives.decontam import decontaminate_examples
+from tardigrad.primitives.calibration_decontam import decontaminate_skill_rows
 from tardigrad.primitives.steps import StepRecord, episode_row, off_target_episode
 
 CALIBRATION_SPLITS = ("discovery", "confirmation", "stage_b_train", "held_out_eval")
@@ -112,7 +112,7 @@ def build_retrieval_calibration_splits(
 
             item = _GENERATORS[other](rng_other, "train", "digits")
             forbidden.append(f"{item.prompt} {item.answer}")
-        cleaned[skill] = decontaminate_examples(items, forbidden, ngram=8)
+        cleaned[skill] = decontaminate_skill_rows(items, forbidden, ngram=8)
     return cleaned
 
 
