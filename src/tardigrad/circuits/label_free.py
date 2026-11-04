@@ -312,6 +312,7 @@ def discover_and_cluster(
         discover_cfg["progress_every"] = int(cfg["progress_every"])
     report = discover_circuit(model, train_batches, ledger, discover_cfg)
     units = default_units(model, discover_cfg)
+    progress_fn = cfg.get("progress")
     kinds = set(str(x) for x in (discover_cfg.get("unit_kinds") or ("head", "mlp")))
     units = [u for u in units if u.kind in kinds]
     sample = int(discover_cfg.get("unit_sample") or 0)
@@ -336,9 +337,11 @@ def discover_and_cluster(
     if train_pairs and tokenizer is not None:
         batch_list = [batch for _, batch in train_pairs]
         profile_caches = warm_item_patch_caches(model, batch_list, units, ledger, neuron_group_size=0)
-    for r in ranked:
+    for unit_idx, r in enumerate(ranked):
         if tokenizer is None:
             continue
+        if progress_fn is not None:
+            progress_fn("label_free_profile", unit=unit_idx + 1, n_units=len(ranked))
         profiles[str(r["name"])] = unit_ablation_profile(
             model,
             str(r["name"]),
@@ -375,6 +378,8 @@ def discover_and_cluster(
         chosen = members[:budget]
         if not chosen:
             continue
+        if progress_fn is not None:
+            progress_fn("label_free_cluster", cluster=idx + 1, n_clusters=len(clusters_raw), size=len(chosen))
         rng = random.Random(seed + idx + 50)
         pool = [str(r["name"]) for r in component_rows if str(r["name"]) not in set(chosen)]
         rng.shuffle(pool)

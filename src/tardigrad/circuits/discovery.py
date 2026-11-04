@@ -289,6 +289,8 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
             progress("discovery_mode", mode="components")
         names = select_circuit(rows, budget=budget, seed=seed)
         structure = CircuitStructure("component_set", components=names)
+        if progress is not None:
+            progress("discovery_validate", mode="components")
         validation = validate_structure(
             model, train, units, structure, ledger, component_rows=rows, neuron_group_size=neuron_group_size, seed=seed
         )
@@ -335,6 +337,8 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
             progress=progress,
             progress_every=int(cfg.get("progress_every") or 10),
         )
+        if progress is not None:
+            progress("discovery_validate", mode="mask")
         validation = validate_structure(
             model,
             train,
@@ -360,7 +364,11 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
             rank=int(cfg.get("subspace_rank") or 2),
             seed=seed,
             neuron_group_size=neuron_group_size,
+            progress=progress,
+            progress_every=int(cfg.get("progress_every") or 2),
         )
+        if progress is not None:
+            progress("discovery_validate", mode="subspace")
         validation = validate_structure(
             model,
             train,

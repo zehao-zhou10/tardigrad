@@ -41,13 +41,23 @@ def fit_subspace(
     *,
     rank: int,
     seed: int,
+    progress=None,
+    progress_every: int = 1,
 ) -> dict:
     """PCA on clean-minus-corrupt residual differences at selected layers."""
     torch.manual_seed(int(seed))
     dims = model_dims(model)
     rank = max(1, min(int(rank), dims.hidden))
     basis: dict[str, list[list[float]]] = {}
-    for layer in layers:
+    for layer_idx, layer in enumerate(layers):
+        if progress is not None and (layer_idx % max(1, progress_every) == 0 or layer_idx == len(layers) - 1):
+            progress(
+                "discovery_subspace_layer",
+                layer=int(layer),
+                layer_index=layer_idx + 1,
+                n_layers=len(layers),
+                n_items=len(items),
+            )
         diffs: list[Tensor] = []
         for item in items:
             clean = _layer_residual(model, item.input_ids, layer)[0].float().cpu()
@@ -131,9 +141,21 @@ def discover_subspace_global(
     rank: int,
     seed: int,
     neuron_group_size: int,
+    progress=None,
+    progress_every: int = 1,
 ) -> tuple[CircuitStructure, dict]:
     layers = sorted({unit.layer for unit in units})
-    sub = fit_subspace(model, items, layers, rank=rank, seed=seed)
+    if progress is not None:
+        progress("discovery_subspace_fit_start", n_layers=len(layers), n_items=len(items), rank=int(rank))
+    sub = fit_subspace(
+        model,
+        items,
+        layers,
+        rank=rank,
+        seed=seed,
+        progress=progress,
+        progress_every=progress_every,
+    )
     adapter = SubspaceAdapter(sub)
     handles = install_subspace_hooks(model, adapter)
     scores: list[float] = []
