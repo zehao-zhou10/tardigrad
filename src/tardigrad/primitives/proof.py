@@ -141,8 +141,22 @@ def run_proof_battery(
     component_rows: list[dict] | None = None,
     peer_circuit_names: dict[str, list[str]] | None = None,
     causal_swap: dict | None = None,
+    tokenizer=None,
+    examples: dict | None = None,
+    max_length: int | None = None,
+    focus_primitive: str | None = None,
 ) -> dict:
     """Run necessity, sufficiency, specificity, and optional causal-swap proof."""
+    if tokenizer is not None and examples is not None and max_length and focus_primitive:
+        from tardigrad.primitives.tokenize import expand_batches_for_step_targets
+
+        batches = expand_batches_for_step_targets(
+            batches,
+            examples,
+            tokenizer,
+            focus_primitive=str(focus_primitive),
+            max_length=int(max_length),
+        )
     structure = parse_structure(circuit_report)
     units = default_units(model, {"neuron_group_size": neuron_group_size, "unit_kinds": ["head", "mlp"]})
     names = _structure_names(structure)

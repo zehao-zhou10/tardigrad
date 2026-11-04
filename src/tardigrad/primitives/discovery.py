@@ -17,8 +17,22 @@ def discover_primitive_circuit(
     batches: dict[str, list[TokenBatch]],
     ledger: PassLedger,
     cfg: dict,
+    *,
+    tokenizer=None,
+    max_length: int | None = None,
 ) -> dict:
     """Run global structure search on one primitive's contrastive batches."""
+    primitive_id = str(cfg.get("primitive_id") or "")
+    if tokenizer is not None and max_length and primitive_id:
+        from tardigrad.primitives.tokenize import expand_batches_for_step_targets
+
+        batches = expand_batches_for_step_targets(
+            batches,
+            examples,
+            tokenizer,
+            focus_primitive=primitive_id,
+            max_length=int(max_length),
+        )
     target_skills = [skill for skill in examples if skill != OFF_TARGET_SKILL]
     train_batches: dict[str, list[TokenBatch]] = {}
     for skill in target_skills:

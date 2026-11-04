@@ -1,4 +1,4 @@
-"""Catalog of reasoning primitives for circuit discovery."""
+"""Per-step next-token reasoning primitives."""
 
 from __future__ import annotations
 
@@ -14,29 +14,29 @@ class PrimitiveSpec:
 
 PRIMITIVE_SPECS: tuple[PrimitiveSpec, ...] = (
     PrimitiveSpec(
-        "carry",
-        "Carry / hold value",
-        "Keep an intermediate numeric value across steps (add/subtract chain).",
+        "retrieval",
+        "Retrieval",
+        "Fetch the correct earlier token or value when queried again.",
     ),
     PrimitiveSpec(
-        "compare",
-        "Compare quantities",
-        "Decide which of two values is larger or smaller.",
+        "binding",
+        "Binding / state",
+        "Track which value belongs to which variable, carry, or pending state.",
     ),
     PrimitiveSpec(
-        "multihop",
-        "Multi-hop chain",
-        "Combine two stated facts to reach a derived answer.",
+        "local_compute",
+        "Local computation",
+        "Combine retrieved values (add, compare, apply a rule) in one step.",
     ),
     PrimitiveSpec(
-        "apply_rule",
-        "Apply a rule",
-        "Apply a fixed operation (double, increment, parity) to a value.",
+        "position_format",
+        "Position / format",
+        "Track column, step index, or output format; know when to stop.",
     ),
     PrimitiveSpec(
-        "track_state",
-        "Track state",
-        "Update a named variable through several assignment steps.",
+        "commitment",
+        "Commitment / consistency",
+        "Stick with tokens already written; avoid drift or run-on.",
     ),
 )
 

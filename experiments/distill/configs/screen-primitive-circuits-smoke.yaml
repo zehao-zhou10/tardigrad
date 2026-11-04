@@ -4,7 +4,7 @@ name: screen-primitive-circuits-smoke
 primitives:
   device: cpu
   seed: 0
-  ids: [carry, compare, multihop]
+  ids: [retrieval, binding, local_compute]
   n_train_per_surface: 1
   n_val_per_surface: 1
   max_length: 64

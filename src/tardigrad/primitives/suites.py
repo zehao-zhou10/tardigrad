@@ -1,206 +1,143 @@
-"""Programmatic primitive suites with surface forms and counterfactual pairs."""
+"""Step-tagged primitive suites (digits, words, code surfaces)."""
 
 from __future__ import annotations
 
 import random
-from typing import Callable
 
 from tardigrad.edit.data import SkillExample
 from tardigrad.primitives.catalog import OFF_TARGET_SKILL, PRIMITIVE_IDS, primitive_spec
 from tardigrad.primitives.decontam import decontaminate_examples
+from tardigrad.primitives.steps import StepRecord, episode_row, off_target_episode
 
-SurfaceForm = str  # digits | words | code
-
+SurfaceForm = str
 SURFACE_FORMS: tuple[SurfaceForm, ...] = ("digits", "words", "code")
 
 
-def _skill_name(primitive_id: str, surface: SurfaceForm) -> str:
-    return f"prim_{primitive_id}_{surface}"
+def _episode_retrieval(rng: random.Random, split: str, surface: SurfaceForm) -> SkillExample:
+    a, b = rng.randint(2, 9), rng.randint(2, 9)
+    if surface == "digits":
+        prompt = f"Store A={a} B={b}. Q: A? Q: B? Q: A again?"
+        steps = [
+            StepRecord("retrieval", str(a), str(b)),
+            StepRecord("retrieval", str(b), str(a)),
+            StepRecord("retrieval", str(a), str(b)),
+        ]
+    elif surface == "words":
+        prompt = f"Ledger: north={a} south={b}. Repeat north. Then south. Then north."
+        steps = [
+            StepRecord("retrieval", str(a), str(b)),
+            StepRecord("retrieval", str(b), str(a)),
+            StepRecord("retrieval", str(a), str(b)),
+        ]
+    else:
+        prompt = f"a={a}; b={b}; print(a); print(b); print(a); //"
+        steps = [
+            StepRecord("retrieval", str(a), str(b)),
+            StepRecord("retrieval", str(b), str(a)),
+            StepRecord("retrieval", str(a), str(b)),
+        ]
+    return episode_row("retrieval", surface, split, prompt, steps)
 
 
-def _row(
-    primitive_id: str,
-    surface: SurfaceForm,
-    split: str,
-    prompt: str,
-    answer: str,
-    corrupted: str,
-    *,
-    task: str = "",
-) -> SkillExample:
-    return SkillExample(
-        skill=_skill_name(primitive_id, surface),
-        split=split,
-        prompt=prompt,
-        answer=answer,
-        corrupted=corrupted,
-        task=task or primitive_id,
-        checker="exact",
-        meta={"primitive": primitive_id, "surface": surface},
-    )
+def _episode_binding(rng: random.Random, split: str, surface: SurfaceForm) -> SkillExample:
+    x, y = rng.randint(1, 8), rng.randint(1, 8)
+    carry = x + y
+    bad_carry = carry + 1
+    if surface == "digits":
+        prompt = f"x={x} y={y}. bind x+y to carry. carry is"
+        steps = [
+            StepRecord("binding", str(x), str(y)),
+            StepRecord("binding", str(y), str(x)),
+            StepRecord("binding", str(carry), str(bad_carry)),
+        ]
+    elif surface == "words":
+        prompt = f"Jar A holds {x}. Jar B holds {y}. Pending sum is"
+        steps = [StepRecord("binding", str(carry), str(bad_carry))]
+    else:
+        prompt = f"x={x}; y={y}; carry=x+y; print("
+        steps = [StepRecord("binding", str(carry), str(bad_carry))]
+    return episode_row("binding", surface, split, prompt, steps)
 
 
-def _carry_digits(rng: random.Random, split: str, primitive_id: str = "carry") -> SkillExample:
-    start = rng.randint(2, 40)
-    delta = rng.randint(1, 9)
-    wrong = start + delta + rng.choice([-2, 2, 3])
-    prompt = f"Start at {start}. Add {delta}. The result is"
-    return _row(
-        primitive_id,
-        "digits",
-        split,
-        prompt,
-        str(start + delta),
-        str(wrong),
-    )
-
-
-def _carry_words(rng: random.Random, split: str) -> SkillExample:
-    start = rng.randint(2, 12)
-    delta = rng.randint(1, 5)
-    wrong = start + delta + 1
-    names = ("apples", "coins", "steps", "miles")
-    thing = rng.choice(names)
-    prompt = f"You have {start} {thing}. You gain {delta} more. How many {thing} now?"
-    return _row("carry", "words", split, prompt, str(start + delta), str(wrong))
-
-
-def _carry_code(rng: random.Random, split: str) -> SkillExample:
-    start = rng.randint(3, 20)
-    delta = rng.randint(1, 6)
-    wrong = start + delta - 1
-    prompt = f"x = {start}\nx += {delta}\nprint("
-    return _row("carry", "code", split, prompt, str(start + delta), str(wrong))
-
-
-def _compare_digits(rng: random.Random, split: str) -> SkillExample:
-    a, b = rng.randint(5, 30), rng.randint(5, 30)
-    while a == b:
-        b = rng.randint(5, 30)
+def _episode_local_compute(rng: random.Random, split: str, surface: SurfaceForm) -> SkillExample:
+    a, b = rng.randint(2, 12), rng.randint(2, 12)
     larger = max(a, b)
     smaller = min(a, b)
-    prompt = f"Which is larger: {a} or {b}? Reply with one number."
-    return _row("compare", "digits", split, prompt, str(larger), str(smaller))
+    total = a + b
+    if surface == "digits":
+        prompt = f"{a} plus {b} equals"
+        steps = [StepRecord("local_compute", str(total), str(total + 1))]
+        row = episode_row("local_compute", surface, split, prompt, steps)
+    elif surface == "words":
+        prompt = f"Which is larger {a} or {b}? Answer one number."
+        steps = [StepRecord("local_compute", str(larger), str(smaller))]
+        row = episode_row("local_compute", surface, split, prompt, steps)
+    else:
+        prompt = f"a={a}; b={b}; print(a+b); //"
+        steps = [StepRecord("local_compute", str(total), str(total - 1))]
+        row = episode_row("local_compute", surface, split, prompt, steps)
+    return row
 
 
-def _compare_words(rng: random.Random, split: str) -> SkillExample:
-    a, b = rng.randint(2, 15), rng.randint(2, 15)
-    while a == b:
-        b = rng.randint(2, 15)
-    prompt = f"Bucket A has {a} liters. Bucket B has {b} liters. Which bucket holds more? Reply A or B."
-    ans = "A" if a > b else "B"
-    bad = "B" if ans == "A" else "A"
-    return _row("compare", "words", split, prompt, ans, bad)
+def _episode_position_format(rng: random.Random, split: str, surface: SurfaceForm) -> SkillExample:
+    value = rng.randint(10, 99)
+    ones = value % 10
+    tens = value // 10
+    bad_ones = (ones + 1) % 10
+    if surface == "digits":
+        prompt = f"Write {value} column by column. ones digit then tens digit."
+        steps = [
+            StepRecord("position_format", str(ones), str(bad_ones)),
+            StepRecord("position_format", str(tens), str((tens + 1) % 10)),
+            StepRecord("position_format", "STOP", "GO"),
+        ]
+    elif surface == "words":
+        prompt = f"Spell the number {value} in two chunks: last digit then first digit."
+        steps = [
+            StepRecord("position_format", str(ones), str(bad_ones)),
+            StepRecord("position_format", str(tens), str(tens + 1)),
+        ]
+    else:
+        prompt = f"n={value}; print(n%10); print(n//10); print('STOP'); //"
+        steps = [
+            StepRecord("position_format", str(ones), str(bad_ones)),
+            StepRecord("position_format", str(tens), str(tens + 1)),
+            StepRecord("position_format", "STOP", "GO"),
+        ]
+    return episode_row("position_format", surface, split, prompt, steps)
 
 
-def _compare_code(rng: random.Random, split: str) -> SkillExample:
-    a, b = rng.randint(1, 12), rng.randint(1, 12)
-    while a == b:
-        b = rng.randint(1, 12)
-    prompt = f"a={a}; b={b}; max(a,b)="
-    return _row("compare", "code", split, prompt, str(max(a, b)), str(min(a, b)))
+def _episode_commitment(rng: random.Random, split: str, surface: SurfaceForm) -> SkillExample:
+    prefix = rng.randint(2, 9)
+    drift = str(prefix + 1)
+    if surface == "digits":
+        prompt = f"Locked prefix {prefix}. Continue with the same first digit."
+        steps = [
+            StepRecord("commitment", str(prefix), drift),
+            StepRecord("commitment", str(prefix), drift),
+        ]
+    elif surface == "words":
+        prompt = f"You wrote {prefix}. Repeat the same value twice without changing it."
+        steps = [
+            StepRecord("commitment", str(prefix), drift),
+            StepRecord("commitment", str(prefix), drift),
+        ]
+    else:
+        prompt = f"x={prefix}; print(x); print(x); //"
+        steps = [
+            StepRecord("commitment", str(prefix), drift),
+            StepRecord("commitment", str(prefix), drift),
+        ]
+    return episode_row("commitment", surface, split, prompt, steps)
 
 
-def _multihop_digits(rng: random.Random, split: str) -> SkillExample:
-    x = rng.randint(2, 9)
-    y = rng.randint(2, 9)
-    z = x * y
-    prompt = f"Fact1: box count is {x}. Fact2: each box has {y} items. Total items is"
-    return _row("multihop", "digits", split, prompt, str(z), str(z + x))
-
-
-def _multihop_words(rng: random.Random, split: str) -> SkillExample:
-    rooms = rng.randint(2, 5)
-    beds = rng.randint(2, 4)
-    total = rooms * beds
-    prompt = f"The inn has {rooms} rooms. Each room has {beds} beds. How many beds in total?"
-    return _row("multihop", "words", split, prompt, str(total), str(total + 1))
-
-
-def _multihop_code(rng: random.Random, split: str) -> SkillExample:
-    w = rng.randint(2, 6)
-    h = rng.randint(2, 6)
-    area = w * h
-    prompt = f"w={w}; h={h}; area=w*h; print("
-    return _row("multihop", "code", split, prompt, str(area), str(area + w))
-
-
-def _apply_rule_digits(rng: random.Random, split: str) -> SkillExample:
-    x = rng.randint(2, 12)
-    prompt = f"Rule: double then add 1. Input {x}. Output is"
-    good = 2 * x + 1
-    return _row("apply_rule", "digits", split, prompt, str(good), str(2 * x))
-
-
-def _apply_rule_words(rng: random.Random, split: str) -> SkillExample:
-    x = rng.randint(3, 10)
-    prompt = f"Take {x}, multiply by two, then add one. The final count is"
-    good = 2 * x + 1
-    return _row("apply_rule", "words", split, prompt, str(good), str(2 * x + 2))
-
-
-def _apply_rule_code(rng: random.Random, split: str) -> SkillExample:
-    x = rng.randint(2, 9)
-    prompt = f"x={x}; y=x*2+1; print("
-    good = 2 * x + 1
-    return _row("apply_rule", "code", split, prompt, str(good), str(good - 1))
-
-
-def _track_state_digits(rng: random.Random, split: str) -> SkillExample:
-    x = rng.randint(1, 8)
-    d1 = rng.randint(1, 4)
-    d2 = rng.randint(1, 3)
-    final = x + d1 - d2
-    prompt = f"x={x}. x+= {d1}. x-= {d2}. x is now"
-    return _row("track_state", "digits", split, prompt, str(final), str(final + 1))
-
-
-def _track_state_words(rng: random.Random, split: str) -> SkillExample:
-    x = rng.randint(2, 10)
-    d1 = rng.randint(1, 3)
-    d2 = 1
-    final = x + d1 - d2
-    prompt = f"Counter starts at {x}. It goes up {d1}, then down {d2}. The counter reads"
-    return _row("track_state", "words", split, prompt, str(final), str(final + 2))
-
-
-def _track_state_code(rng: random.Random, split: str) -> SkillExample:
-    x = rng.randint(2, 9)
-    d1 = rng.randint(1, 4)
-    final = x + d1
-    prompt = f"x={x}; x+={d1}; print("
-    return _row("track_state", "code", split, prompt, str(final), str(final - 1))
-
-
-_GENERATORS: dict[str, dict[SurfaceForm, Callable[[random.Random, str], SkillExample]]] = {
-    "carry": {"digits": _carry_digits, "words": _carry_words, "code": _carry_code},
-    "compare": {"digits": _compare_digits, "words": _compare_words, "code": _compare_code},
-    "multihop": {"digits": _multihop_digits, "words": _multihop_words, "code": _multihop_code},
-    "apply_rule": {"digits": _apply_rule_digits, "words": _apply_rule_words, "code": _apply_rule_code},
-    "track_state": {"digits": _track_state_digits, "words": _track_state_words, "code": _track_state_code},
+_GENERATORS = {
+    "retrieval": _episode_retrieval,
+    "binding": _episode_binding,
+    "local_compute": _episode_local_compute,
+    "position_format": _episode_position_format,
+    "commitment": _episode_commitment,
 }
-
-
-def _off_target(rng: random.Random, split: str, n: int) -> list[SkillExample]:
-    colors = ("red", "blue", "green", "gold", "gray")
-    rows: list[SkillExample] = []
-    for _ in range(n):
-        color = rng.choice(colors)
-        wrong = rng.choice([c for c in colors if c != color])
-        prompt = f"Name the color: {color}."
-        rows.append(
-            SkillExample(
-                skill=OFF_TARGET_SKILL,
-                split=split,
-                prompt=prompt,
-                answer=color,
-                corrupted=wrong,
-                task="color_name",
-                checker="exact",
-                meta={"primitive": "off_target"},
-            )
-        )
-    return rows
 
 
 def build_primitive_suite(
@@ -215,27 +152,26 @@ def build_primitive_suite(
     forbidden_texts: list[str] | None = None,
     ngram: int = 8,
 ) -> dict[str, list[SkillExample]]:
-    """Build train/val examples for one primitive plus off-target controls."""
     _ = primitive_spec(primitive_id)
     rng = random.Random(int(seed) + hash(primitive_id) % 10_000)
-    gens = _GENERATORS[primitive_id]
+    gen = _GENERATORS[primitive_id]
     rows: dict[str, list[SkillExample]] = {OFF_TARGET_SKILL: []}
     for surface in surfaces:
-        skill = _skill_name(primitive_id, surface)
+        skill = f"prim_{primitive_id}_{surface}"
         rows[skill] = []
-        gen = gens[surface]
         for _ in range(n_train_per_surface):
-            rows[skill].append(gen(rng, "train"))
+            rows[skill].append(gen(rng, "train", surface))
         for _ in range(n_val_per_surface):
-            rows[skill].append(gen(rng, "val"))
-    rows[OFF_TARGET_SKILL] = _off_target(rng, "train", n_off_target_train) + _off_target(rng, "val", n_off_target_val)
+            rows[skill].append(gen(rng, "val", surface))
+    rows[OFF_TARGET_SKILL] = [
+        off_target_episode(rng, "train") for _ in range(n_off_target_train)
+    ] + [off_target_episode(rng, "val") for _ in range(n_off_target_val)]
     forbidden = list(forbidden_texts or [])
     for other in PRIMITIVE_IDS:
         if other == primitive_id:
             continue
         rng_other = random.Random(int(seed) + hash(other) % 997)
-        gen = _GENERATORS[other]["digits"]
-        item = gen(rng_other, "train")
+        item = _GENERATORS[other](rng_other, "train", surfaces[0])
         forbidden.append(f"{item.prompt} {item.answer}")
     cleaned: dict[str, list[SkillExample]] = {}
     for skill, skill_rows in rows.items():
@@ -245,6 +181,7 @@ def build_primitive_suite(
 
 def suite_summary(examples: dict[str, list[SkillExample]]) -> dict:
     by_primitive: dict[str, dict[str, int]] = {}
+    step_counts: dict[str, int] = {}
     for skill, rows in examples.items():
         for item in rows:
             prim = str((item.meta or {}).get("primitive") or skill)
@@ -252,8 +189,12 @@ def suite_summary(examples: dict[str, list[SkillExample]]) -> dict:
             bucket = by_primitive.setdefault(prim, {})
             key = f"{item.split}_{surface}"
             bucket[key] = bucket.get(key, 0) + 1
+            for step in (item.meta or {}).get("steps") or []:
+                name = str(step.get("primitive") or prim)
+                step_counts[name] = step_counts.get(name, 0) + 1
     return {
         "skills": {skill: len(rows) for skill, rows in examples.items()},
         "by_primitive": by_primitive,
+        "step_tags": step_counts,
         "total": sum(len(rows) for rows in examples.values()),
     }

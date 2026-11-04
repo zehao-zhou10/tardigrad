@@ -80,6 +80,18 @@ def run_smoke(config: dict, out_dir: Path) -> dict:
     model.to(device)
     ledger = PassLedger()
 
+    from tardigrad.primitives.step_metrics import baseline_table, measure_primitive_step_accuracy
+
+    step_table = baseline_table(
+        model,
+        tokenizer,
+        max_length=max_length,
+        n_train_per_surface=n_train,
+        n_val_per_surface=n_val,
+        seed=seed,
+    )
+    step_by_primitive: dict[str, dict] = {}
+
     started = time.perf_counter()
     reports: dict[str, dict] = {}
     peer_names: dict[str, list[str]] = {}
@@ -93,7 +105,17 @@ def run_smoke(config: dict, out_dir: Path) -> dict:
             seed=seed,
         )
         suite_sizes[primitive_id] = suite_summary(examples)
-        batches = examples_to_batches(tokenizer, examples, max_length=max_length)
+        batches = examples_to_batches(
+            tokenizer, examples, max_length=max_length, focus_primitive=primitive_id
+        )
+        step_by_primitive[primitive_id] = measure_primitive_step_accuracy(
+            model,
+            tokenizer,
+            examples,
+            primitive_id=primitive_id,
+            max_length=max_length,
+            split="val",
+        )
         discover_cfg = {
             "primitive_id": primitive_id,
             "circuit_size": circuit_size,
@@ -103,7 +125,15 @@ def run_smoke(config: dict, out_dir: Path) -> dict:
             "unit_kinds": ["head", "mlp"],
             "seed": seed,
         }
-        discovery = discover_primitive_circuit(model, examples, batches, ledger, discover_cfg)
+        discovery = discover_primitive_circuit(
+            model,
+            examples,
+            batches,
+            ledger,
+            discover_cfg,
+            tokenizer=tokenizer,
+            max_length=max_length,
+        )
         from tardigrad.circuits.structures import parse_structure
         from tardigrad.primitives.proof import _structure_names
 
@@ -117,6 +147,10 @@ def run_smoke(config: dict, out_dir: Path) -> dict:
             ledger,
             seed=seed,
             peer_circuit_names=peers,
+            tokenizer=tokenizer,
+            examples=examples,
+            max_length=max_length,
+            focus_primitive=primitive_id,
         )
         skill_batches = [
             {
@@ -147,6 +181,11 @@ def run_smoke(config: dict, out_dir: Path) -> dict:
         payload = {
             "primitive_id": primitive_id,
             "suite": suite_sizes[primitive_id],
+            "step_accuracy": {
+                "table": step_table,
+                "by_primitive": step_by_primitive,
+                "focus": step_by_primitive.get(primitive_id),
+            },
             "discovery": discovery,
             "proof": proof,
             "stage_b": stage_b,
@@ -159,6 +198,8 @@ def run_smoke(config: dict, out_dir: Path) -> dict:
     summary = {
         "primitives": primitive_ids,
         "suite_sizes": suite_sizes,
+        "step_accuracy_table": step_table,
+        "step_accuracy_by_primitive": step_by_primitive,
         "reports": reports,
         "compute": ledger.to_record(model.num_parameters(), objective="primitive_smoke", wall_seconds=wall, gpu=False),
         "gpu_estimates": estimate_gpu_hours(n_seeds_stage_b=int(smoke_cfg.get("stage_b_seeds") or 2)),

@@ -35,6 +35,7 @@ class TokenBatch:
     corrupted_prompt_len: int
     metric: str = "logprob"  # logprob or ppl; both are higher-better logprob here
     score_start: int | None = None  # if set, score answer tokens from this index (CCA divergence)
+    step_token_indices: tuple[int, ...] | None = None  # per-step primitive token positions
 
 
 def _device(model: nn.Module) -> torch.device:

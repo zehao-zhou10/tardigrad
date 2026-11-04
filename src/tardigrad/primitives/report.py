@@ -52,6 +52,27 @@ def write_primitive_proof_report(out_dir: Path, payload: dict) -> tuple[Path, Pa
         for peer, value in overlap.items():
             lines.append(f"- {peer}: {value:.3f}")
     stage_b = payload.get("stage_b") or {}
+    step_acc = payload.get("step_accuracy") or {}
+    if step_acc:
+        lines.extend(["", "## Base per-step accuracy (teacher-forced, val)", ""])
+        lines.append("| primitive | per-step acc | 95% CI | N step tokens | N steps | predicted full | observed full |")
+        lines.append("| --- | ---: | --- | ---: | ---: | ---: | ---: |")
+        for row in step_acc.get("table") or []:
+            ci = f"[{row.get('per_step_ci_lo', 0):.3f}, {row.get('per_step_ci_hi', 0):.3f}]"
+            lines.append(
+                f"| {row.get('primitive')} | {row.get('per_step_acc', 0):.3f} | {ci} | "
+                f"{row.get('n_step_tokens', 0)} | {row.get('max_n_steps', '-')} | "
+                f"{row.get('predicted_full_success', 0):.3f} | {row.get('observed_full_success', 0):.3f} |"
+            )
+        lines.extend(["", "### Compounding detail", ""])
+        for prim, detail in (step_acc.get("by_primitive") or {}).items():
+            lines.append(f"**{prim}**")
+            for row in detail.get("compounding") or []:
+                lines.append(
+                    f"- n={row.get('n_steps')}: predicted={row.get('predicted_success', 0):.3f} "
+                    f"observed={row.get('observed_success', 0):.3f} (episodes={row.get('n_episodes')})"
+                )
+            lines.append("")
     if stage_b:
         lines.extend(["", "## Stage B arms", ""])
         for arm_name in (stage_b.get("arms") or {}):
