@@ -808,22 +808,46 @@ def _sae(model, tokenizer, op, ledger) -> dict:
     return run_sae_edit(model, tokenizer, op, ledger)
 
 
+_CIRCUIT_DISCOVERY_CFG_KEYS = (
+    "unit_kinds",
+    "unit_sample",
+    "structure_modes",
+    "mask_steps",
+    "mask_lr",
+    "mask_sparsity",
+    "subspace_rank",
+    "reasoning_skills",
+    "neuron_group_size",
+    "circuit_size",
+    "top_k",
+    "seed",
+)
+
+
+def _circuit_discovery_cfg(op: dict, edit_cfg: dict, skills: list[str]) -> dict:
+    merged = dict(edit_cfg)
+    merged.update(op)
+    cfg: dict = {"skills": skills}
+    for key in _CIRCUIT_DISCOVERY_CFG_KEYS:
+        if key in merged and merged[key] is not None:
+            cfg[key] = merged[key]
+    cfg["circuit_size"] = int(cfg.get("circuit_size") or cfg.get("top_k") or 8)
+    cfg["neuron_group_size"] = int(cfg.get("neuron_group_size") or 0)
+    cfg["seed"] = int(cfg.get("seed") or 0)
+    return cfg
+
+
 def _circuit_discover(model, tokenizer, op, examples, report, ledger, edit_cfg, focus, max_length) -> dict:
     from tardigrad.circuits.discovery import discover_circuit
     from tardigrad.circuits.report import write_circuit_report
 
-    skills = list(op.get("skills") or edit_cfg.get("reasoning_skills") or [focus])
+    skills = list(op.get("skills") or edit_cfg.get("skills") or edit_cfg.get("reasoning_skills") or [focus])
     batches = {
         skill: [tokenize_example(tokenizer, item, max_length) for item in rows if item.split == "train"]
         for skill, rows in examples.items()
         if skill in skills or not op.get("skills")
     }
-    cfg = {
-        "skills": skills,
-        "circuit_size": int(op.get("circuit_size") or op.get("top_k") or 8),
-        "neuron_group_size": int(op.get("neuron_group_size") or 0),
-        "seed": int(op.get("seed") or 0),
-    }
+    cfg = _circuit_discovery_cfg(op, edit_cfg, skills)
     payload = discover_circuit(model, batches, ledger, cfg)
     out = Path(str(op.get("circuit_dir") or "circuit_report"))
     write_circuit_report(out, payload)
@@ -847,12 +871,7 @@ def _circuit_replace(model, tokenizer, op, examples, report, ledger, edit_cfg, f
             skill: [tokenize_example(tokenizer, item, max_length) for item in rows if item.split == "train"]
             for skill, rows in examples.items()
         }
-        cfg = {
-            "skills": skills,
-            "circuit_size": int(op.get("circuit_size") or op.get("top_k") or 8),
-            "neuron_group_size": int(op.get("neuron_group_size") or 0),
-            "seed": int(op.get("seed") or 0),
-        }
+        cfg = _circuit_discovery_cfg(op, edit_cfg, skills)
         circuit_report = discover_circuit(model, batches, ledger, cfg)
         out = Path(str(op.get("circuit_dir") or "circuit_report"))
         write_circuit_report(out, circuit_report)
