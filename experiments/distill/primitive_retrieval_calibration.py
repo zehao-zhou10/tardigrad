@@ -258,6 +258,8 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
             "ok": True,
             "probe_gpu_hours": gpu_probe,
             "discovery_keys": list(discovery.keys()),
+            "structure_summary": _structure_summary(discovery.get("structure") or {}),
+            "validation_score": (discovery.get("validation") or {}).get("score"),
             "split_counts": counts,
             "baseline": baseline,
             "extrapolation": extrap,

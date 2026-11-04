@@ -17,7 +17,6 @@ label_free:
   probe_max_train_items: 48
   probe_max_batches_per_skill: 4
   n_clusters: 5
-  probe_max_batches_per_skill: 4
   data:
     n_discovery_per_surface: 4
     n_confirmation_per_surface: 2

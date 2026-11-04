@@ -53,12 +53,59 @@ def extrapolate_gpu_hours(
     probe_mask_steps: int,
     full_mask_steps: int,
     parallel_share: float = 0.55,
-) -> float:
+) -> dict:
     unit_ratio = (full_unit_sample or 480) / max(1, probe_unit_sample)
     mask_ratio = full_mask_steps / max(1, probe_mask_steps)
-    # Clustering adds ~25% on top of discovery wall.
-    total = probe_hours * unit_ratio * (0.7 + 0.3 * mask_ratio) * 1.25
-    return total / max(parallel_share, 0.1)
+    discovery = probe_hours * unit_ratio * (0.7 + 0.3 * mask_ratio)
+    clustering = discovery * 0.25
+    total = (discovery + clustering) / max(parallel_share, 0.1)
+    return {
+        "probe_gpu_h": probe_hours,
+        "discovery_gpu_h": discovery,
+        "clustering_gpu_h": clustering,
+        "total_gpu_h": total,
+        "within_4_gpu_h": total <= 4.0,
+    }
+
+
+def _structure_summary(structure: dict) -> dict:
+    kind = structure.get("kind")
+    if kind == "component_set":
+        comps = structure.get("components") or []
+        layers = []
+        for name in comps:
+            if str(name).startswith("L"):
+                layers.append(int(str(name)[1:].split(".")[0]))
+        return {
+            "kind": kind,
+            "size": len(comps),
+            "layer_span": [min(layers), max(layers)] if layers else None,
+            "components": comps[:20],
+        }
+    if kind == "neuron_mask":
+        mask = structure.get("mask") or {}
+        return {"kind": kind, "size": len(mask)}
+    if kind == "low_rank_subspace":
+        sub = structure.get("subspace") or {}
+        layers = sub.get("layers") or []
+        return {
+            "kind": kind,
+            "rank": sub.get("rank"),
+            "n_layers": len(layers),
+            "layer_span": [min(layers), max(layers)] if layers else None,
+        }
+    return {"kind": kind}
+
+
+def _cap_probe_batches(batches: dict, cap: int) -> dict:
+    trimmed: dict = {}
+    for skill, rows in batches.items():
+        if not rows:
+            continue
+        discovery = [row for row in rows if str(row.split) == "discovery"]
+        other = [row for row in rows if str(row.split) != "discovery"]
+        trimmed[skill] = discovery[:cap] + other
+    return trimmed
 
 
 def _write_probe_json(out_dir: Path, payload: dict) -> None:
@@ -102,9 +149,8 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
     pools = ("discovery",) if probe else ("discovery", "confirmation", "held_out_eval")
     batches = _build_batches(tokenizer, examples, max_length, pools=("discovery", "confirmation", "held_out_eval"))
     if probe:
-        batches = {k: v for k, v in batches.items() if v}
-        for skill in list(batches.keys()):
-            batches[skill] = batches[skill][: int(run_cfg.get("probe_max_batches_per_skill") or 6)]
+        cap = int(run_cfg.get("probe_max_batches_per_skill") or 6)
+        batches = _cap_probe_batches({k: v for k, v in batches.items() if v}, cap)
 
     discover_cfg = {
         "circuit_size": int(run_cfg.get("circuit_size") or 8),
@@ -129,14 +175,21 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
     discover_cfg["progress_every"] = int(run_cfg.get("progress_every") or 5)
     progress.line("discovery_start", probe=probe)
     result = discover_and_cluster(model, batches, examples, examples, ledger, discover_cfg)
-    progress.line("discovery_done")
+    progress.line("discovery_done", n_clusters=len(result.get("clusters") or []))
     gpu_h = (time.perf_counter() - t0) / 3600.0
+    discovery = result.get("discovery") or {}
+    structure = discovery.get("structure") or {}
     payload = {
         "split_counts": counts,
         "gpu_hours": gpu_h,
+        "probe_gpu_hours": gpu_h,
+        "held_out_eval_items": int(result.get("held_out_eval_items") or 0),
+        "n_held_out_batches": int(result.get("n_held_out_batches") or 0),
+        "cluster_quality": result.get("cluster_quality"),
+        "structure_summary": result.get("structure_summary") or _structure_summary(structure),
+        "discovery_structure": structure,
         "n_clusters": len(result.get("clusters") or []),
         "clusters": result.get("clusters"),
-        "discovery_structure": (result.get("discovery") or {}).get("structure"),
     }
     if probe:
         extrap = extrapolate_gpu_hours(
@@ -147,8 +200,9 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
             full_mask_steps=int(run_cfg.get("mask_steps") or 16),
         )
         payload["ok"] = True
-        payload["extrapolated_gpu_hours_parallel"] = extrap
-        payload["within_5_5h_wall"] = extrap <= 5.5
+        payload["extrapolation"] = extrap
+        payload["total_gpu_h"] = extrap["total_gpu_h"]
+        payload["within_4_gpu_h"] = extrap["within_4_gpu_h"]
         _write_probe_json(out_dir, payload)
         return payload
     (out_dir / "label_free_report.json").write_text(json.dumps({**payload, **result}, indent=2, default=str) + "\n")

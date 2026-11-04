@@ -7,9 +7,11 @@ from typing import Any
 
 from torch import nn
 
-from tardigrad.circuits.discovery import discover_circuit, validate_structure
+from tardigrad.circuits.discovery import discover_circuit, validate_structure, _units_by_name
+from tardigrad.circuits.label_free_metrics import stability_report
 from tardigrad.circuits.metrics import bootstrap_ci
-from tardigrad.circuits.patching import default_units, unit_mean_ablation_effect
+from tardigrad.circuits.patch_cache import warm_item_patch_caches, unit_mean_ablation_cached
+from tardigrad.circuits.patching import default_units, patch_recovery_fraction
 from tardigrad.circuits.structures import CircuitStructure
 from tardigrad.edit.accounting import PassLedger
 from tardigrad.edit.data import SkillExample
@@ -27,15 +29,19 @@ def unit_ablation_profile(
     *,
     tokenizer,
     max_length: int,
+    caches: list | None = None,
 ) -> dict[str, float]:
     lookup = {u.name: u for u in units}
     unit = lookup.get(unit_name)
     if unit is None:
         return {}
     buckets: dict[str, list[float]] = {}
-    for example, item in pairs:
+    if caches is None:
+        batch_list = [batch for _, batch in pairs]
+        caches = warm_item_patch_caches(model, batch_list, units, ledger, neuron_group_size=0)
+    for (example, item), cache in zip(pairs, caches):
         key = _example_bucket(example, item, tokenizer=tokenizer, max_length=max_length)
-        drop = unit_mean_ablation_effect(model, item, unit, units, ledger)
+        drop = unit_mean_ablation_cached(model, item, unit, cache, ledger)
         buckets.setdefault(key, []).append(float(drop))
     return {key: float(sum(vals) / max(1, len(vals))) for key, vals in buckets.items()}
 
@@ -137,6 +143,24 @@ def label_overlap_scores(
     return {pid: float(totals[pid] / total) for pid in PRIMITIVE_IDS}
 
 
+def _mean_ablation_drop_cached(
+    model: nn.Module,
+    items: list[TokenBatch],
+    caches: list,
+    units: list,
+    names: list[str],
+    ledger: PassLedger,
+) -> list[float]:
+    circuit_units = _units_by_name(units, names)
+    drops: list[float] = []
+    for item, cache in zip(items, caches):
+        total = 0.0
+        for unit in circuit_units:
+            total += unit_mean_ablation_cached(model, item, unit, cache, ledger)
+        drops.append(float(total))
+    return drops
+
+
 def confirm_cluster_vs_random(
     model: nn.Module,
     items: list[TokenBatch],
@@ -144,27 +168,116 @@ def confirm_cluster_vs_random(
     cluster_names: list[str],
     random_names: list[str],
     ledger: PassLedger,
+    *,
+    caches: list | None = None,
 ) -> dict[str, Any]:
-    lookup = {u.name: u for u in units}
-    circuit = [lookup[n] for n in cluster_names if n in lookup]
-    random_u = [lookup[n] for n in random_names if n in lookup]
-    circuit_drops: list[float] = []
-    random_drops: list[float] = []
-    for item in items:
-        base_drop = 0.0
-        rand_drop = 0.0
-        for unit in circuit:
-            base_drop += unit_mean_ablation_effect(model, item, unit, units, ledger)
-        for unit in random_u:
-            rand_drop += unit_mean_ablation_effect(model, item, unit, units, ledger)
-        circuit_drops.append(float(base_drop))
-        random_drops.append(float(rand_drop))
+    if caches is None:
+        caches = warm_item_patch_caches(model, items, units, ledger, neuron_group_size=0)
+    circuit_drops = _mean_ablation_drop_cached(model, items, caches, units, cluster_names, ledger)
+    random_drops = _mean_ablation_drop_cached(model, items, caches, units, random_names, ledger)
     c_ci = bootstrap_ci(circuit_drops, seed=0)
     r_ci = bootstrap_ci(random_drops, seed=1)
     return {
         "cluster_ablation": c_ci,
         "random_ablation": r_ci,
         "cluster_beats_random": float(c_ci["mean"]) > float(r_ci["hi"]),
+    }
+
+
+def cluster_held_out_proof(
+    model: nn.Module,
+    held_pairs: list[tuple[SkillExample, TokenBatch]],
+    units: list,
+    cluster_names: list[str],
+    random_names: list[str],
+    ledger: PassLedger,
+    *,
+    tokenizer,
+    max_length: int,
+    dominant_step_label: str | None,
+    seed: int,
+) -> dict[str, Any]:
+    if not held_pairs:
+        return {"n_held_out_items": 0}
+    held_items = [batch for _, batch in held_pairs]
+    caches = warm_item_patch_caches(model, held_items, units, ledger, neuron_group_size=0)
+    cache_by_id = {id(batch): cache for (_, batch), cache in zip(held_pairs, caches)}
+    own_items: list[TokenBatch] = []
+    other_step_items: list[TokenBatch] = []
+    for example, batch in held_pairs:
+        bucket = _example_bucket(example, batch, tokenizer=tokenizer, max_length=max_length)
+        if not bucket.startswith("step:"):
+            continue
+        prim = bucket.split(":", 1)[-1]
+        if dominant_step_label and prim == dominant_step_label:
+            own_items.append(batch)
+        else:
+            other_step_items.append(batch)
+    target_items = own_items or held_items
+    off_items = other_step_items or held_items
+
+    def _caches_for(items: list[TokenBatch]) -> list:
+        return [cache_by_id[id(b)] for b in items]
+
+    target_circuit = _mean_ablation_drop_cached(
+        model, target_items, _caches_for(target_items), units, cluster_names, ledger
+    )
+    target_random = _mean_ablation_drop_cached(
+        model, target_items, _caches_for(target_items), units, random_names, ledger
+    )
+    off_circuit = _mean_ablation_drop_cached(
+        model, off_items, _caches_for(off_items), units, cluster_names, ledger
+    )
+    off_random = _mean_ablation_drop_cached(
+        model, off_items, _caches_for(off_items), units, random_names, ledger
+    )
+    necessity = {
+        "target_circuit": bootstrap_ci(target_circuit, seed=seed),
+        "target_random": bootstrap_ci(target_random, seed=seed + 1),
+        "off_target_circuit": bootstrap_ci(off_circuit, seed=seed + 2),
+        "off_target_random": bootstrap_ci(off_random, seed=seed + 3),
+        "necessity_gap": bootstrap_ci(
+            [c - r for c, r in zip(target_circuit, target_random, strict=False)],
+            seed=seed + 4,
+        ),
+        "specificity_gap": bootstrap_ci(
+            [c - o for c, o in zip(target_circuit, off_circuit, strict=False)],
+            seed=seed + 5,
+        ),
+    }
+    necessity["necessity_beats_random"] = float(necessity["target_circuit"]["mean"]) > float(
+        necessity["target_random"]["hi"]
+    )
+    circuit_units = _units_by_name(units, cluster_names)
+    recoveries: list[float] = []
+    for item in target_items:
+        stats = patch_recovery_fraction(model, item, circuit_units, ledger, neuron_group_size=0)
+        recoveries.append(float(stats.get("recovery_full") or 0.0))
+    sufficiency = {"recovery": bootstrap_ci(recoveries, seed=seed + 6), "n": len(target_items)}
+    specificity: dict[str, Any] = {}
+    if own_items and other_step_items:
+        own_drops = _mean_ablation_drop_cached(
+            model, own_items, _caches_for(own_items), units, cluster_names, ledger
+        )
+        other_drops = _mean_ablation_drop_cached(
+            model, other_step_items, _caches_for(other_step_items), units, cluster_names, ledger
+        )
+        specificity = {
+            "own_step_ablation": bootstrap_ci(own_drops, seed=seed + 7),
+            "other_step_ablation": bootstrap_ci(other_drops, seed=seed + 8),
+            "own_vs_other_gap": bootstrap_ci(
+                [o - t for o, t in zip(own_drops, other_drops, strict=False)],
+                seed=seed + 9,
+            ),
+        }
+    return {
+        "n_held_out_items": len(held_items),
+        "n_own_step_items": len(own_items),
+        "n_other_step_items": len(other_step_items),
+        "dominant_step_label": dominant_step_label,
+        "necessity": necessity,
+        "sufficiency": sufficiency,
+        "specificity": specificity,
     }
 
 
@@ -218,7 +331,11 @@ def discover_and_cluster(
     ranked = sorted(component_rows, key=lambda r: abs(float(r.get("patch_effect") or 0.0)), reverse=True)[:top_n]
     max_length = int(cfg.get("max_length") or 128)
     tokenizer = cfg.get("_tokenizer")
-    profiles = {}
+    profiles: dict[str, dict[str, float]] = {}
+    profile_caches = None
+    if train_pairs and tokenizer is not None:
+        batch_list = [batch for _, batch in train_pairs]
+        profile_caches = warm_item_patch_caches(model, batch_list, units, ledger, neuron_group_size=0)
     for r in ranked:
         if tokenizer is None:
             continue
@@ -230,16 +347,29 @@ def discover_and_cluster(
             ledger,
             tokenizer=tokenizer,
             max_length=max_length,
+            caches=profile_caches,
         )
     k = int(cfg.get("n_clusters") or 5)
     seed = int(cfg.get("seed") or 0)
+    stability_seeds = tuple(cfg.get("cluster_stability_seeds") or (seed, seed + 17))
+    cluster_quality = stability_report(
+        profiles,
+        k=k,
+        seeds=(int(stability_seeds[0]), int(stability_seeds[1])),
+        cluster_fn=cluster_units,
+    )
     clusters_raw = cluster_units(profiles, k=k, seed=seed)
     budget = int(cfg.get("circuit_size") or 8)
-    held_items = []
-    for skill, rows in batches.items():
-        for row in rows:
-            if str(row.split) in ("held_out_eval", "confirmation"):
-                held_items.append(row)
+    held_pairs = [
+        (ex, batch)
+        for ex, batch in align_example_batch_pairs(examples, batches)
+        if str(batch.split) == "held_out_eval"
+    ]
+    held_items = [batch for _, batch in held_pairs]
+    held_caches = (
+        warm_item_patch_caches(model, held_items, units, ledger, neuron_group_size=0) if held_items else None
+    )
+    discovery_structure = (report.get("structure") or {}) if isinstance(report, dict) else {}
     cluster_reports: list[dict] = []
     for idx, members in enumerate(clusters_raw):
         chosen = members[:budget]
@@ -250,6 +380,14 @@ def discover_and_cluster(
         rng.shuffle(pool)
         random_names = pool[: len(chosen)] or chosen
         structure = CircuitStructure("component_set", components=chosen)
+        layers = []
+        for name in chosen:
+            if str(name).startswith("L"):
+                layers.append(int(str(name)[1:].split(".")[0]))
+        overlap = label_overlap_scores(chosen, profiles)
+        dominant = max(overlap, key=lambda pid: overlap[pid]) if overlap else None
+        if dominant is not None and float(overlap[dominant]) <= 0.0:
+            dominant = None
         validation = validate_structure(
             model,
             train_items,
@@ -260,27 +398,85 @@ def discover_and_cluster(
             neuron_group_size=int(cfg.get("neuron_group_size") or 0),
             seed=seed + idx,
         )
-        held = confirm_cluster_vs_random(model, held_items, units, chosen, random_names, ledger) if held_items else {}
-        layers = []
-        for name in chosen:
-            if str(name).startswith("L"):
-                layers.append(int(str(name)[1:].split(".")[0]))
+        held_proof = (
+            cluster_held_out_proof(
+                model,
+                held_pairs,
+                units,
+                chosen,
+                random_names,
+                ledger,
+                tokenizer=tokenizer,
+                max_length=max_length,
+                dominant_step_label=dominant,
+                seed=seed + idx * 10,
+            )
+            if held_pairs and tokenizer is not None
+            else {"n_held_out_items": 0}
+        )
+        held_summary = (
+            confirm_cluster_vs_random(
+                model,
+                held_items,
+                units,
+                chosen,
+                random_names,
+                ledger,
+                caches=held_caches,
+            )
+            if held_items
+            else {}
+        )
         cluster_reports.append(
             {
                 "cluster_id": idx,
                 "units": chosen,
                 "size": len(chosen),
                 "layer_span": [min(layers), max(layers)] if layers else None,
-                "label_overlap": label_overlap_scores(chosen, profiles),
+                "label_overlap": overlap,
+                "post_hoc_dominant_label": dominant,
                 "validation": validation,
-                "held_out_vs_random": held,
+                "held_out_proof": held_proof,
+                "held_out_vs_random": held_summary,
                 "profile_keys": sorted({k for n in chosen for k in profiles.get(n, {})}),
             }
         )
     return {
         "discovery": report,
+        "structure_summary": _structure_summary(discovery_structure),
         "unit_profiles": profiles,
+        "cluster_quality": cluster_quality,
         "clusters": cluster_reports,
         "n_train_batches": len(train_items),
         "n_held_out_batches": len(held_items),
+        "held_out_eval_items": len(held_items),
     }
+
+
+def _structure_summary(structure: dict) -> dict:
+    kind = structure.get("kind")
+    if kind == "component_set":
+        comps = structure.get("components") or []
+        layers = []
+        for name in comps:
+            if str(name).startswith("L"):
+                layers.append(int(str(name)[1:].split(".")[0]))
+        return {
+            "kind": kind,
+            "size": len(comps),
+            "layer_span": [min(layers), max(layers)] if layers else None,
+            "components": comps[:20],
+        }
+    if kind == "neuron_mask":
+        mask = structure.get("mask") or {}
+        return {"kind": kind, "size": len(mask)}
+    if kind == "low_rank_subspace":
+        sub = structure.get("subspace") or {}
+        layers = sub.get("layers") or []
+        return {
+            "kind": kind,
+            "rank": sub.get("rank"),
+            "n_layers": len(layers),
+            "layer_span": [min(layers), max(layers)] if layers else None,
+        }
+    return {"kind": kind}
