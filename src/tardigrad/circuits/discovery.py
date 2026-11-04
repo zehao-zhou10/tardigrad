@@ -270,37 +270,18 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
     skip_attribution = bool(cfg.get("skip_attribution"))
     progress = cfg.get("progress")
     rows: list[dict] = []
-    for unit_index, unit in enumerate(units):
-        patch_vals: list[float] = []
-        attr_vals: list[float] = []
-        ablate_vals: list[float] = []
-        for item in train:
-            patch_vals.append(unit_patch_effect(model, item, unit, units, ledger, neuron_group_size=neuron_group_size))
-            if skip_attribution:
-                attr_vals.append(patch_vals[-1])
-            else:
-                attr_vals.append(unit_attribution(model, item, unit, units, ledger, neuron_group_size=neuron_group_size))
-            ablate_vals.append(unit_mean_ablation_effect(model, item, unit, units, ledger))
-        if progress is not None and unit_index % max(1, int(cfg.get("progress_every") or 5)) == 0:
-            progress("discovery_unit_scores", unit=unit_index + 1, n_units=len(units), n_train=len(train))
-        patch_ci = bootstrap_ci(patch_vals, seed=seed)
-        attr_ci = bootstrap_ci(attr_vals, seed=seed + 11)
-        ablate_ci = bootstrap_ci(ablate_vals, seed=seed + 22)
-        rows.append(
-            {
-                "name": unit.name,
-                "kind": unit.kind,
-                "layer": unit.layer,
-                "head": unit.head,
-                "group": unit.group,
-                "patch_effect": patch_ci["mean"],
-                "patch_ci": patch_ci,
-                "attribution": attr_ci["mean"],
-                "attribution_ci": attr_ci,
-                "mean_ablation": ablate_ci["mean"],
-                "mean_ablation_ci": ablate_ci,
-            }
-        )
+    from tardigrad.circuits.patch_cache import score_units_on_items
+
+    rows = score_units_on_items(
+        model,
+        train,
+        units,
+        ledger,
+        neuron_group_size=neuron_group_size,
+        skip_attribution=skip_attribution,
+        progress=progress,
+        progress_every=int(cfg.get("progress_every") or 5),
+    )
     left_effects = {str(row["name"]): float(row["patch_effect"]) for row in rows}
     candidates: list[dict] = []
     if "components" in modes:

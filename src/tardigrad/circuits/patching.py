@@ -155,7 +155,7 @@ def patch_recovery_fraction(
     }
 
 
-def unit_patch_effect(
+def unit_patch_effect_naive(
     model: nn.Module,
     item: TokenBatch,
     unit: CircuitUnit,
@@ -164,7 +164,7 @@ def unit_patch_effect(
     *,
     neuron_group_size: int,
 ) -> float:
-    """Drop in clean score when the corrupted activation is patched into the clean run."""
+    """Uncached patch effect (reference implementation)."""
     baseline = item_baseline_score(model, item, ledger)
     clean_acts = capture_all_activations(model, item.input_ids, units, neuron_group_size=neuron_group_size)
     corrupt_acts = capture_all_activations(model, item.corrupted_ids, units, neuron_group_size=neuron_group_size)
@@ -173,10 +173,27 @@ def unit_patch_effect(
     if corrupt is None:
         return 0.0
     patches = {unit.name: corrupt}
-    with torch.no_grad():
+    with torch.inference_mode():
         with patch_many(model, patches, [unit], neuron_group_size=neuron_group_size):
             patched = float(sequence_score(model, item.input_ids, _score_start(item), ledger).detach())
     return baseline - patched
+
+
+def unit_patch_effect(
+    model: nn.Module,
+    item: TokenBatch,
+    unit: CircuitUnit,
+    units: list[CircuitUnit],
+    ledger: PassLedger,
+    *,
+    neuron_group_size: int,
+    cache=None,
+) -> float:
+    if cache is not None:
+        from tardigrad.circuits.patch_cache import unit_patch_effect_cached
+
+        return unit_patch_effect_cached(model, item, unit, units, cache, ledger, neuron_group_size=neuron_group_size)
+    return unit_patch_effect_naive(model, item, unit, units, ledger, neuron_group_size=neuron_group_size)
 
 
 def unit_attribution(
