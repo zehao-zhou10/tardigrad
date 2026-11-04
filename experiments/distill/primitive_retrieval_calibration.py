@@ -49,10 +49,12 @@ def _structure_summary(structure: dict) -> dict:
     return {"kind": kind}
 
 
-def _score_fn_builder(model, tokenizer, examples, edit_examples, ledger, max_length, max_new, primitive_id):
+def _score_fn_builder(model, tokenizer, examples, edit_by_skill, ledger, max_length, max_new, primitive_id):
     from experiments.distill.edit_factor import score_examples
     from tardigrad.primitives.catalog import PRIMITIVE_IDS
     from tardigrad.primitives.step_metrics import measure_primitive_step_accuracy
+
+    edit_flat = [row for rows in edit_by_skill.values() for row in rows if row.split == "val"]
 
     def score():
         out: dict[str, list[float]] = {}
@@ -82,7 +84,7 @@ def _score_fn_builder(model, tokenizer, examples, edit_examples, ledger, max_len
                 pool="held_out_eval",
             )
             out[f"prim_{other}_off"] = [float(off["per_step_accuracy"]["mean"])]
-        skill_scores = score_examples(model, tokenizer, edit_examples, ledger, max_new, use_chat_template=False)
+        skill_scores = score_examples(model, tokenizer, edit_flat, ledger, max_new, use_chat_template=False)
         for skill, val in skill_scores.items():
             if isinstance(val, (int, float)):
                 out[str(skill)] = [float(val)]
@@ -137,15 +139,14 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
         split=None,
         pool="held_out_eval",
     )
-    edit_examples = load_skills(
+    edit_by_skill = load_skills(
         ["procedural", "gsm8k", "arc", "facts", "general_ppl"],
         n_train=8,
         n_val=8,
         seed=seed,
     )
-    from experiments.distill.edit_factor import score_examples
-
-    base_skill = score_examples(model, tokenizer, edit_examples, ledger, 16, use_chat_template=False)
+    edit_flat = [row for rows in edit_by_skill.values() for row in rows if row.split == "val"]
+    base_skill = score_examples(model, tokenizer, edit_flat, ledger, 16, use_chat_template=False)
     baseline_scores = {k: [float(v)] if isinstance(v, (int, float)) else [0.0] for k, v in base_skill.items()}
     baseline_scores["prim_retrieval"] = [float(baseline["per_step_accuracy"]["mean"])]
     higher = {k: k not in ("general_ppl", "run_on") for k in baseline_scores}
@@ -212,7 +213,7 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
     control_scores = None
     for s in range(seeds_stage_b):
         score_fn = _score_fn_builder(
-            model, tokenizer, examples, edit_examples, ledger, max_length, 16, "retrieval"
+            model, tokenizer, examples, edit_by_skill, ledger, max_length, 16, "retrieval"
         )
         stage = run_primitive_stage_b(
             model,
