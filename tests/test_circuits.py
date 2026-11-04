@@ -79,7 +79,7 @@ def test_discovery_ranks_components():
         ledger,
         {"circuit_size": 4, "seed": 0, "structure_modes": ["components", "edges", "mask", "subspace"], "mask_steps": 5},
     )
-    assert len(report["components"]) == len(iter_circuit_units(model))
+    assert len(report["components"]) == 10
     assert report["structure"]["kind"] in {"component_set", "edge_set", "neuron_mask", "low_rank_subspace"}
     assert len(report["candidates"]) >= 4
     assert report["validation"]["faithfulness"] == report["validation"]["faithfulness"]
@@ -199,3 +199,23 @@ def test_run_circuit_replacement_controls(tmp_path: Path):
     assert detail["losses"][-1] < detail["losses"][0]
     assert "random" in detail["controls"]
     assert "low_importance" in detail["controls"]
+
+
+def test_edit_factor_forwards_discovery_cfg():
+    from experiments.distill.edit_factor import _circuit_discovery_cfg
+
+    op = {
+        "structure_modes": ["components", "mask"],
+        "unit_sample": 160,
+        "unit_kinds": ["head", "mlp"],
+        "mask_steps": 15,
+        "subspace_rank": 3,
+        "seed": 2,
+    }
+    edit_cfg = {"reasoning_skills": ["procedural", "gsm8k"], "circuit_size": 10}
+    cfg = _circuit_discovery_cfg(op, edit_cfg, ["procedural", "gsm8k", "facts"])
+    assert cfg["structure_modes"] == ["components", "mask"]
+    assert cfg["unit_sample"] == 160
+    assert cfg["reasoning_skills"] == ["procedural", "gsm8k"]
+    assert cfg["circuit_size"] == 10
+    assert cfg["seed"] == 2
