@@ -64,33 +64,10 @@ def surgical_reinitialize(
 
 
 def _reasoning_control_batches(skill_batches: list[dict], *, seed: int) -> list[dict]:
-    """Step-by-step style strings without resetting the circuit (data control)."""
-    rng = random.Random(int(seed))
-    rows: list[dict] = []
-    for batch in skill_batches:
-        ids = batch["input_ids"]
-        labels = batch.get("labels")
-        if labels is None:
-            rows.append(batch)
-            continue
-        text_len = int((labels != -100).sum())
-        if text_len < 2:
-            rows.append(batch)
-            continue
-        # Keep prompt tokens; shuffle supervised answer tokens as a harder control.
-        prompt_mask = labels == -100
-        answer_idx = (~prompt_mask).nonzero(as_tuple=False).view(-1).tolist()
-        if len(answer_idx) < 2:
-            rows.append(batch)
-            continue
-        answer_tokens = [int(ids[i]) for i in answer_idx]
-        rng.shuffle(answer_tokens)
-        new_ids = ids.clone()
-        for pos, token in zip(answer_idx, answer_tokens, strict=False):
-            new_ids[pos] = token
-        new_labels = labels.clone()
-        rows.append({"input_ids": new_ids, "labels": new_labels})
-    return rows
+    """Deprecated: shuffled-label sanity control only (negative). Use step_supervision_batches for data_control."""
+    from tardigrad.primitives.step_train import shuffled_label_batches
+
+    return shuffled_label_batches(skill_batches, seed=seed)
 
 
 def _train_arm(

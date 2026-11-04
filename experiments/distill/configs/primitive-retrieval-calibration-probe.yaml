@@ -1,0 +1,21 @@
+name: primitive-retrieval-calibration-probe
+calibration:
+  model: HuggingFaceTB/SmolLM2-135M
+  device: cuda
+  dtype: bfloat16
+  seed: 0
+  max_length: 128
+  circuit_size: 10
+  structure_modes: [components, mask, subspace]
+  mask_steps: 24
+  probe_mask_steps: 12
+  unit_sample: 0
+  probe_unit_sample: 120
+  subspace_rank: 3
+  data:
+    n_discovery: 50
+    n_confirmation_words: 25
+    n_confirmation_code: 25
+    n_stage_b_train: 60
+    n_held_out: 30
+    n_off_target: 20

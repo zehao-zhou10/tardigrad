@@ -40,14 +40,14 @@ def examples_to_batches(
     examples: dict[str, list[SkillExample]],
     *,
     max_length: int,
-    splits: tuple[str, ...] = ("train", "val"),
+    splits: tuple[str, ...] | None = ("train", "val"),
     focus_primitive: str | None = None,
 ) -> dict[str, list[TokenBatch]]:
     found: dict[str, list[TokenBatch]] = {}
     for skill, rows in examples.items():
         found[skill] = []
         for item in rows:
-            if item.split not in splits:
+            if splits is not None and item.split not in splits:
                 continue
             found[skill].append(
                 tokenize_primitive_example(tokenizer, item, max_length, focus_primitive=focus_primitive)

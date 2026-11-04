@@ -1,0 +1,118 @@
+# Resume edit_proposer only (cached localize + directions). Same settings as stage-1 proposer.
+name: screen-stage1-proposer
+free_teacher_vram: false
+stage: 1
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M
+model_revision: unpinned
+
+student:
+  init: base
+
+teacher:
+  base_url: ""
+  model: ""
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 8
+  shots: 1
+  lengths: [2]
+  seed: 11
+
+factors: {}
+
+methods:
+  - name: edit_proposer
+    kind: edit
+    source: answer
+    edit:
+      op: edit_proposer
+      guard: tradeoff
+      focus_skill: procedural
+      card_limit: 0
+      interaction_k: 6
+      corpus_limit: 6
+      rounds: 2
+      proposal_batch: 6
+      repair_k: 2
+      repair_steps: 12
+      repair_lr: 0.001
+      repair_general_frac: 0.5
+      donor: HuggingFaceTB/SmolLM2-135M
+      proposer_backend: opencode
+      opencode_model: opencode-go/deepseek-v4.1-flash
+      router_load: false
+
+edit:
+  device: cuda
+  dtype: bfloat16
+  chat_template: false
+  guard: tradeoff
+  skip_localize: true
+  proposer_backend: opencode
+  opencode_model: opencode-go/deepseek-v4.1-flash
+  router_load: false
+  skills: [procedural, gsm8k, ifeval, arc, general_ppl, facts]
+  items_per_skill: 32
+  val_items: 64
+  search_items: 24
+  facts_train: 32
+  facts_val: 128
+  facts_search: 24
+  facts_budget: 0.02
+  exchange_rate: 1.0
+  ppl_tolerance: 1.0
+  control_facts_slack: 0.0
+  localize_facts: false
+  reasoning_skills: [gsm8k, arc, procedural]
+  max_length: 128
+  top_k_validate: 8
+  max_new: 24
+  min_free_mb: 3500
+  behaviors: [run_on, success, format]
+  focus_skill: procedural
+  proposal_max_tokens: 1200
+  exclude_layers: [0]
+
+budgets:
+  - name: matched
+    max_steps: 20
+    max_tokens: 819200
+
+seeds: [0]
+
+compute:
+  train_token_cap: 819200
+  top_k: 0
+
+decontaminate:
+  ngram: 8
+  download_benchmarks: false
+
+baselines:
+  include_teacher: false
+  include_base: false
+
+train:
+  batch_size: 4
+  grad_accum: 1
+  lr: 1.0e-4
+  lr_scheduler: cosine
+  max_seq_length: 512
+  gradient_checkpointing: true
+
+eval:
+  split: selection
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 20
+  shots: 1
+  lengths: [2]
+  batch_size: 4
+  max_tokens: 24
+
+lm_eval:
+  enabled: false
+  tasks: [gsm8k, ifeval, arc_easy, arc_challenge]

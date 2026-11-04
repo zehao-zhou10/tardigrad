@@ -20,6 +20,7 @@ from tardigrad.circuits.patching import (
     default_units,
     item_baseline_score,
     patch_many,
+    patch_recovery_fraction,
     unit_attribution,
     unit_mean_ablation_effect,
     unit_patch_effect,
@@ -90,6 +91,9 @@ def _validate_component_set(
     random_ablate: list[float] = []
     circuit_patch: list[float] = []
     full_ablate: list[float] = []
+    recovered_diff: list[float] = []
+    gap_vals: list[float] = []
+    degenerate = 0
     for item in items:
         base = item_baseline_score(model, item, ledger)
         for unit in circuit_units:
@@ -107,18 +111,31 @@ def _validate_component_set(
                 full_bad = float(item_baseline_score(model, item, ledger))
         circuit_patch.append(base - patched)
         full_ablate.append(base - full_bad)
+        stats = patch_recovery_fraction(model, item, circuit_units, ledger, neuron_group_size=neuron_group_size)
+        gap = float(stats.get("gap") or 0.0)
+        gap_vals.append(gap)
+        if stats.get("degenerate_gap"):
+            degenerate += 1
+        recovered_diff.append(float(stats.get("all_clean_patch") or patched) - float(stats.get("all_corrupt") or full_bad))
     c_mean, _ = mean_std(circuit_ablate)
     r_mean, _ = mean_std(random_ablate)
     p_mean, _ = mean_std(circuit_patch)
     f_mean, _ = mean_std(full_ablate)
+    gap_mean, _ = mean_std(gap_vals)
+    small_gap = bool(abs(gap_mean) < 0.05 or degenerate > max(0, len(items) // 3))
     return {
         "kind": "component_set",
         "circuit_mean_ablation": bootstrap_ci(circuit_ablate, seed=seed),
         "random_mean_ablation": bootstrap_ci(random_ablate, seed=seed + 1),
         "circuit_patch_drop": bootstrap_ci(circuit_patch, seed=seed + 2),
         "full_corrupt_drop": bootstrap_ci(full_ablate, seed=seed + 3),
+        "patch_recovered_score": bootstrap_ci(recovered_diff, seed=seed + 5),
+        "clean_corrupt_gap": bootstrap_ci(gap_vals, seed=seed + 6),
         "faithfulness": faithfulness(f_mean, c_mean),
         "completeness": completeness(p_mean, f_mean),
+        "faithfulness_note": "ratio can exceed 1 when gap is tiny; use patch_recovered_score",
+        "small_clean_corrupt_gap": small_gap,
+        "degenerate_gap_items": int(degenerate),
         "random_beats_circuit": bool(r_mean > c_mean + 1e-6),
         "score": float(p_mean),
         "ablation_by_skill": _skill_ablation_drops(model, items, units, names, ledger),

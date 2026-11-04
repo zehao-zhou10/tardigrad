@@ -70,6 +70,38 @@ def teacher_forced_step_correct(
     return pred == gold == target.gold_id
 
 
+def teacher_forced_step_margin(
+    model: nn.Module,
+    tokenizer,
+    example: SkillExample,
+    target: StepTokenTarget,
+    ledger: PassLedger | None,
+    *,
+    max_length: int,
+) -> float:
+    from experiments.distill.edit_factor import _fit_pair
+    from tardigrad.primitives.steps import join_targets, steps_from_meta
+
+    steps = steps_from_meta(example.meta)
+    through = join_targets(steps[: target.step_index + 1])
+    full, _ = _fit_pair(tokenizer, example.prompt, through, max_length)
+    if len(full) < 2:
+        return 0.0
+    device = next(model.parameters()).device
+    input_ids = torch.tensor(full[:-1], dtype=torch.long, device=device)
+    gold = int(full[-1])
+    with torch.no_grad():
+        logits = model(input_ids=input_ids.unsqueeze(0)).logits[0, -1]
+        if ledger is not None:
+            ledger.note_forward(int(input_ids.numel()))
+        top2 = torch.topk(logits, k=min(2, logits.numel()))
+        best = int(top2.indices[0].item())
+        second = float(top2.values[1].item()) if top2.values.numel() > 1 else float(top2.values[0].item())
+        if best != gold:
+            return float(logits[gold].item() - top2.values[0].item())
+        return float(logits[gold].item() - second)
+
+
 def measure_primitive_step_accuracy(
     model: nn.Module,
     tokenizer,
@@ -78,15 +110,20 @@ def measure_primitive_step_accuracy(
     primitive_id: str,
     max_length: int,
     ledger: PassLedger | None = None,
-    split: str = "val",
+    split: str | None = "val",
+    pool: str | None = None,
 ) -> dict:
     hits: list[float] = []
+    margins: list[float] = []
     by_episode: list[tuple[int, list[float]]] = []
     for skill, rows in examples.items():
         if skill.endswith("_off_target") or skill == "prim_off_target":
             continue
         for item in rows:
-            if item.split != split:
+            item_pool = str((item.meta or {}).get("pool") or item.split)
+            if pool is not None and item_pool != pool:
+                continue
+            if split is not None and item.split != split and pool is None:
                 continue
             targets = step_token_targets(tokenizer, item, max_length, primitive_id=primitive_id)
             if not targets:
@@ -96,9 +133,13 @@ def measure_primitive_step_accuracy(
                 ok = teacher_forced_step_correct(model, tokenizer, item, target, ledger, max_length=max_length)
                 val = 1.0 if ok else 0.0
                 hits.append(val)
+                margins.append(
+                    teacher_forced_step_margin(model, tokenizer, item, target, ledger, max_length=max_length)
+                )
                 episode_hits.append(val)
             by_episode.append((len(episode_hits), episode_hits))
     per_step = bootstrap_ci(hits, seed=hash(primitive_id) % 10_000)
+    per_margin = bootstrap_ci(margins, seed=hash(primitive_id) % 10_000 + 1)
     compound_rows: list[dict] = []
     for n_steps in sorted({count for count, _ in by_episode if count > 0}):
         subset = [all(hits) for count, hits in by_episode if count == n_steps]
@@ -119,6 +160,7 @@ def measure_primitive_step_accuracy(
     return {
         "primitive_id": primitive_id,
         "per_step_accuracy": per_step,
+        "per_step_margin": per_margin,
         "compounding": compound_rows,
         "n_step_tokens": len(hits),
     }
