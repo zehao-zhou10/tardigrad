@@ -54,6 +54,25 @@ def _units_by_name(units: list[CircuitUnit], names: list[str]) -> list[CircuitUn
     return [lookup[name] for name in names if name in lookup]
 
 
+def _skill_ablation_drops(
+    model: nn.Module,
+    items: list[TokenBatch],
+    units: list[CircuitUnit],
+    names: list[str],
+    ledger: PassLedger,
+) -> dict[str, dict]:
+    """Mean ablation drop on the answer score, grouped by skill."""
+    circuit_units = _units_by_name(units, names)
+    by_skill: dict[str, list[float]] = {}
+    for item in items:
+        base = item_baseline_score(model, item, ledger)
+        drop = 0.0
+        for unit in circuit_units:
+            drop += unit_mean_ablation_effect(model, item, unit, units, ledger)
+        by_skill.setdefault(str(item.skill), []).append(float(drop))
+    return {skill: bootstrap_ci(vals, seed=hash(skill) % 10_000) for skill, vals in by_skill.items()}
+
+
 def _validate_component_set(
     model: nn.Module,
     items: list[TokenBatch],
@@ -102,6 +121,7 @@ def _validate_component_set(
         "completeness": completeness(p_mean, f_mean),
         "random_beats_circuit": bool(r_mean > c_mean + 1e-6),
         "score": float(p_mean),
+        "ablation_by_skill": _skill_ablation_drops(model, items, units, names, ledger),
     }
 
 
@@ -175,13 +195,16 @@ def validate_structure(
         out["kind"] = "neuron_mask"
         return out
     if structure.kind == "low_rank_subspace":
-        return {
-            "kind": "low_rank_subspace",
-            "faithfulness": 0.0,
-            "completeness": 0.0,
-            "random_beats_circuit": False,
-            "score": float(structure.meta.get("mean_score") or 0.0),
-        }
+        layers = [int(layer) for layer in (structure.subspace.get("layers") or [])]
+        names = [f"L{layer}.MLP" for layer in layers[: max(1, structure.budget)]]
+        random_names = _random_control(component_rows, names, seed=seed + 4)
+        out = _validate_component_set(
+            model, items, units, names, random_names, ledger, neuron_group_size=neuron_group_size, seed=seed
+        )
+        out["kind"] = "low_rank_subspace"
+        out["subspace_layers"] = layers
+        out["subspace_rank"] = int(structure.subspace.get("rank") or 0)
+        return out
     raise ValueError(f"unknown structure kind: {structure.kind}")
 
 
@@ -203,16 +226,24 @@ def discover_circuit(
 
 def _discover(model, items_by_skill, ledger, cfg) -> dict:
     units = default_units(model, cfg)
+    kinds = set(str(item) for item in (cfg.get("unit_kinds") or ("head", "mlp")))
+    units = [unit for unit in units if unit.kind in kinds]
+    sample = int(cfg.get("unit_sample") or 0)
+    seed = int(cfg.get("seed") or 0)
+    if sample > 0 and sample < len(units):
+        rng = random.Random(seed + 99)
+        units = rng.sample(units, sample)
     train: list[TokenBatch] = []
-    for skill in cfg.get("skills") or items_by_skill.keys():
+    reasoning = cfg.get("reasoning_skills") or cfg.get("skills")
+    for skill in reasoning or items_by_skill.keys():
         rows = items_by_skill.get(str(skill), [])
         train.extend(item for item in rows if item.split == "train")
+    all_items = [item for rows in items_by_skill.values() for item in rows if item.split == "train"]
     if not train:
-        train = [item for rows in items_by_skill.values() for item in rows if item.split == "train"]
+        train = all_items
     if not train:
         raise ValueError("circuit discovery needs train TokenBatch rows")
     neuron_group_size = int(cfg.get("neuron_group_size") or 0)
-    seed = int(cfg.get("seed") or 0)
     budget = int(cfg.get("circuit_size") or cfg.get("top_k") or 8)
     modes = [str(item) for item in (cfg.get("structure_modes") or ["components", "edges", "mask", "subspace"])]
     rows: list[dict] = []
@@ -250,6 +281,8 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
         validation = validate_structure(
             model, train, units, structure, ledger, component_rows=rows, neuron_group_size=neuron_group_size, seed=seed
         )
+        if all_items != train and names:
+            validation["ablation_by_skill_all"] = _skill_ablation_drops(model, all_items, units, names, ledger)
         candidates.append({"structure": structure.to_dict(), "validation": validation})
     if "edges" in modes:
         edge_structure, edge_rows = discover_edges_global(
@@ -296,6 +329,9 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
             neuron_group_size=neuron_group_size,
             seed=seed + 8,
         )
+        mask_names = masked_unit_names(mask_structure) or list(mask_structure.mask.keys())
+        if all_items != train and mask_names:
+            validation["ablation_by_skill_all"] = _skill_ablation_drops(model, all_items, units, mask_names, ledger)
         candidates.append({"structure": mask_structure.to_dict(), "validation": validation, "mask_detail": mask_detail})
     if "subspace" in modes:
         sub_structure, sub_detail = discover_subspace_global(

@@ -1,0 +1,76 @@
+# Stage A circuit discovery on SmolLM2-135M base (components + mask + subspace).
+name: screen-circuit-discovery-base
+free_teacher_vram: true
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M
+
+student:
+  init: base
+
+seeds: [0]
+budgets:
+  - name: discovery
+
+edit:
+  device: cuda
+  dtype: bfloat16
+  skills: [procedural, gsm8k, arc, general_ppl, facts]
+  items_per_skill: 12
+  val_items: 12
+  search_items: 0
+  facts_train: 24
+  facts_val: 64
+  localize_facts: false
+  reasoning_skills: [procedural, gsm8k, arc]
+  max_length: 128
+  max_new: 16
+  focus_skill: procedural
+  force_rerun: true
+  skip_localize: true
+  unit_kinds: [head, mlp]
+  min_free_mb: 2500
+
+methods:
+  - name: circuit_discovery
+    kind: edit
+    edit:
+      op: circuit_discover
+      circuit_size: 10
+      neuron_group_size: 0
+      structure_modes: [components, mask, subspace]
+      mask_steps: 30
+      mask_lr: 0.05
+      mask_sparsity: 0.015
+      subspace_rank: 3
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 8
+  shots: 1
+  lengths: [2]
+  seed: 11
+
+eval:
+  split: selection
+  tasks: [copy, reverse, add]
+  variants: [gold]
+  n: 4
+  shots: 1
+  lengths: [2]
+  batch_size: 4
+  max_tokens: 16
+  limit: 0
+
+baselines:
+  include_teacher: false
+  include_base: false
+
+compute:
+  top_k: 0
+
+lm_eval:
+  enabled: false
+
+decontaminate:
+  download_benchmarks: false

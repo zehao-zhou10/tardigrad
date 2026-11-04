@@ -8,12 +8,13 @@ import pytest
 import torch
 from torch import nn
 
+from tardigrad.circuits.structures import CircuitStructure
 from tardigrad.circuits.discovery import discover_circuit, select_circuit
 from tardigrad.circuits.patching import patch_recovery_fraction
 from tardigrad.circuits.replacement import reinitialize_targets, run_circuit_replacement
 from tardigrad.circuits.units import iter_circuit_units
 from tardigrad.edit.accounting import PassLedger
-from tardigrad.edit.components import Component, parameter_count
+from tardigrad.edit.components import Component, parameter_count, snapshot_state
 from tardigrad.edit.localize import TokenBatch
 from tardigrad.edit.targeted import TrainTarget
 
@@ -131,6 +132,47 @@ def test_replacement_trains_only_selected_and_freezes_rest():
     for name, param in model.named_parameters():
         if name in frozen:
             assert torch.equal(param, frozen[name])
+
+
+def test_subspace_replacement_trains_coefficients_only():
+    torch.manual_seed(8)
+    model = _tiny_llama()
+    before = snapshot_state(model)
+    _ = discover_circuit(model, {"toy": [_item(10)]}, PassLedger(), {"circuit_size": 2, "seed": 0, "structure_modes": ["subspace"]})
+    structure = CircuitStructure(
+        "low_rank_subspace",
+        subspace={
+            "rank": 2,
+            "layers": [0, 1],
+            "directions": {
+                "0": [[1.0] + [0.0] * 31, [0.0] * 32],
+                "1": [[0.0] * 32, [1.0] + [0.0] * 31],
+            },
+        },
+    )
+    batch = {"input_ids": torch.randint(0, 128, (7,)), "labels": torch.randint(0, 128, (7,))}
+    batch["labels"][:3] = -100
+    from tardigrad.circuits.replacement import run_circuit_replacement
+
+    detail = run_circuit_replacement(
+        model,
+        {"structure": structure.to_dict(), "components": []},
+        [batch],
+        [batch],
+        PassLedger(),
+        steps=15,
+        lr=0.05,
+        seed=0,
+        reinit=True,
+        init_mode="random",
+        score_fn=None,
+    )
+    assert detail["changed"] is True
+    assert detail["trainable"] == 4
+    assert detail["losses"][-1] < detail["losses"][0]
+    after = snapshot_state(model)
+    for key in before:
+        assert torch.equal(before[key], after[key])
 
 
 def test_run_circuit_replacement_controls(tmp_path: Path):

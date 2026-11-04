@@ -215,7 +215,22 @@ def train_subspace(
     return losses
 
 
-def reinit_subspace(adapter: SubspaceAdapter, *, mode: str, seed: int) -> None:
+def subspace_trainable_numel(subspace: dict) -> int:
+    """Trainable scalars: one coefficient per direction per layer."""
+    directions = subspace.get("directions") or {}
+    total = 0
+    for rows in directions.values():
+        total += len(rows)
+    return int(total)
+
+
+def reinit_subspace(
+    adapter: SubspaceAdapter,
+    *,
+    mode: str,
+    seed: int,
+    reinit_directions: bool = False,
+) -> None:
     rng = torch.Generator(device="cpu")
     rng.manual_seed(int(seed))
     with torch.no_grad():
@@ -225,10 +240,13 @@ def reinit_subspace(adapter: SubspaceAdapter, *, mode: str, seed: int) -> None:
                 param.zero_()
             elif mode == "scaled":
                 param.mul_(0.01)
+            elif mode == "keep":
+                continue
             else:
                 param.normal_(0.0, 0.02, generator=rng)
-        for key in adapter.directions:
-            mat = adapter.directions[key]
-            fresh = torch.empty_like(mat)
-            torch.nn.init.orthogonal_(fresh, generator=rng)
-            adapter.directions[key].copy_(fresh)
+        if reinit_directions and mode not in ("keep",):
+            for key in adapter.directions:
+                mat = adapter.directions[key]
+                fresh = torch.empty_like(mat)
+                torch.nn.init.orthogonal_(fresh, generator=rng)
+                adapter.directions[key].copy_(fresh)

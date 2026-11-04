@@ -17,7 +17,14 @@ from tardigrad.circuits.discovery import low_importance_names, select_circuit
 from tardigrad.circuits.edges import endpoint_names
 from tardigrad.circuits.masks import masked_unit_names
 from tardigrad.circuits.structures import CircuitStructure, parse_structure
-from tardigrad.circuits.subspace import random_subspace_like
+from tardigrad.circuits.subspace import (
+    SubspaceAdapter,
+    install_subspace_hooks,
+    random_subspace_like,
+    reinit_subspace,
+    subspace_trainable_numel,
+    train_subspace,
+)
 from tardigrad.circuits.units import parse_unit_name
 
 
@@ -181,13 +188,6 @@ def _train_component_arm(
     return {"detail": detail, "scores": scores, "state": snapshot_state(model), "losses": detail["losses"]}
 
 
-def subspace_layer_targets(structure: CircuitStructure) -> list[TrainTarget]:
-    from tardigrad.edit.components import Component
-
-    layers = [int(layer) for layer in (structure.subspace.get("layers") or [])]
-    return [TrainTarget(Component("mlp", layer)) for layer in layers]
-
-
 def _train_subspace_arm(
     model: nn.Module,
     base: dict,
@@ -202,24 +202,56 @@ def _train_subspace_arm(
     reinit: bool,
     seed: int,
     score_fn,
+    reinit_directions: bool = False,
 ) -> dict:
-    """Train layer MLP weights that carry the fitted subspace (same parameter budget class)."""
-    targets = subspace_layer_targets(structure)
-    if not targets:
+    """Train only low-rank subspace coefficients (directions fixed unless reinit_directions)."""
+    subspace = dict(structure.subspace)
+    if not subspace.get("directions"):
         return {"changed": False, "reason": "empty subspace", "losses": []}
     restore_state(model, base)
+    before = snapshot_state(model)
+    adapter = SubspaceAdapter(subspace)
     if reinit and str(init_mode) != "keep":
-        reinitialize_targets(model, targets, mode=str(init_mode), seed=seed)
-    detail = train_selected(model, mixed, targets, ledger, steps=int(steps), lr=float(lr), optimizer=str(optimizer))
+        reinit_subspace(
+            adapter,
+            mode=str(init_mode),
+            seed=seed,
+            reinit_directions=bool(reinit_directions),
+        )
+    losses = train_subspace(
+        model,
+        adapter,
+        mixed,
+        ledger,
+        steps=int(steps),
+        lr=float(lr),
+        optimizer=str(optimizer),
+    )
+    after = snapshot_state(model)
+    if not all(torch.equal(before[key], after[key]) for key in before):
+        restore_state(model, base)
+        raise RuntimeError("subspace training changed base model weights")
     scores = None
     if score_fn is not None:
+        handles = install_subspace_hooks(model, adapter)
         was = model.training
         model.eval()
         try:
             scores = _copy_scores(score_fn)
         finally:
+            for handle in handles:
+                handle.remove()
             model.train(was)
-    return {"detail": detail, "scores": scores, "state": snapshot_state(model), "losses": detail["losses"]}
+    return {
+        "detail": {
+            "trainable": subspace_trainable_numel(subspace),
+            "layers": list(subspace.get("layers") or []),
+            "rank": int(subspace.get("rank") or 0),
+        },
+        "scores": scores,
+        "state": snapshot_state(model),
+        "losses": losses,
+    }
 
 
 def run_circuit_replacement(
@@ -310,6 +342,7 @@ def run_circuit_replacement(
             "split": str(split),
             "steps": int(steps),
             "optimizer": str(optimizer),
+            "trainable": int(selected["detail"]["trainable"]),
             "losses": selected["losses"],
             "controls": {
                 "random": {"structure": random_structure.to_dict(), "losses": random_arm["losses"], "scores": random_arm["scores"]},

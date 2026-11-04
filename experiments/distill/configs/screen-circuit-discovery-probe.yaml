@@ -1,0 +1,74 @@
+# Timing probe for Stage A (extrapolate before full run).
+name: screen-circuit-discovery-probe
+free_teacher_vram: true
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M
+
+student:
+  init: base
+
+seeds: [0]
+budgets:
+  - name: probe
+
+edit:
+  device: cuda
+  dtype: bfloat16
+  skills: [procedural, gsm8k, arc, general_ppl, facts]
+  items_per_skill: 4
+  val_items: 4
+  search_items: 0
+  facts_train: 8
+  facts_val: 8
+  localize_facts: false
+  reasoning_skills: [procedural, gsm8k, arc]
+  max_length: 128
+  max_new: 16
+  focus_skill: procedural
+  force_rerun: true
+  skip_localize: true
+  unit_kinds: [head, mlp]
+  unit_sample: 160
+
+methods:
+  - name: circuit_discovery
+    kind: edit
+    edit:
+      op: circuit_discover
+      circuit_size: 10
+      neuron_group_size: 0
+      structure_modes: [components, mask, subspace]
+      mask_steps: 15
+      subspace_rank: 3
+
+data:
+  tasks: [copy, reverse, add, multihop, refusal]
+  variants: [gold]
+  n: 8
+  shots: 1
+  lengths: [2]
+  seed: 11
+
+eval:
+  split: selection
+  tasks: [copy]
+  variants: [gold]
+  n: 2
+  shots: 1
+  lengths: [2]
+  batch_size: 2
+  max_tokens: 8
+  limit: 0
+
+baselines:
+  include_teacher: false
+  include_base: false
+
+compute:
+  top_k: 0
+
+lm_eval:
+  enabled: false
+
+decontaminate:
+  download_benchmarks: false
