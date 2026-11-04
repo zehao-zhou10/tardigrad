@@ -12,7 +12,7 @@ calibration:
   subspace_rank: 3
   stage_b_steps: 80
   stage_b_lr: 0.00005
-  stage_b_seeds: 1
+  stage_b_seeds: 2
   data:
     n_discovery: 50
     n_confirmation_words: 25

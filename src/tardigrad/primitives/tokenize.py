@@ -77,6 +77,30 @@ def _missing_example() -> SkillExample:
     return SkillExample("?", "?", "", "", "")
 
 
+def expand_batches_all_step_targets(
+    batches: dict[str, list[TokenBatch]],
+    examples: dict[str, list[SkillExample]],
+    tokenizer,
+    *,
+    max_length: int,
+) -> dict[str, list[TokenBatch]]:
+    """Expand each episode batch to all step-token positions (label-free)."""
+    from tardigrad.primitives.step_metrics import all_step_token_targets
+
+    expanded: dict[str, list[TokenBatch]] = {}
+    for skill, rows in batches.items():
+        expanded[skill] = []
+        items = examples.get(skill, [])
+        for example, batch in _align_batch_examples(items, rows):
+            targets = all_step_token_targets(tokenizer, example, max_length)
+            if not targets:
+                expanded[skill].append(batch)
+                continue
+            for target in targets:
+                expanded[skill].append(replace(batch, score_start=int(target.token_index)))
+    return expanded
+
+
 def expand_batches_for_step_targets(
     batches: dict[str, list[TokenBatch]],
     examples: dict[str, list[SkillExample]],

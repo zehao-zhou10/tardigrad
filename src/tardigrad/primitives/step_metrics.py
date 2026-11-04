@@ -43,6 +43,19 @@ def step_token_targets(tokenizer, example: SkillExample, max_length: int, *, pri
     return found
 
 
+def all_step_token_targets(tokenizer, example: SkillExample, max_length: int) -> list[StepTokenTarget]:
+    """Every tagged step in an episode (all primitives)."""
+    steps = steps_from_meta(example.meta)
+    found: list[StepTokenTarget] = []
+    for step_index in range(len(steps)):
+        full, token_index = _fit_through(tokenizer, example.prompt, steps, step_index, max_length)
+        if token_index >= len(full):
+            continue
+        gold_id = int(full[token_index])
+        found.append(StepTokenTarget(step_index=step_index, token_index=token_index, gold_id=gold_id))
+    return found
+
+
 def teacher_forced_step_correct(
     model: nn.Module,
     tokenizer,

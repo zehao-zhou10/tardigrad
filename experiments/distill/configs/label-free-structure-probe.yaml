@@ -1,0 +1,24 @@
+name: label-free-structure-probe
+label_free:
+  model: HuggingFaceTB/SmolLM2-135M
+  device: cuda
+  dtype: bfloat16
+  seed: 0
+  max_length: 128
+  circuit_size: 8
+  structure_modes: [components, mask, subspace]
+  mask_steps: 16
+  probe_mask_steps: 8
+  unit_sample: 0
+  probe_unit_sample: 80
+  subspace_rank: 3
+  profile_top_units: 24
+  probe_profile_top_units: 12
+  n_clusters: 5
+  probe_max_batches_per_skill: 4
+  data:
+    n_discovery_per_surface: 4
+    n_confirmation_per_surface: 2
+    n_held_out_per_surface: 2
+    reasoning_n_train: 6
+    reasoning_n_val: 4

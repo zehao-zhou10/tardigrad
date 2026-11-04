@@ -93,6 +93,33 @@ def _score_fn_builder(model, tokenizer, examples, edit_by_skill, ledger, max_len
     return score
 
 
+def extrapolate_retrieval_gpu_hours(
+    probe_discovery_h: float,
+    *,
+    probe_unit_sample: int,
+    full_unit_sample: int,
+    probe_mask_steps: int,
+    full_mask_steps: int,
+    stage_b_seeds: int = 2,
+    parallel_share: float = 0.55,
+) -> dict:
+    full_units = full_unit_sample if full_unit_sample > 0 else 480
+    unit_ratio = full_units / max(1, probe_unit_sample)
+    mask_ratio = full_mask_steps / max(1, probe_mask_steps)
+    discovery = probe_discovery_h * unit_ratio * (0.75 + 0.25 * mask_ratio)
+    proof = discovery * 0.22
+    stage_b = discovery * 0.18 * int(stage_b_seeds)
+    total = discovery + proof + stage_b
+    wall_parallel = total / max(parallel_share, 0.1)
+    return {
+        "discovery_gpu_h": discovery,
+        "proof_gpu_h": proof,
+        "stage_b_gpu_h": stage_b,
+        "total_gpu_h": total,
+        "estimated_wall_h_parallel": wall_parallel,
+    }
+
+
 def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
     from tardigrad.edit.accounting import PassLedger
     from tardigrad.edit.data import load_skills
@@ -111,6 +138,8 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
     max_length = int(cal.get("max_length") or 128)
     seed = int(cal.get("seed") or 0)
     seeds_stage_b = int(cal.get("stage_b_seeds") or 1)
+    if os.environ.get("TARDIGRAD_STAGE_B_SEEDS"):
+        seeds_stage_b = int(os.environ["TARDIGRAD_STAGE_B_SEEDS"])
 
     data_cfg = dict(cal.get("data") or {})
     examples = build_retrieval_calibration_splits(
@@ -196,12 +225,26 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
     )
     gpu_probe = (time.perf_counter() - t0) / 3600.0
     if probe:
-        return {
+        extrap = extrapolate_retrieval_gpu_hours(
+            gpu_probe,
+            probe_unit_sample=int(discover_cfg.get("unit_sample") or 120),
+            full_unit_sample=int(cal.get("unit_sample") or 0),
+            probe_mask_steps=int(cal.get("probe_mask_steps") or 12),
+            full_mask_steps=int(cal.get("mask_steps") or 24),
+            stage_b_seeds=int(cal.get("stage_b_seeds") or 2),
+        )
+        seeds = 2 if extrap["estimated_wall_h_parallel"] <= 5.5 else 1
+        payload = {
             "probe_gpu_hours": gpu_probe,
             "discovery_keys": list(discovery.keys()),
             "split_counts": counts,
             "baseline": baseline,
+            "extrapolation": extrap,
+            "recommended_stage_b_seeds": seeds,
+            "within_5_5h_wall_parallel": extrap["estimated_wall_h_parallel"] <= 5.5,
         }
+        (out_dir / "probe.json").write_text(json.dumps(payload, indent=2, default=str) + "\n")
+        return payload
 
     proof = run_proof_battery(
         model,
