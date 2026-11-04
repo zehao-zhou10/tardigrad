@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 
 from tardigrad.edit.data import SkillExample
-from tardigrad.primitives.catalog import OFF_TARGET_SKILL
+from tardigrad.primitives.catalog import OFF_TARGET_SKILL, PRIMITIVE_IDS, primitive_spec
 from tardigrad.primitives.decontam import decontaminate_examples
 from tardigrad.primitives.steps import StepRecord, episode_row, off_target_episode
 
@@ -95,15 +95,23 @@ def build_retrieval_calibration_splits(
         )
     for _ in range(n_off_target):
         rows[OFF_TARGET_SKILL].append(off_target_episode(rng, "stage_b_train" if _ % 2 == 0 else "held_out_eval"))
-    forbidden: list[str] = []
-    for skill, items in rows.items():
-        if skill == OFF_TARGET_SKILL:
-            continue
-        for item in items:
-            if item.split in ("discovery", "stage_b_train"):
-                forbidden.append(f"{item.prompt} {item.answer}")
     cleaned: dict[str, list[SkillExample]] = {}
     for skill, items in rows.items():
+        forbidden: list[str] = []
+        for other_skill, other_items in rows.items():
+            if other_skill == skill:
+                continue
+            for item in other_items:
+                if item.split == "held_out_eval":
+                    forbidden.append(f"{item.prompt} {item.answer}")
+        for other in PRIMITIVE_IDS:
+            if other == "retrieval":
+                continue
+            rng_other = random.Random(int(seed) + hash(other) % 997)
+            from tardigrad.primitives.suites import _GENERATORS
+
+            item = _GENERATORS[other](rng_other, "train", "digits")
+            forbidden.append(f"{item.prompt} {item.answer}")
         cleaned[skill] = decontaminate_examples(items, forbidden, ngram=8)
     return cleaned
 
