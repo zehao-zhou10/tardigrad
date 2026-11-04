@@ -63,7 +63,7 @@ def _fake_tokenizer():
 
 
 def test_primitive_suite_has_step_tags():
-    examples = build_primitive_suite("retrieval", n_train_per_surface=2, n_val_per_surface=1, seed=1)
+    examples = build_primitive_suite("retrieval", n_train_per_surface=2, n_val_per_surface=1, seed=2)
     assert OFF_TARGET_SKILL in examples
     for surface in SURFACE_FORMS:
         skill = f"prim_retrieval_{surface}"

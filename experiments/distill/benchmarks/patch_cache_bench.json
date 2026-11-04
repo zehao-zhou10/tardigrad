@@ -1,0 +1,14 @@
+{
+  "cpu_tiny_4units_2items": {
+    "note": "see tests/test_patch_cache.py::test_patch_scoring_cpu_benchmark",
+    "expected_fast_lt_0.75_naive": true
+  },
+  "gpu_10units_8items_smollm_probe_subset": {
+    "naive_seconds": 21.79,
+    "cached_patch_warm_seconds": 3.67,
+    "speedup_patch_only": 5.9,
+    "per_unit_naive_seconds": 2.18,
+    "per_unit_cached_patch_seconds": 0.37
+  },
+  "profile_root_cause": "unit_patch_effect_naive re-captured clean+corrupt activations for every (unit,item); attribution added backward per pair"
+}
