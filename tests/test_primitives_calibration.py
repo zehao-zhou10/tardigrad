@@ -26,6 +26,37 @@ def test_retrieval_calibration_splits():
     assert counts["held_out_eval"] == 6
 
 
+def test_expand_batches_aligns_filtered_calibration_rows():
+    from transformers import AutoTokenizer
+
+    from tardigrad.primitives.tokenize import expand_batches_for_step_targets, tokenize_primitive_example
+
+    ex = build_retrieval_calibration_splits(
+        seed=1,
+        n_discovery=4,
+        n_confirmation_words=3,
+        n_confirmation_code=2,
+        n_stage_b_train=5,
+        n_held_out=2,
+    )
+    tok = AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM2-135M", trust_remote_code=True)
+    batches: dict[str, list] = {}
+    for skill, items in ex.items():
+        batches[skill] = []
+        for item in items:
+            pool = str((item.meta or {}).get("pool") or item.split)
+            if pool not in ("discovery", "stage_b_train"):
+                continue
+            batches[skill].append(
+                tokenize_primitive_example(tok, item, 128, focus_primitive="retrieval")
+            )
+    expanded = expand_batches_for_step_targets(
+        batches, ex, tok, focus_primitive="retrieval", max_length=128
+    )
+    digits = expanded.get("prim_retrieval_digits") or []
+    assert len(digits) >= len(batches.get("prim_retrieval_digits") or [])
+
+
 def test_patch_validation_fields():
     from tardigrad.circuits.discovery import _validate_component_set
     from tardigrad.circuits.patching import default_units

@@ -55,6 +55,28 @@ def examples_to_batches(
     return found
 
 
+def _align_batch_examples(
+    items: list[SkillExample],
+    rows: list[TokenBatch],
+) -> list[tuple[SkillExample, TokenBatch]]:
+    """Pair each batch with its source example when batches are a filtered subsequence."""
+    pairs: list[tuple[SkillExample, TokenBatch]] = []
+    item_idx = 0
+    for batch in rows:
+        while item_idx < len(items) and items[item_idx].split != batch.split:
+            item_idx += 1
+        if item_idx >= len(items):
+            pairs.append((items[-1], batch) if items else (_missing_example(), batch))
+            continue
+        pairs.append((items[item_idx], batch))
+        item_idx += 1
+    return pairs
+
+
+def _missing_example() -> SkillExample:
+    return SkillExample("?", "?", "", "", "")
+
+
 def expand_batches_for_step_targets(
     batches: dict[str, list[TokenBatch]],
     examples: dict[str, list[SkillExample]],
@@ -68,9 +90,8 @@ def expand_batches_for_step_targets(
     for skill, rows in batches.items():
         expanded[skill] = []
         items = examples.get(skill, [])
-        for index, batch in enumerate(rows):
-            item = items[index] if index < len(items) else None
-            if item is None or item.split != batch.split:
+        for item, batch in _align_batch_examples(items, rows):
+            if item.skill == "?":
                 expanded[skill].append(batch)
                 continue
             targets = step_token_targets(tokenizer, item, max_length, primitive_id=focus_primitive)
