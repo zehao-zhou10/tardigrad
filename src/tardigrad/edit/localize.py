@@ -34,6 +34,7 @@ class TokenBatch:
     corrupted_ids: Tensor
     corrupted_prompt_len: int
     metric: str = "logprob"  # logprob or ppl; both are higher-better logprob here
+    score_start: int | None = None  # if set, score answer tokens from this index (CCA divergence)
 
 
 def _device(model: nn.Module) -> torch.device:

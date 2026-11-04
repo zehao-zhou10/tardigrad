@@ -96,8 +96,14 @@ def capture_all_activations(
     return saved
 
 
+def _score_start(item: TokenBatch) -> int:
+    if item.score_start is not None:
+        return int(item.score_start)
+    return int(item.prompt_len)
+
+
 def item_baseline_score(model: nn.Module, item: TokenBatch, ledger: PassLedger | None) -> float:
-    return float(sequence_score(model, item.input_ids, item.prompt_len, ledger).detach())
+    return float(sequence_score(model, item.input_ids, _score_start(item), ledger).detach())
 
 
 def corrupt_run_score(model: nn.Module, item: TokenBatch, ledger: PassLedger | None) -> float:
@@ -123,10 +129,11 @@ def patch_recovery_fraction(
     corrupt_acts = capture_all_activations(model, item.corrupted_ids, units, neuron_group_size=neuron_group_size)
     ledger.note_forward(int(item.input_ids.numel()) + int(item.corrupted_ids.numel()))
     with torch.no_grad():
+        start = _score_start(item)
         with patch_many(model, corrupt_acts, units, neuron_group_size=neuron_group_size):
-            all_corrupt = float(sequence_score(model, item.input_ids, item.prompt_len, ledger).detach())
+            all_corrupt = float(sequence_score(model, item.input_ids, start, ledger).detach())
         with patch_many(model, clean_acts, units, neuron_group_size=neuron_group_size):
-            all_clean = float(sequence_score(model, item.input_ids, item.prompt_len, ledger).detach())
+            all_clean = float(sequence_score(model, item.input_ids, start, ledger).detach())
     gap = clean - all_corrupt
     if abs(gap) < 1e-6:
         return {
@@ -168,7 +175,7 @@ def unit_patch_effect(
     patches = {unit.name: corrupt}
     with torch.no_grad():
         with patch_many(model, patches, [unit], neuron_group_size=neuron_group_size):
-            patched = float(sequence_score(model, item.input_ids, item.prompt_len, ledger).detach())
+            patched = float(sequence_score(model, item.input_ids, _score_start(item), ledger).detach())
     return baseline - patched
 
 
@@ -209,11 +216,11 @@ def unit_mean_ablation_effect(
     if mean is None:
         with torch.no_grad():
             with zero_ablation(model, comp):
-                ablated = float(sequence_score(model, item.input_ids, item.prompt_len, ledger).detach())
+                ablated = float(sequence_score(model, item.input_ids, _score_start(item), ledger).detach())
         return baseline - ablated
     with torch.no_grad():
         with mean_ablation(model, comp, mean):
-            ablated = float(sequence_score(model, item.input_ids, item.prompt_len, ledger).detach())
+            ablated = float(sequence_score(model, item.input_ids, _score_start(item), ledger).detach())
     return baseline - ablated
 
 
