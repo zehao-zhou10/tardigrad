@@ -42,18 +42,27 @@ def discover_mask_global(
     sparsity: float,
     seed: int,
     neuron_group_size: int,
+    left_effects: dict[str, float] | None = None,
+    progress=None,
+    progress_every: int = 10,
 ) -> tuple[CircuitStructure, dict]:
     """Jointly optimize a global mask with an L1-style sparsity penalty."""
     torch.manual_seed(int(seed))
     names = [unit.name for unit in units if unit.kind in ("head", "mlp", "mlp_group")]
     unit_list = [unit for unit in units if unit.name in names]
     effects_list: list[float] = []
-    for unit in unit_list:
-        vals = [
-            unit_patch_effect(model, item, unit, units, ledger, neuron_group_size=neuron_group_size)
-            for item in items
-        ]
-        effects_list.append(sum(vals) / max(1, len(vals)))
+    cached = left_effects or {}
+    for index, unit in enumerate(unit_list):
+        if unit.name in cached:
+            effects_list.append(float(cached[unit.name]))
+        else:
+            vals = [
+                unit_patch_effect(model, item, unit, units, ledger, neuron_group_size=neuron_group_size)
+                for item in items
+            ]
+            effects_list.append(sum(vals) / max(1, len(vals)))
+        if progress is not None and index % max(1, progress_every) == 0:
+            progress("discovery_mask_effects", unit=index + 1, n_units=len(unit_list))
     effects = torch.tensor(effects_list, dtype=torch.float32)
     probe = MaskProbe(effects)
     opt = torch.optim.Adam(probe.parameters(), lr=float(lr))

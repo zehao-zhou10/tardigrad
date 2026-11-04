@@ -350,6 +350,9 @@ def _discover(model, items_by_skill, ledger, cfg) -> dict:
             sparsity=float(cfg.get("mask_sparsity") or 0.02),
             seed=seed,
             neuron_group_size=neuron_group_size,
+            left_effects=left_effects,
+            progress=progress,
+            progress_every=int(cfg.get("progress_every") or 10),
         )
         validation = validate_structure(
             model,
