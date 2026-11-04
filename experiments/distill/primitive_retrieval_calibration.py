@@ -145,12 +145,18 @@ def _run_phase(cfg: dict, out_dir: Path, *, probe: bool) -> dict:
         n_val=8,
         seed=seed,
     )
-    edit_flat = [row for rows in edit_by_skill.values() for row in rows if row.split == "val"]
-    base_skill = score_examples(model, tokenizer, edit_flat, ledger, 16, use_chat_template=False)
-    baseline_scores = {k: [float(v)] if isinstance(v, (int, float)) else [0.0] for k, v in base_skill.items()}
-    baseline_scores["prim_retrieval"] = [float(baseline["per_step_accuracy"]["mean"])]
-    higher = {k: k not in ("general_ppl", "run_on") for k in baseline_scores}
-    higher["general_ppl"] = False
+    from experiments.distill.edit_factor import score_examples
+
+    if not probe:
+        edit_flat = [row for rows in edit_by_skill.values() for row in rows if row.split == "val"]
+        base_skill = score_examples(model, tokenizer, edit_flat, ledger, 16, use_chat_template=False)
+        baseline_scores = {k: [float(v)] if isinstance(v, (int, float)) else [0.0] for k, v in base_skill.items()}
+        baseline_scores["prim_retrieval"] = [float(baseline["per_step_accuracy"]["mean"])]
+        higher = {k: k not in ("general_ppl", "run_on") for k in baseline_scores}
+        higher["general_ppl"] = False
+    else:
+        baseline_scores = {}
+        higher = {}
 
     batches = {}
     for skill, items in examples.items():

@@ -33,10 +33,17 @@ def discover_primitive_circuit(
             focus_primitive=primitive_id,
             max_length=int(max_length),
         )
+    from dataclasses import replace
+
+    train_pools = {"discovery", "stage_b_train", "train"}
     target_skills = [skill for skill in examples if skill != OFF_TARGET_SKILL]
     train_batches: dict[str, list[TokenBatch]] = {}
     for skill in target_skills:
-        train_batches[skill] = [row for row in batches.get(skill, []) if row.split == "train"]
+        train_batches[skill] = [
+            replace(row, split="train")
+            for row in batches.get(skill, [])
+            if str(row.split) in train_pools or str(row.split) == "train"
+        ]
     merged: dict[str, list[TokenBatch]] = {}
     for skill, rows in train_batches.items():
         merged[skill] = rows
