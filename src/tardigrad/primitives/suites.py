@@ -15,6 +15,8 @@ SURFACE_FORMS: tuple[SurfaceForm, ...] = ("digits", "words", "code")
 
 def _episode_retrieval(rng: random.Random, split: str, surface: SurfaceForm) -> SkillExample:
     a, b = rng.randint(2, 9), rng.randint(2, 9)
+    if a == b:
+        b = 2 + (b % 7)
     if surface == "digits":
         prompt = f"Store A={a} B={b}. Q: A? Q: B? Q: A again?"
         steps = [
