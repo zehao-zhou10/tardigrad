@@ -606,6 +606,10 @@ def apply_edit(model, tokenizer, op: dict, examples: dict[str, list[SkillExample
         return _sae(model, tokenizer, op, ledger)
     if name == "targeted_train":
         return _targeted_train(model, tokenizer, op, examples, report, ledger, edit_cfg, focus, max_length)
+    if name == "circuit_discover":
+        return _circuit_discover(model, tokenizer, op, examples, report, ledger, edit_cfg, focus, max_length)
+    if name == "circuit_replace":
+        return _circuit_replace(model, tokenizer, op, examples, report, ledger, edit_cfg, focus, max_length)
     raise ValueError(f"unknown edit op: {name}")
 
 
@@ -802,6 +806,120 @@ def _sae(model, tokenizer, op, ledger) -> dict:
     from tardigrad.edit.sae import run_sae_edit
 
     return run_sae_edit(model, tokenizer, op, ledger)
+
+
+def _circuit_discover(model, tokenizer, op, examples, report, ledger, edit_cfg, focus, max_length) -> dict:
+    from tardigrad.circuits.discovery import discover_circuit
+    from tardigrad.circuits.report import write_circuit_report
+
+    skills = list(op.get("skills") or edit_cfg.get("reasoning_skills") or [focus])
+    batches = {
+        skill: [tokenize_example(tokenizer, item, max_length) for item in rows if item.split == "train"]
+        for skill, rows in examples.items()
+        if skill in skills or not op.get("skills")
+    }
+    cfg = {
+        "skills": skills,
+        "circuit_size": int(op.get("circuit_size") or op.get("top_k") or 8),
+        "neuron_group_size": int(op.get("neuron_group_size") or 0),
+        "seed": int(op.get("seed") or 0),
+    }
+    payload = discover_circuit(model, batches, ledger, cfg)
+    out = Path(str(op.get("circuit_dir") or "circuit_report"))
+    write_circuit_report(out, payload)
+    return {"op": "circuit_discover", "changed": False, "circuit_dir": str(out), "circuit": payload.get("circuit"), "validation": payload.get("validation")}
+
+
+def _circuit_replace(model, tokenizer, op, examples, report, ledger, edit_cfg, focus, max_length) -> dict:
+    from pathlib import Path
+
+    from tardigrad.circuits.discovery import discover_circuit, load_circuit_report
+    from tardigrad.circuits.report import write_circuit_report
+    from tardigrad.circuits.replacement import run_circuit_replacement
+
+    split = str(op.get("split") or "val")
+    skills = list(op.get("skills") or edit_cfg.get("reasoning_skills") or [focus])
+    circuit_path = op.get("circuit_path")
+    if circuit_path and Path(circuit_path).exists():
+        circuit_report = load_circuit_report(Path(circuit_path))
+    else:
+        batches = {
+            skill: [tokenize_example(tokenizer, item, max_length) for item in rows if item.split == "train"]
+            for skill, rows in examples.items()
+        }
+        cfg = {
+            "skills": skills,
+            "circuit_size": int(op.get("circuit_size") or op.get("top_k") or 8),
+            "neuron_group_size": int(op.get("neuron_group_size") or 0),
+            "seed": int(op.get("seed") or 0),
+        }
+        circuit_report = discover_circuit(model, batches, ledger, cfg)
+        out = Path(str(op.get("circuit_dir") or "circuit_report"))
+        write_circuit_report(out, circuit_report)
+    general = [
+        sft_batch(tokenizer, item, max_length)
+        for item in examples.get("general_ppl", [])
+        if item.split == "train"
+    ]
+    skill = [
+        sft_batch(tokenizer, item, max_length)
+        for item in examples.get(focus, [])
+        if item.split == "train" and item.checker != "ppl"
+    ]
+    if not skill:
+        skill = [
+            sft_batch(tokenizer, item, max_length)
+            for rows_ in examples.values()
+            for item in rows_
+            if item.split == "train" and item.checker != "ppl" and item.skill in skills
+        ]
+    max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
+    render_chat = use_chat_template(edit_cfg)
+    higher = _higher_flags(examples)
+
+    def score_fn():
+        return _score_split(model, tokenizer, examples, split, ledger, max_new, use_chat=render_chat)
+
+    detail = run_circuit_replacement(
+        model,
+        circuit_report,
+        skill,
+        general,
+        ledger,
+        steps=int(op.get("max_steps") or 8),
+        lr=float(op.get("lr") or 1e-4),
+        general_frac=float(op.get("general_frac") if op.get("general_frac") is not None else 0.5),
+        seed=int(op.get("seed") or 0),
+        init_mode=str(op.get("init_mode") or "random"),
+        reinit=bool(op.get("reinit", True)),
+        split=split,
+        optimizer=str(op.get("optimizer") or "adam"),
+        score_fn=score_fn,
+        guard=str(op.get("guard") or edit_cfg.get("guard") or "regression"),
+        tradeoff_cfg=edit_cfg,
+        higher_better=higher,
+    )
+    detail["guard_mode"] = str(op.get("guard") or edit_cfg.get("guard") or "regression")
+    if op.get("also_gentle"):
+        gentle = run_circuit_replacement(
+            model,
+            circuit_report,
+            skill,
+            general,
+            ledger,
+            steps=int(op.get("max_steps") or 8),
+            lr=float(op.get("lr") or 1e-4),
+            general_frac=float(op.get("general_frac") if op.get("general_frac") is not None else 0.5),
+            seed=int(op.get("seed") or 0) + 17,
+            init_mode="keep",
+            reinit=False,
+            split=split,
+            optimizer=str(op.get("optimizer") or "adam"),
+            score_fn=None,
+            guard=str(op.get("guard") or edit_cfg.get("guard") or "regression"),
+        )
+        detail["gentle_no_reinit"] = gentle
+    return detail
 
 
 def _targeted_train(model, tokenizer, op, examples, report, ledger, edit_cfg, focus: str, max_length: int) -> dict:
@@ -1112,6 +1230,8 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             op["card_dir"] = str(run_dir / "cards")
         if op.get("op") == "behaviour_targets":
             op["target_dir"] = str(run_dir / "targets")
+        if op.get("op") in {"circuit_discover", "circuit_replace"}:
+            op["circuit_dir"] = str(run_dir / "circuit")
         if op.get("op") == "sae":
             op["card_dir"] = str(run_dir / "sae")
         started = time.perf_counter()

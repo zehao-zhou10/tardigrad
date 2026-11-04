@@ -845,18 +845,35 @@ def test_cards_and_proposer_loop_stay_on_the_search_split():
     assert head_card["attention"] is None or set(head_card["attention"]) == {"prev", "sink", "duplicate", "induction"}
     assert cards[0]["tokens_up"] and cards[0]["tokens_down"]
     assert "ppl_delta" in next(card["effects"]["general_ppl"] for card in cards)
-    prompts = []
+    allowed = {card["name"] for card in cards}
+    prompts: list[str] = []
 
     def fake_chat(base_url, model_id, prompt, **kwargs):
         prompts.append(prompt)
+        targets = [card["name"] for card in cards]
         return json.dumps(
             {
                 "proposals": [
-                    {"op": "ablate", "target": "L0.MLP", "params": {"mode": "zero"}, "rationale": "cut the early mlp"},
-                    {"op": "ablate", "target": "L0.H0", "params": {"mode": "zero"}, "rationale": "cut the sink head"},
+                    {
+                        "op": "ablate",
+                        "target": targets[0],
+                        "params": {"mode": "zero"},
+                        "rationale": "cut the early mlp",
+                    },
+                    {
+                        "op": "ablate",
+                        "target": targets[1],
+                        "params": {"mode": "zero"},
+                        "rationale": "cut the sink head",
+                    },
                 ]
             }
         )
+
+    from tardigrad.edit.proposer import parse_proposals
+
+    valid, dropped = parse_proposals(fake_chat("", "", ""), allowed, 2)
+    assert len(valid) == 2 and dropped == 0
 
     search_calls = {"n": 0}
     held_calls = {"n": 0}
@@ -901,8 +918,12 @@ def test_cards_and_proposer_loop_stay_on_the_search_split():
         max_tokens=200,
         control_ops=("ablate",),
         complete=fake_chat,
+        proposer_backend="router",
+        exclude_layers=(),
     )
-    assert result["qwen_calls"] == 2
+    assert result["qwen_calls"] == 0
+    assert result["llm_backend"] == "router"
+    assert result["llm_calls"] == 1
     assert result["qwen_status"] == "skipped"
     assert held_calls["n"] == 3
     assert search_calls["n"] >= 1
@@ -918,7 +939,7 @@ def test_proposer_gpu_hour_estimate_matches_the_stage_config():
     estimate = estimate_proposer_gpu_hours()
     text = Path("experiments/distill/configs/screen-stage1-proposer.yaml").read_text()
     assert estimate["summary"] in text
-    assert estimate["qwen_loads"] == 6
+    assert estimate["qwen_loads"] == 3
     assert estimate["hours"] > 0
 
 

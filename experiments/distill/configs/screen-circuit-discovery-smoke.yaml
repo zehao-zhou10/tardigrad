@@ -1,0 +1,71 @@
+# CPU smoke: circuit discovery on base SmolLM2-135M (tiny item counts).
+# Run: uv run --extra dev --extra distill pytest tests/test_circuits.py -q
+name: screen-circuit-discovery-smoke
+free_teacher_vram: true
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M
+
+student:
+  init: base
+
+seeds: [0]
+budgets:
+  - name: smoke
+
+edit:
+  device: cpu
+  dtype: float32
+  skills: [procedural, gsm8k, arc]
+  items_per_skill: 2
+  val_items: 2
+  search_items: 0
+  localize_facts: false
+  reasoning_skills: [procedural, gsm8k, arc]
+  max_length: 64
+  max_new: 8
+  focus_skill: procedural
+  force_rerun: true
+  skip_localize: true
+
+methods:
+  - name: circuit_discovery
+    kind: edit
+    edit:
+      op: circuit_discover
+      circuit_size: 6
+      neuron_group_size: 128
+      structure_modes: [components, edges, mask, subspace]
+      mask_steps: 20
+      subspace_rank: 2
+
+data:
+  tasks: [copy, reverse, add]
+  variants: [gold]
+  n: 4
+  shots: 1
+  lengths: [2]
+  seed: 11
+
+eval:
+  split: selection
+  tasks: [copy]
+  variants: [gold]
+  n: 2
+  shots: 1
+  lengths: [2]
+  batch_size: 2
+  max_tokens: 8
+  limit: 2
+
+baselines:
+  include_teacher: false
+  include_base: false
+
+compute:
+  top_k: 0
+
+lm_eval:
+  enabled: false
+
+decontaminate:
+  download_benchmarks: false

@@ -128,8 +128,8 @@ def estimate_edit_gpu_hours() -> dict[str, float | int | str]:
 def estimate_proposer_gpu_hours() -> dict[str, float | int | str]:
     """Planning estimate for one proposer seed. Separate from the 6.47 edit screen.
 
-    Load and unload use the smoke measurement: 188s and 2s. Generate stays
-    at 40s because the timer covers only the router load and unload.
+    The proposer arm uses OpenCode only (one completion per round). Qwen load
+    and unload are not on this path.
     """
     components = 330
     skills = 5
@@ -150,8 +150,8 @@ def estimate_proposer_gpu_hours() -> dict[str, float | int | str]:
     seeds = 1
     score_s = seeds * arms * rounds * proposals * 8.0
     heal_s = seeds * arms * rounds * 4 * 20 * 2.0
-    qwen_loads = seeds * 2 * rounds
-    qwen_s = qwen_loads * (188.0 + 40.0 + 2.0)
+    qwen_loads = seeds * rounds
+    qwen_s = qwen_loads * 40.0
     heldout_s = seeds * arms * 20.0
     total_s = seeds * (per_map_s + card_s) + score_s + heal_s + qwen_s + heldout_s
     hours = round(total_s / 3600.0, 2)

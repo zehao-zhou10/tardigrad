@@ -1,5 +1,6 @@
 # Stage-1 edit proposer on base SmolLM2-135M. DeepSeek V4.1 via OpenCode (Go).
 # Estimate after smoke: ~1.2-1.8 GPU h on one RTX 4090 with 2 rounds x 6 proposals.
+# Planning estimate: 1.16 GPU hours (range 0.70-1.86)
 # LLM: 2 OpenCode calls per seed (proposer arm only). No Qwen load.
 name: screen-stage1-proposer
 free_teacher_vram: false

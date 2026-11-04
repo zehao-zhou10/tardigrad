@@ -1,0 +1,77 @@
+# CPU smoke: re-init + train a discovered circuit with controls.
+name: screen-circuit-replace-smoke
+free_teacher_vram: true
+allow_few_seeds: true
+base_model: HuggingFaceTB/SmolLM2-135M
+
+student:
+  init: base
+
+seeds: [0]
+budgets:
+  - name: smoke
+
+edit:
+  device: cpu
+  dtype: float32
+  guard: tradeoff
+  skills: [procedural, general_ppl]
+  items_per_skill: 2
+  val_items: 2
+  search_items: 0
+  facts_train: 4
+  facts_val: 4
+  facts_budget: 0.05
+  localize_facts: false
+  reasoning_skills: [procedural]
+  max_length: 64
+  max_new: 8
+  focus_skill: procedural
+  force_rerun: true
+  skip_localize: true
+
+methods:
+  - name: circuit_replace
+    kind: edit
+    edit:
+      op: circuit_replace
+      circuit_size: 4
+      max_steps: 30
+      lr: 0.0001
+      optimizer: adam
+      general_frac: 0.5
+      init_mode: random
+      reinit: true
+      split: val
+
+data:
+  tasks: [copy, reverse, add]
+  variants: [gold]
+  n: 4
+  shots: 1
+  lengths: [2]
+  seed: 11
+
+eval:
+  split: selection
+  tasks: [copy]
+  variants: [gold]
+  n: 2
+  shots: 1
+  lengths: [2]
+  batch_size: 2
+  max_tokens: 8
+  limit: 2
+
+baselines:
+  include_teacher: false
+  include_base: false
+
+compute:
+  top_k: 0
+
+lm_eval:
+  enabled: false
+
+decontaminate:
+  download_benchmarks: false
