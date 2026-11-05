@@ -621,17 +621,29 @@ def select_k(
     if k_range is None:
         out["method"] = "fallback_n_clusters"
         return out
-    low = max(2, int(k_range[0]))
-    high = min(int(k_range[1]), n_units - 1)
-    out["k_range"] = [low, int(k_range[1])]
+    requested_low = int(k_range[0])
+    requested_high = int(k_range[1])
+    low = max(2, requested_low)
+    high = min(requested_high, n_units - 1)
+    out["requested_k_range"] = [requested_low, requested_high]
+    out["k_range"] = [low, requested_high]
     out["effective_k_range"] = [low, high] if high >= low else [low, low]
+    out["upper_capped_by_units"] = bool(high < requested_high)
     if high < low:
+        # Only shrink below the requested lower bound when the unit count cannot
+        # support it: k-means needs at most n_units - 1 non-trivial clusters.
         chosen = max(1, min(n_units, max(2, low)))
         out["chosen_k"] = int(chosen)
         out["fallback"] = True
+        out["capped_below_lower_bound"] = True
+        out["cap_reason"] = (
+            "too_few_units" if (n_units - 1) < low else "invalid_k_range"
+        )
         out["table"] = [{"k": int(chosen), "silhouette": 0.0, "fallback": True}]
         out["silhouette_by_k"] = {str(int(chosen)): 0.0}
         return out
+    out["capped_below_lower_bound"] = False
+    out["cap_reason"] = None
     best: dict[str, Any] | None = None
     scored_profiles = normalize_profiles(profiles, mode=normalization)
     for k in range(low, high + 1):
@@ -664,6 +676,10 @@ def select_k(
     out["chosen_silhouette"] = float(best["silhouette"])
     tied = sum(1 for entry in out["table"] if abs(entry["silhouette"] - best["silhouette"]) < 1e-12)
     out["silhouette_tied"] = bool(tied > 1)
+    out["silhouette_curve"] = [
+        {"k": int(entry["k"]), "silhouette": float(entry["silhouette"])}
+        for entry in out["table"]
+    ]
     return out
 
 
@@ -1084,8 +1100,24 @@ def discover_fine_and_cluster(
     if progress_fn is not None:
         discover_cfg["progress"] = progress_fn
         discover_cfg["progress_every"] = progress_every
-    report = discover_circuit(model, train_batches, ledger, discover_cfg)
-    discovery_seconds = time.perf_counter() - started
+    structure_modes = list(discover_cfg.get("structure_modes") or [])
+    skip_component_discovery = bool(cfg.get("skip_component_discovery")) or not structure_modes
+    if skip_component_discovery:
+        report = {
+            "structure": {
+                "kind": "skipped",
+                "reason": "component_discovery_disabled",
+                "structure_modes": structure_modes,
+            },
+            "components": [],
+            "skipped": True,
+        }
+        discovery_seconds = time.perf_counter() - started
+        if progress_fn is not None:
+            progress_fn("label_free_component_discovery_skipped", reason="structure_modes_empty")
+    else:
+        report = discover_circuit(model, train_batches, ledger, discover_cfg)
+        discovery_seconds = time.perf_counter() - started
     kinds = set(str(x) for x in (discover_cfg.get("unit_kinds") or ("head", "mlp")))
     baseline_units = baseline_units_for_model(model, list(kinds))
     train_items = [row for rows in train_batches.values() for row in rows]
@@ -1305,6 +1337,60 @@ def discover_fine_and_cluster(
     cluster_quality["cluster_kind_mixes"] = [_kind_mix(members) for members in clusters_raw]
     clustering_seconds = time.perf_counter() - clustering_started
 
+    partial_writer = cfg.get("_partial_writer")
+    generic_summary = {
+        "n_profiled_units": len(profiles),
+        "n_generic_units": len(generic_names),
+        "names": generic_names,
+        "thresholds": generic_report["thresholds"],
+        "magnitude_percentiles": generic_report["magnitude_percentiles"],
+    }
+    attribution_summary = {
+        **{key: value for key, value in screen.items() if key != "profiles"},
+        "correlation": attribution_correlation,
+    }
+    discovery_structure = (report.get("structure") or {}) if isinstance(report, dict) else {}
+    partial_label_map: dict[str, Any] = {}
+    partial_clusters: list[dict] = []
+
+    def _emit_partial(stage_name: str, *, cluster_proof_seconds: float = 0.0) -> None:
+        if partial_writer is None:
+            return
+        stage_payload = {
+            "discovery": round(discovery_seconds, 3),
+            "direction_fit": round(direction_seconds, 3),
+            "attribution_screen": round(screening_seconds, 3),
+            "profiling": round(profiling_seconds, 3),
+            "clustering": round(clustering_seconds, 3),
+            "cluster_proof": round(cluster_proof_seconds, 3),
+            "partial": round(time.perf_counter() - started, 3),
+        }
+        partial_writer(
+            {
+                "unit_granularity": granularity,
+                "profile_normalization": normalization,
+                "cluster_distance": cluster_distance,
+                "cluster_quality": cluster_quality,
+                "k_selection": k_selection,
+                "stability": resample,
+                "unit_magnitudes": unit_magnitudes,
+                "generic_units": generic_report["generic"],
+                "generic_summary": generic_summary,
+                "attribution_screen": attribution_summary,
+                "direction_bases": direction_bases_summary(bases),
+                "discovery": report,
+                "structure_summary": _structure_summary(discovery_structure),
+                "discovery_skipped": bool(skip_component_discovery),
+                "label_map": dict(partial_label_map),
+                "clusters": list(partial_clusters),
+                "n_clusters": len(clusters_raw),
+                "stage_seconds": stage_payload,
+            },
+            stage_name,
+        )
+
+    _emit_partial("profiled_and_clustered")
+
     proof_started = time.perf_counter()
     held_pairs = [
         (ex, batch)
@@ -1333,7 +1419,6 @@ def discover_fine_and_cluster(
         held_bucket_by_id[id(batch)] = _example_bucket(
             example, batch, tokenizer=tokenizer, max_length=max_length
         )
-    discovery_structure = (report.get("structure") or {}) if isinstance(report, dict) else {}
     cluster_reports: list[dict] = []
     label_map: dict[str, Any] = {}
     for idx, members in enumerate(clusters_raw):
@@ -1596,6 +1681,12 @@ def discover_fine_and_cluster(
                 "profile_keys": sorted({key for name in proved for key in profiles.get(name, {})}),
             }
         )
+        partial_label_map[str(idx)] = dominant
+        partial_clusters.append(cluster_reports[-1])
+        _emit_partial(
+            "cluster_proof",
+            cluster_proof_seconds=time.perf_counter() - proof_started,
+        )
     cluster_proof_seconds = time.perf_counter() - proof_started
     stage_seconds = {
         "discovery": round(discovery_seconds, 3),
@@ -1608,6 +1699,7 @@ def discover_fine_and_cluster(
     }
     return {
         "discovery": report,
+        "discovery_skipped": bool(skip_component_discovery),
         "structure_summary": _structure_summary(discovery_structure),
         "unit_profiles": profiles,
         "unit_magnitudes": unit_magnitudes,

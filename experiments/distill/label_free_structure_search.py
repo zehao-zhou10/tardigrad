@@ -215,6 +215,29 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
     ledger = PassLedger()
     t0 = time.perf_counter()
 
+    def _partial_probe(payload: dict, stage: str) -> None:
+        """Write a resumable probe.json while discovery/proof is still running."""
+        if not probe:
+            return
+        now = time.perf_counter() - t0
+        stage_seconds = dict(payload.get("stage_seconds") or {})
+        stage_seconds["data_build"] = round(data_seconds, 3)
+        stage_seconds["model_load"] = round(model_load_seconds, 3)
+        stage_seconds["partial_total"] = round(now, 3)
+        _write_probe_json(
+            out_dir,
+            {
+                "split_counts": counts,
+                "gpu_hours": now / 3600.0,
+                "probe_gpu_hours": now / 3600.0,
+                "partial": True,
+                "partial_stage": stage,
+                "ok": True,
+                **payload,
+                "stage_seconds": stage_seconds,
+            },
+        )
+
     pools = ("discovery",) if probe else ("discovery", "confirmation", "held_out_eval")
     batches = _build_batches(tokenizer, examples, max_length, pools=("discovery", "confirmation", "held_out_eval"))
     if probe:
@@ -225,7 +248,11 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
     k_range = list(k_range_cfg) if k_range_cfg else None
     discover_cfg = {
         "circuit_size": int(run_cfg.get("circuit_size") or 8),
-        "structure_modes": list(run_cfg.get("structure_modes") or ["components", "mask", "subspace"]),
+        "structure_modes": (
+            list(run_cfg.get("structure_modes"))
+            if run_cfg.get("structure_modes") is not None
+            else ["components", "mask", "subspace"]
+        ),
         "mask_steps": int(run_cfg.get("mask_steps") or 16),
         "subspace_rank": int(run_cfg.get("subspace_rank") or 3),
         "unit_kinds": ["head", "mlp"],
@@ -263,12 +290,17 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         discover_cfg["profile_top_units"] = int(run_cfg.get("probe_profile_top_units") or 12)
         discover_cfg["max_train_items"] = int(run_cfg.get("probe_max_train_items") or 48)
         probe_modes = run_cfg.get("probe_discovery_modes")
-        if probe_modes:
+        if probe_modes is not None:
+            # An explicit empty list disables the component-level stage.
             discover_cfg["structure_modes"] = list(probe_modes)
+        if bool(run_cfg.get("skip_component_discovery", False)):
+            discover_cfg["skip_component_discovery"] = True
 
     discover_cfg["_out_dir"] = str(out_dir)
     discover_cfg["progress"] = progress.line
     discover_cfg["progress_every"] = int(run_cfg.get("progress_every") or 5)
+    if probe:
+        discover_cfg["_partial_writer"] = _partial_probe
     progress.line("discovery_start", probe=probe)
     result = discover_and_cluster(model, batches, examples, examples, ledger, discover_cfg)
     progress.line("discovery_done", n_clusters=len(result.get("clusters") or []))
@@ -293,6 +325,7 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         "generic_units": result.get("generic_units"),
         "generic_summary": result.get("generic_summary"),
         "unit_granularity": result.get("unit_granularity") or "component",
+        "discovery_skipped": bool(result.get("discovery_skipped", False)),
         "attribution_screen": result.get("attribution_screen"),
         "direction_bases": result.get("direction_bases"),
         "label_map": result.get("label_map"),
@@ -321,6 +354,8 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
             item_ratio=float(run_cfg.get("probe_full_item_ratio") or 1.0),
         )
         payload["ok"] = True
+        payload["partial"] = False
+        payload["partial_stage"] = "done"
         payload["extrapolation"] = extrap
         payload["total_gpu_h"] = extrap["total_gpu_h"]
         payload["within_4_gpu_h"] = extrap["within_4_gpu_h"]
@@ -351,7 +386,13 @@ def main() -> None:
         if args.probe_only:
             _write_probe_json(
                 args.out_dir,
-                {"ok": False, "error": str(exc), "traceback": traceback.format_exc()},
+                {
+                    "ok": False,
+                    "partial": True,
+                    "status": "failed",
+                    "error": str(exc),
+                    "traceback": traceback.format_exc(),
+                },
             )
         print(traceback.format_exc(), file=sys.stderr)
         sys.exit(1)
