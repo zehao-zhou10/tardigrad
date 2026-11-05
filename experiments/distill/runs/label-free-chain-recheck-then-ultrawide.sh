@@ -8,7 +8,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
 LOCK_HELPER="$ROOT/experiments/distill/run_with_gpu_lock.sh"
 
 # Re-exec once under the lock, keeping stdout/stderr attached to the caller.
