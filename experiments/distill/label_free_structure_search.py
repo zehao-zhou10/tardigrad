@@ -16,6 +16,10 @@ import yaml
 
 
 def _load_model(name: str, device: torch.device, dtype: torch.dtype):
+    if name in ("tiny", "tiny-llama", "random"):
+        from experiments.distill.label_free_stage_b import _tiny_model_and_tokenizer
+
+        return _tiny_model_and_tokenizer()
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(name, trust_remote_code=True)
@@ -179,7 +183,7 @@ def _write_probe_json(out_dir: Path, payload: dict) -> None:
     (out_dir / "probe.json").write_text(json.dumps(payload, indent=2, default=str) + "\n")
 
 
-def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
+def _run(cfg: dict, out_dir: Path, *, probe: bool, progress, resume: bool = False) -> dict:
     from tardigrad.circuits.label_free import discover_and_cluster
     from tardigrad.circuits.label_free_data import build_label_free_splits, split_counts
     from tardigrad.edit.accounting import PassLedger
@@ -280,6 +284,12 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         "sufficiency_min_gap": float(run_cfg.get("sufficiency_min_gap", 0.5)),
         "sufficiency_random_sets": int(run_cfg.get("sufficiency_random_sets") or 3),
         "cluster_stability_seeds": list(run_cfg.get("cluster_stability_seeds") or []),
+        "profile_target_units": int(run_cfg.get("profile_target_units") or 0),
+        "profile_top_fraction": float(run_cfg.get("profile_top_fraction", 0.5)),
+        "profile_bottom_seed": int(run_cfg.get("profile_bottom_seed") or seed),
+        "profile_chunk_size": int(run_cfg.get("profile_chunk_size") or 0),
+        "consensus_min_jaccard": float(run_cfg.get("consensus_min_jaccard") or 0.0),
+        "resume": bool(resume),
         "seed": seed,
         "max_length": max_length,
         "_tokenizer": tokenizer,
@@ -336,6 +346,12 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         "discovery_structure": structure,
         "n_clusters": len(result.get("clusters") or []),
         "clusters": result.get("clusters"),
+        "estimated_gpu_h": run_cfg.get("estimated_gpu_h"),
+        "projected_total_gpu_h": run_cfg.get("estimated_gpu_h"),
+        "budget_gpu_h": run_cfg.get("budget_gpu_h"),
+        "profile_target_units": int(run_cfg.get("profile_target_units") or 0),
+        "profile_chunk_size": int(run_cfg.get("profile_chunk_size") or 0),
+        "consensus_min_jaccard": float(run_cfg.get("consensus_min_jaccard") or 0.0),
     }
     if probe:
         extrap = extrapolate_gpu_hours(
@@ -349,8 +365,17 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
             full_profile_top_units=int(run_cfg.get("profile_top_units") or 32),
             probe_clusters=len(result.get("clusters") or []),
             full_clusters=len(result.get("clusters") or []),
-            probe_screen_top_units=int(run_cfg.get("screen_top_units") or 400),
-            full_screen_top_units=int(run_cfg.get("screen_top_units") or 400),
+            probe_screen_top_units=int(
+                run_cfg.get("probe_profile_target_units")
+                or run_cfg.get("probe_screen_top_units")
+                or run_cfg.get("screen_top_units")
+                or 400
+            ),
+            full_screen_top_units=int(
+                run_cfg.get("profile_target_units")
+                or run_cfg.get("screen_top_units")
+                or 400
+            ),
             item_ratio=float(run_cfg.get("probe_full_item_ratio") or 1.0),
         )
         payload["ok"] = True
@@ -370,17 +395,31 @@ def main() -> None:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--probe-only", action="store_true")
+    parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     os.environ["TARDIGRAD_FORCE_EDIT"] = "1"
     os.environ.setdefault("FORCE_RERUN", "1")
     cfg = yaml.safe_load(args.config.read_text())
+    from tardigrad.circuits.label_free_resume import ensure_out_dir_ready
+
+    try:
+        ensure_out_dir_ready(args.out_dir, resume=args.resume)
+    except FileExistsError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     from tardigrad.run_progress import ProgressLog
 
     stall = float(os.environ.get("TARDIGRAD_STALL_SECONDS") or 900)
     progress = ProgressLog(args.out_dir / "progress.jsonl", stall_seconds=stall)
     try:
-        out = _run(cfg, args.out_dir, probe=args.probe_only, progress=progress)
+        out = _run(
+            cfg,
+            args.out_dir,
+            probe=args.probe_only,
+            progress=progress,
+            resume=args.resume,
+        )
         print(json.dumps(out, indent=2, default=str))
     except Exception as exc:
         if args.probe_only:

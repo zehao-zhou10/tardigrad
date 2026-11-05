@@ -16,9 +16,14 @@ configs/generated/
 *.log
 .pytest_cache/
 .cache/
+.gpu-run.lock
 experiments/distill/data/
 experiments/distill/cache/
-experiments/distill/runs/
+experiments/distill/runs/*
+!experiments/distill/runs/label-free-chain-recheck-then-ultrawide.sh
 experiments/distill/results/
 experiments/distill/final_eval/
 .DS_Store
+
+# GPU flock
+.gpu-run.lock

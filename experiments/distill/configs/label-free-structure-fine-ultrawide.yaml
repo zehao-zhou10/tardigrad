@@ -1,0 +1,62 @@
+name: label-free-structure-fine-ultrawide
+label_free:
+  model: HuggingFaceTB/SmolLM2-135M
+  device: cuda
+  dtype: bfloat16
+  seed: 0
+  max_length: 128
+  circuit_size: 8
+  # The fine pipeline only needs the fine-unit stages.
+  structure_modes: []
+  probe_discovery_modes: []
+  skip_component_discovery: true
+  mask_steps: 16
+  probe_mask_steps: 8
+  unit_sample: 0
+  probe_unit_sample: 0
+  subspace_rank: 3
+  profile_top_units: 6000
+  probe_profile_top_units: 100
+  probe_max_train_items: 0
+  probe_max_batches_per_skill: 8
+  unit_granularity: mixed
+  fine_unit_kinds: [mlp_neuron, head_direction, mlp_direction]
+  direction_rank: 16
+  # The attribution screen always scores every fine unit (~50,880).
+  # Exact profiling then takes half its candidates from the top attribution
+  # ranks and half at random from the rest of the ranked pool.
+  profile_target_units: 6000
+  profile_top_fraction: 0.5
+  profile_bottom_seed: 20261105
+  # Persist profile_checkpoint.json after every chunk so --resume can continue.
+  profile_chunk_size: 250
+  # Kept for the legacy candidate path / extrapolation helper.
+  screen_top_units: 6000
+  screen_min_per_kind: 100
+  n_clusters: 8
+  k_range: [6, 24]
+  cluster_n_init: 8
+  profile_normalization: l2
+  cluster_distance: cosine
+  cluster_proof_max_units: 128
+  generic_entropy_threshold: 0.95
+  generic_magnitude_quantile: 0.90
+  generic_broadness_threshold: 0.6
+  generic_broadness_magnitude_quantile: 0.75
+  stability_resamples: 8
+  # Keep/prove only clusters whose mean bootstrap best-match Jaccard clears this.
+  consensus_min_jaccard: 0.4
+  sufficiency_min_gap: 0.2
+  sufficiency_min_items: 15
+  sufficiency_random_sets: 3
+  probe_full_item_ratio: 3.0
+  # Static planning numbers; the driver also records measured gpu_hours.
+  estimated_gpu_h: 10.5
+  budget_gpu_h: 12.0
+  data:
+    # Same item counts as the wide discovery run.
+    n_discovery_per_surface: 8
+    n_confirmation_per_surface: 4
+    n_held_out_per_surface: 10
+    reasoning_n_train: 12
+    reasoning_n_val: 8
