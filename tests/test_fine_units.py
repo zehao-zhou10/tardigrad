@@ -120,8 +120,8 @@ def test_neuron_patch_changes_only_its_coordinate():
     baseline = _capture_down_proj(model, ids, 0, [unit])
     patched = _capture_down_proj(model, ids, 0, [unit], patches={unit.name: torch.tensor(3.0)})
     difference = (patched - baseline).abs()
-    mask = torch.ones_like(difference)
-    mask[:, 5] = 0.0
+    mask = torch.ones_like(difference, dtype=torch.bool)
+    mask[:, 5] = False
     assert float(difference[mask].max()) < 1e-6
     assert float(difference[:, 5].max()) > 1e-3
 
@@ -155,14 +155,16 @@ def test_direction_patch_preserves_orthogonal_complement():
         units=[unit],
         bases=bases,
     )
-    direction = basis.directions[0]
-    difference = (patched - baseline)[0].float()
+    directions = basis.directions
+    direction = directions[0]
+    difference = (patched - baseline).reshape(-1, directions.shape[1]).float()
     along = (difference @ direction).unsqueeze(-1) * direction
     orthogonal = difference - along
     assert float(orthogonal.abs().max()) < 1e-5
-    coefficients = patched[0].float() @ basis.directions.transpose(0, 1)
+    coefficients = patched.reshape(-1, directions.shape[1]).float() @ directions.transpose(0, 1)
+    assert coefficients.shape[-1] == directions.shape[0]
     assert float(coefficients[:, 0].mean()) == pytest.approx(4.0, abs=1e-3)
-    other_baseline = baseline[0].float() @ basis.directions[1]
+    other_baseline = baseline.reshape(-1, directions.shape[1]).float() @ directions[1]
     assert float((coefficients[:, 1] - other_baseline).abs().max()) < 1e-5
 
 
@@ -182,8 +184,9 @@ def test_head_direction_patch_preserves_orthogonal_complement():
         bases=bases,
         head=True,
     )
-    direction = bases["L0.H0"].directions[1]
-    difference = (patched - baseline)[0].float()
+    directions = bases["L0.H0"].directions
+    direction = directions[1]
+    difference = (patched - baseline).reshape(-1, directions.shape[1]).float()
     orthogonal = difference - (difference @ direction).unsqueeze(-1) * direction
     assert float(orthogonal.abs().max()) < 1e-5
 
@@ -280,9 +283,47 @@ def test_attribution_patching_matches_exact_effects():
         ):
             shifted = float(sequence_score(model, item.input_ids, item.prompt_len).detach())
         baseline = float(sequence_score(model, item.input_ids, item.prompt_len).detach())
-    finite_difference = (shifted - baseline) / epsilon
+    # Attribution is damage-positive (score loss under ablation), matching the
+    # exact mean-ablation profiles.
+    finite_difference = (baseline - shifted) / epsilon
     attributed = screen["profiles"][neuron.name][buckets[0]]
     assert finite_difference == pytest.approx(attributed, rel=0.1, abs=0.05)
+
+
+def test_head_direction_attribution_nonzero_and_correlates():
+    torch.manual_seed(10)
+    model = _tiny_llama()
+    items = [_batch(11), _batch(12)]
+    buckets = ["step:retrieval", "step:binding"]
+    bases = fit_direction_bases(model, items, kinds=("head_direction",), direction_rank=4)
+    units = [
+        CircuitUnit("head_direction", 0, head=0, index=index) for index in range(4)
+    ] + [CircuitUnit("head_direction", 0, head=1, index=index) for index in range(4)]
+    means = fine_unit_means(model, items, units, bases)
+    screen = attribution_screen(
+        model,
+        items,
+        buckets,
+        units,
+        bases,
+        means,
+        top_units=len(units),
+        min_per_kind=0,
+    )
+    assert set(screen["profiles"]) == {unit.name for unit in units}
+    assert all(screen["magnitudes"][unit.name] > 0.0 for unit in units)
+    ledger = PassLedger()
+    caches = warm_fine_patch_caches(model, items, units, bases, ledger)
+    exact: dict[str, dict[str, float]] = {unit.name: {} for unit in units}
+    for item_index, (item, cache) in enumerate(zip(items, caches)):
+        for unit in units:
+            exact[unit.name][buckets[item_index]] = fine_unit_ablation_effect_cached(
+                model, item, unit, means[unit.name], bases, cache, ledger
+            )
+    report = correlation_report({unit.name: screen["profiles"][unit.name] for unit in units}, exact)
+    assert report["n_entries"] > 0
+    assert report["entry_pearson"] > 0.0
+    assert report["magnitude_pearson"] > 0.0
 
 
 def test_random_controls_match_kind_mix():

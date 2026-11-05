@@ -843,8 +843,10 @@ def attribution_screen(
     progress=None,
     progress_every: int = 1,
 ) -> dict[str, Any]:
-    """Gradient x (mean - activation) screen over all fine units at once.
+    """Gradient x (activation - mean) damage screen over all fine units.
 
+    The convention matches the exact mean-ablation profiles: positive means
+    ablating the unit towards its mean hurts the score (damage-positive).
     One forward + backward per item; parameters are frozen and only the
     activation graph from a detached embedding leaf requires grad.
     """
@@ -910,16 +912,24 @@ def attribution_screen(
                         return output
 
                     handles.append(layers[layer].mlp.register_forward_hook(mlp_post))
-                for layer, head in by_head:
-                    start, end = _head_slice(dims, head)
-
-                    def head_pre(module, args, layer=layer, head=head, start=start, end=end):
-                        saved[f"head:{layer}:{head}"] = args[0][..., start:end]
-                        return None
+                for layer in sorted({key[0] for key in by_head}):
+                    def head_out(module, args, output, layer=layer):
+                        saved[f"headout:{layer}"] = _hidden(output)
+                        return output
 
                     handles.append(
-                        layers[layer].self_attn.o_proj.register_forward_pre_hook(head_pre)
+                        layers[layer].self_attn.o_proj.register_forward_hook(head_out)
                     )
+                    for head in sorted(key[1] for key in by_head if key[0] == layer):
+                        start, end = _head_slice(dims, head)
+
+                        def head_pre(module, args, layer=layer, head=head, start=start, end=end):
+                            saved[f"headin:{layer}:{head}"] = args[0][..., start:end]
+                            return None
+
+                        handles.append(
+                            layers[layer].self_attn.o_proj.register_forward_pre_hook(head_pre)
+                        )
                 try:
                     ids = item.input_ids if item.input_ids.dim() == 2 else item.input_ids.unsqueeze(0)
                     ids = ids.to(device)
@@ -937,21 +947,26 @@ def attribution_screen(
                 column = bucket_index[str(bucket)]
                 counts[column] += 1
                 answer_start = max(int(_score_start(item)) - 1, 0)
+                grad_by_name = dict(zip(names, grads, strict=True))
                 for name, grad in zip(names, grads, strict=True):
-                    if grad is None:
+                    if name.startswith("headout:"):
                         continue
                     key, _, head_text = name.partition(":")
                     if key == "neuron":
+                        if grad is None:
+                            continue
                         layer = int(head_text)
                         rows = by_neuron[layer]
                         indices = [int(unit.index) for unit in rows]
                         saved_act = saved[name].detach().float()
                         mean = _neuron_means(means, rows).to(grad.device, torch.float32)
                         delta = torch.zeros_like(saved_act)
-                        delta[..., indices] = mean.reshape(1, 1, -1) - saved_act[..., indices]
+                        delta[..., indices] = saved_act[..., indices] - mean.reshape(1, 1, -1)
                         effect = (grad.float() * delta)[0, answer_start:].sum(dim=0)
                         neuron_sums[layer][:, column] += effect.cpu().double()[indices]
                     elif key == "mlp":
+                        if grad is None:
+                            continue
                         layer = int(head_text)
                         basis_rows = by_mlp[layer]
                         basis = _basis_for(basis_rows[0], bases)
@@ -961,13 +976,16 @@ def attribution_screen(
                         directions = basis.directions[indices].to(grad.device, torch.float32)
                         activation = saved[name].detach().float()[0] @ directions.transpose(0, 1)
                         mean = _direction_means(means, basis_rows)
-                        delta = mean.to(grad.device, torch.float32) - activation
+                        delta = activation - mean.to(grad.device, torch.float32)
                         grad_c = grad.float()[0] @ directions.transpose(0, 1)
                         effect = (grad_c * delta)[answer_start:].sum(dim=0)
                         mlp_sums[layer][:, column] += effect.cpu().double()
-                    else:
+                    elif key == "headin":
                         layer = int(head_text.split(":")[0])
                         head = int(head_text.split(":")[1])
+                        grad_out = grad_by_name.get(f"headout:{layer}")
+                        if grad_out is None:
+                            continue
                         basis_rows = by_head[(layer, head)]
                         basis = _basis_for(basis_rows[0], bases)
                         if basis is None:
@@ -978,8 +996,8 @@ def attribution_screen(
                         mapping = directions @ weight  # [rank, head_dim]
                         activation = saved[name].detach().float()[0] @ mapping.transpose(0, 1)
                         mean = _direction_means(means, basis_rows)
-                        delta = mean.to(device, torch.float32) - activation
-                        grad_c = grad.float()[0] @ mapping.transpose(0, 1)
+                        delta = activation - mean.to(device, torch.float32)
+                        grad_c = grad_out.float()[0] @ directions.transpose(0, 1)
                         effect = (grad_c * delta)[answer_start:].sum(dim=0)
                         head_sums[(layer, head)][:, column] += effect.cpu().double()
                 if progress is not None and item_index % heartbeat == 0:
