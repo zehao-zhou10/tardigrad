@@ -214,6 +214,15 @@ def _restored_recovery(
     return float((restored - all_corrupt) / gap)
 
 
+def baseline_units_for_model(
+    model: nn.Module,
+    unit_kinds: tuple[str, ...] | list[str] | None = ("head", "mlp"),
+) -> list[CircuitUnit]:
+    """Every patchable unit of the requested kinds, ignoring any unit sampling."""
+    kinds = set(str(kind) for kind in (unit_kinds or ("head", "mlp")))
+    return [unit for unit in default_units(model, {"unit_sample": 0}) if unit.kind in kinds]
+
+
 def structure_sufficiency(
     model: nn.Module,
     items: list[TokenBatch],
@@ -222,6 +231,8 @@ def structure_sufficiency(
     ledger: PassLedger,
     *,
     neuron_group_size: int,
+    baseline_units: list[CircuitUnit] | None = None,
+    unit_kinds: tuple[str, ...] | list[str] | None = ("head", "mlp"),
     min_gap: float = 0.5,
     n_random_sets: int = 3,
     seed: int = 0,
@@ -231,19 +242,31 @@ def structure_sufficiency(
 ) -> dict[str, Any]:
     """Discriminative sufficiency: restore the structure out of an all-corrupt run.
 
-    Baseline ``all_corrupt`` patches every unit in ``units`` with the activations
-    captured on the corrupted prompt. ``clean`` is the unpatched clean-input
-    score. Only items with a usable clean-corrupt gap (``|gap| >= min_gap``)
-    are informative; the rest are counted as skipped.
+    Baseline ``all_corrupt`` patches every unit in the FULL model unit list
+    (``baseline_units``, all heads + MLPs) with the activations captured on the
+    corrupted prompt. Using the full list matters when ``units`` is only a
+    sampled subset: corrupting the sample alone leaves most of the model clean
+    and makes the clean-corrupt gap collapse. ``clean`` is the unpatched
+    clean-input score. Only items with a usable clean-corrupt gap
+    (``|gap| >= min_gap``) are informative; the rest are counted as skipped.
 
     The structure's recovery is compared against size/kind matched random unit
-    sets restored the same way. Recovery is reported raw (never clipped).
+    sets drawn from the full list and restored the same way. Recovery is
+    reported raw (never clipped).
+
+    ``units`` (the sampled discovery list) is accepted for API compatibility
+    and name resolution but does not define the baseline; that is always the
+    full model unit list.
     """
-    if not items or not units:
+    baseline = (
+        list(baseline_units) if baseline_units is not None else baseline_units_for_model(model, unit_kinds)
+    )
+    if not items:
         return {
-            "n_items": len(items),
+            "n_items": 0,
             "n_used": 0,
-            "n_skipped": len(items),
+            "n_skipped": 0,
+            "n_baseline_units": len(baseline),
             "min_gap": float(min_gap),
             "cluster_recovery": bootstrap_ci([], seed=seed + 11),
             "random_recovery": bootstrap_ci([], seed=seed + 12),
@@ -253,17 +276,46 @@ def structure_sufficiency(
             "sufficiency_beats_random": False,
             "sufficiency_degenerate": False,
             "degenerate_gap_items": 0,
-            "note": "no items or units",
+            "note": "no items",
         }
-    if caches is None:
-        from tardigrad.circuits.patch_cache import warm_item_patch_caches
-
-        caches = warm_item_patch_caches(model, items, units, ledger, neuron_group_size=neuron_group_size)
-    names_all = [unit.name for unit in units]
+    if not baseline:
+        return {
+            "n_items": len(items),
+            "n_used": 0,
+            "n_skipped": len(items),
+            "n_baseline_units": 0,
+            "min_gap": float(min_gap),
+            "cluster_recovery": bootstrap_ci([], seed=seed + 11),
+            "random_recovery": bootstrap_ci([], seed=seed + 12),
+            "random_recovery_per_item": bootstrap_ci([], seed=seed + 13),
+            "paired_gap": bootstrap_ci([], seed=seed + 14),
+            "n_random_sets": 0,
+            "sufficiency_beats_random": False,
+            "sufficiency_degenerate": False,
+            "degenerate_gap_items": 0,
+            "note": "no baseline units",
+        }
+    names_all = [unit.name for unit in baseline]
     name_set = set(names_all)
     cluster = [name for name in cluster_names if name in name_set]
     rng = random.Random(int(seed))
-    random_sets = _matched_random_unit_sets(cluster, units, rng, n_random_sets)
+    random_sets = _matched_random_unit_sets(cluster, baseline, rng, n_random_sets)
+    if caches is not None:
+        available = getattr(caches[0], "corrupt_acts", {}) if caches else {}
+        if not name_set <= set(available):
+            caches = None
+    if caches is None:
+        from tardigrad.circuits.patch_cache import warm_item_patch_caches
+
+        caches = warm_item_patch_caches(
+            model,
+            items,
+            baseline,
+            ledger,
+            neuron_group_size=neuron_group_size,
+            progress=progress,
+            progress_every=progress_every,
+        )
     gap_floor = max(1e-9, abs(float(min_gap)))
     cluster_recoveries: list[float] = []
     random_recoveries: list[list[float]] = []
@@ -281,7 +333,7 @@ def structure_sufficiency(
             skipped += 1
             continue
         with torch.inference_mode():
-            with patch_many(model, corrupt_patches, units, neuron_group_size=neuron_group_size):
+            with patch_many(model, corrupt_patches, baseline, neuron_group_size=neuron_group_size):
                 all_corrupt = float(sequence_score(model, item.input_ids, _score_start(item), ledger).detach())
         gap = clean - all_corrupt
         if abs(gap) < gap_floor:
@@ -292,7 +344,7 @@ def structure_sufficiency(
             _restored_recovery(
                 model,
                 item,
-                units,
+                baseline,
                 corrupt_patches,
                 clean_acts,
                 cluster,
@@ -308,7 +360,7 @@ def structure_sufficiency(
                 _restored_recovery(
                     model,
                     item,
-                    units,
+                    baseline,
                     corrupt_patches,
                     clean_acts,
                     restore_names,
@@ -354,6 +406,7 @@ def structure_sufficiency(
         "n_items": len(items),
         "n_used": len(cluster_recoveries),
         "n_skipped": int(skipped),
+        "n_baseline_units": len(baseline),
         "min_gap": float(min_gap),
         "cluster_recovery": cluster_ci,
         "random_recovery": random_ci,

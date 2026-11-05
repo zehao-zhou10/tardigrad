@@ -19,7 +19,7 @@ from tardigrad.circuits.label_free_metrics import (
 )
 from tardigrad.circuits.metrics import bootstrap_ci
 from tardigrad.circuits.patch_cache import warm_item_patch_caches, unit_mean_ablation_cached
-from tardigrad.circuits.patching import default_units, structure_sufficiency
+from tardigrad.circuits.patching import baseline_units_for_model, default_units, structure_sufficiency
 from tardigrad.circuits.structures import CircuitStructure
 from tardigrad.edit.accounting import PassLedger
 from tardigrad.edit.data import SkillExample
@@ -565,17 +565,19 @@ def cluster_held_out_proof(
     sufficiency_min_gap: float = 0.5,
     sufficiency_random_sets: int = 3,
     caches: list | None = None,
+    baseline_units: list | None = None,
     progress=None,
     progress_every: int = 1,
 ) -> dict[str, Any]:
     if not held_pairs:
         return {"n_held_out_items": 0}
     held_items = [batch for _, batch in held_pairs]
+    baseline = list(baseline_units) if baseline_units else list(units)
     if caches is None:
         caches = warm_item_patch_caches(
             model,
             held_items,
-            units,
+            baseline,
             ledger,
             neuron_group_size=0,
             progress=progress,
@@ -595,6 +597,7 @@ def cluster_held_out_proof(
             other_step_items.append(batch)
     target_items = own_items or held_items
     off_items = other_step_items or held_items
+    all_step_items = own_items + other_step_items
 
     def _caches_for(items: list[TokenBatch]) -> list:
         return [cache_by_id[id(b)] for b in items]
@@ -667,6 +670,7 @@ def cluster_held_out_proof(
         cluster_names,
         ledger,
         neuron_group_size=0,
+        baseline_units=baseline,
         min_gap=float(sufficiency_min_gap),
         n_random_sets=int(sufficiency_random_sets),
         seed=seed + 6,
@@ -675,6 +679,22 @@ def cluster_held_out_proof(
         progress_every=progress_every,
     )
     sufficiency["n_target_items"] = len(target_items)
+    sufficiency_all_steps = structure_sufficiency(
+        model,
+        all_step_items,
+        units,
+        cluster_names,
+        ledger,
+        neuron_group_size=0,
+        baseline_units=baseline,
+        min_gap=float(sufficiency_min_gap),
+        n_random_sets=int(sufficiency_random_sets),
+        seed=seed + 16,
+        caches=_caches_for(all_step_items),
+        progress=progress,
+        progress_every=progress_every,
+    )
+    sufficiency_all_steps["n_all_step_items"] = len(all_step_items)
     specificity: dict[str, Any] = {}
     if own_items and other_step_items:
         own_drops = _mean_ablation_drop_cached(
@@ -714,6 +734,8 @@ def cluster_held_out_proof(
         "dominant_step_label": dominant_step_label,
         "necessity": necessity,
         "sufficiency": sufficiency,
+        "sufficiency_all_steps": sufficiency_all_steps,
+        "n_all_step_items": len(all_step_items),
         "specificity": specificity,
     }
 
@@ -758,6 +780,7 @@ def discover_and_cluster(
     if sample > 0 and sample < len(units):
         rng = random.Random(int(discover_cfg.get("seed") or 0) + 99)
         units = rng.sample(units, sample)
+    baseline_units = baseline_units_for_model(model, list(kinds))
     from dataclasses import replace
 
     train_items = [row for rows in train_batches.values() for row in rows]
@@ -841,6 +864,7 @@ def discover_and_cluster(
     cluster_quality["k_selection"] = k_selection
     cluster_quality["chosen_k"] = int(k)
     cluster_quality["n_units"] = len(profiles)
+    cluster_quality["n_baseline_units"] = len(baseline_units)
     cluster_quality["n_items"] = max((len(v) for v in effects_by_unit.values()), default=0)
     cluster_quality["resample_stability"] = resample
     clusters_raw = cluster_units(profiles, k=k, seed=seed, n_init=n_init)
@@ -859,7 +883,7 @@ def discover_and_cluster(
         warm_item_patch_caches(
             model,
             held_items,
-            units,
+            baseline_units,
             ledger,
             neuron_group_size=0,
             progress=progress_fn,
@@ -916,6 +940,7 @@ def discover_and_cluster(
                 sufficiency_min_gap=float(cfg.get("sufficiency_min_gap", 0.5)),
                 sufficiency_random_sets=int(cfg.get("sufficiency_random_sets") or 3),
                 caches=held_caches,
+                baseline_units=baseline_units,
                 progress=progress_fn,
                 progress_every=progress_every,
             )

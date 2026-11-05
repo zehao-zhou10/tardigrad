@@ -10,7 +10,7 @@ label_free:
   mask_steps: 16
   unit_sample: 0
   subspace_rank: 3
-  profile_top_units: 32
+  profile_top_units: 100
   n_clusters: 5
   k_range: [3, 12]
   cluster_n_init: 8

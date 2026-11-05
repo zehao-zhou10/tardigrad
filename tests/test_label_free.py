@@ -52,6 +52,8 @@ def test_structure_sufficiency_empty_and_full_sets():
     assert empty["cluster_recovery"]["mean"] == pytest.approx(0.0, abs=1e-4)
     assert full["cluster_recovery"]["mean"] == pytest.approx(1.0, abs=1e-3)
     assert full["n_used"] >= 1
+    assert full["n_baseline_units"] == len(units)
+    assert empty["n_baseline_units"] == len(units)
     for key in (
         "cluster_recovery",
         "random_recovery",
@@ -65,6 +67,34 @@ def test_structure_sufficiency_empty_and_full_sets():
         assert key in full
     assert empty["n_random_sets"] == 3
     assert full["sufficiency_degenerate"] is False
+
+
+def test_structure_sufficiency_uses_full_baseline_for_sampled_units():
+    torch.manual_seed(2)
+    model = _tiny_llama()
+    all_units = [unit for unit in default_units(model, {}) if unit.kind in ("head", "mlp")]
+    sampled = all_units[:2]
+    items = _sufficiency_items(count=2)
+    ledger = PassLedger()
+    sampled_caches = warm_item_patch_caches(model, items, sampled, ledger, neuron_group_size=0)
+    stats = structure_sufficiency(
+        model,
+        items,
+        sampled,
+        [sampled[0].name],
+        ledger,
+        neuron_group_size=0,
+        min_gap=0.0,
+        n_random_sets=2,
+        seed=0,
+        caches=sampled_caches,
+    )
+    assert len(all_units) > len(sampled)
+    assert stats["n_baseline_units"] == len(all_units)
+    assert stats["n_items"] == len(items)
+    assert stats["cluster_units"] == [sampled[0].name]
+    assert stats["n_random_sets"] == 2
+    assert stats["random_set_sizes"] == [1, 1]
 
 
 def test_structure_sufficiency_skips_small_gaps():
