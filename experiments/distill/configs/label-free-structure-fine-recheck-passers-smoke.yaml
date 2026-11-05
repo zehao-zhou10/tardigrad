@@ -1,0 +1,31 @@
+# CPU smoke for the frozen-cluster recheck.  Tiny 2-layer Llama, two clusters,
+# one proof seed, one item per surface.
+name: label-free-structure-fine-recheck-passers-smoke
+label_free:
+  model: tiny
+  device: cpu
+  dtype: float32
+  seed: 0
+  max_length: 48
+  artifact: experiments/distill/artifacts/tiny-recheck-smoke-clusters.json
+  clusters: [0, 1]
+  unit_source: members
+  seeds: [101]
+  proof_max_units: 8
+  direction_rank: 2
+  fine_unit_kinds: [mlp_neuron, head_direction, mlp_direction]
+  sufficiency_min_gap: 0.0
+  sufficiency_min_items: 1
+  sufficiency_random_sets: 1
+  data:
+    seed_offset: 7777
+    n_discovery_per_surface: 1
+    n_confirmation_per_surface: 0
+    n_held_out_per_surface: 1
+    reasoning_n_train: 1
+    reasoning_n_val: 0
+  held_out:
+    seed_offset: 7777
+    n_discovery_per_surface: 1
+    n_confirmation_per_surface: 0
+    n_held_out_per_surface: 1

@@ -18,6 +18,7 @@ from typing import Any, Iterator
 import torch
 from torch import Tensor, nn
 
+from tardigrad.circuits.label_free_resume import select_mixed_rank_candidates
 from tardigrad.circuits.units import FINE_UNIT_KINDS, CircuitUnit
 from tardigrad.edit.accounting import PassLedger
 from tardigrad.edit.components import _hidden, _replace_hidden, decoder_layers, model_dims
@@ -840,6 +841,9 @@ def attribution_screen(
     *,
     top_units: int = 400,
     min_per_kind: int = 32,
+    profile_target_units: int = 0,
+    profile_top_fraction: float = 0.5,
+    profile_bottom_seed: int = 0,
     progress=None,
     progress_every: int = 1,
 ) -> dict[str, Any]:
@@ -1059,6 +1063,19 @@ def attribution_screen(
             selected.append(name)
             selected_set.add(name)
 
+    # Optional ultrawide mode: exact-profile a mix of top-attribution units and
+    # units from lower ranks instead of only the screen_top_units head.
+    mixed_selection: dict[str, Any] | None = None
+    if int(profile_target_units) > 0:
+        mixed_selection = select_mixed_rank_candidates(
+            ranked,
+            int(profile_target_units),
+            top_fraction=float(profile_top_fraction),
+            seed=int(profile_bottom_seed),
+        )
+        selected = list(mixed_selection["selected"])
+        selected_set = set(selected)
+
     n_screened: dict[str, int] = {}
     n_candidates: dict[str, int] = {}
     for name, kind in kinds.items():
@@ -1077,6 +1094,9 @@ def attribution_screen(
         "seconds": round(time.perf_counter() - started, 3),
         "top_units": int(top_units),
         "min_per_kind": int(min_per_kind),
+        "profile_target_units": int(profile_target_units),
+        "profile_top_fraction": float(profile_top_fraction),
+        "mixed_selection": mixed_selection,
     }
 
 

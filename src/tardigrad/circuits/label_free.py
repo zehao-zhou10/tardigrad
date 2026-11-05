@@ -24,6 +24,15 @@ from tardigrad.circuits.fine_units import (
     save_direction_bases,
     warm_fine_patch_caches,
 )
+from tardigrad.circuits.label_free_resume import (
+    build_profile_checkpoint,
+    checkpoint_effects,
+    consensus_filter,
+    load_profile_checkpoint,
+    profile_checkpoint_path,
+    profile_signature,
+    save_profile_checkpoint,
+)
 from tardigrad.circuits.label_free_metrics import (
     adjusted_rand_index,
     assignments_from_clusters,
@@ -1196,6 +1205,9 @@ def discover_fine_and_cluster(
         means,
         top_units=int(cfg.get("screen_top_units") or 400),
         min_per_kind=int(cfg.get("screen_min_per_kind") or 32),
+        profile_target_units=int(cfg.get("profile_target_units") or 0),
+        profile_top_fraction=float(cfg.get("profile_top_fraction", 0.5)),
+        profile_bottom_seed=int(cfg.get("profile_bottom_seed") or seed),
         progress=progress_fn,
         progress_every=progress_every,
     )
@@ -1204,33 +1216,80 @@ def discover_fine_and_cluster(
     candidates = [pool_by_name[name] for name in screen["selected"] if name in pool_by_name]
 
     profiling_started = time.perf_counter()
-    profile_caches = (
-        warm_fine_patch_caches(
-            model,
-            train_batches_only,
-            candidates,
-            bases,
-            ledger,
-            progress=progress_fn,
-            progress_every=progress_every,
+    profile_chunk_size = max(0, int(cfg.get("profile_chunk_size") or 0))
+    candidate_names = [unit.name for unit in candidates]
+    checkpoint_path = (
+        profile_checkpoint_path(out_dir) if out_dir and profile_chunk_size > 0 else None
+    )
+    checkpoint_signature = (
+        profile_signature(
+            candidate_names,
+            n_items=len(train_batches_only),
+            max_length=max_length,
+            direction_rank=direction_rank,
+            seed=seed,
+            granularity=granularity,
+            extra={
+                "profile_target_units": int(cfg.get("profile_target_units") or 0),
+                "profile_top_fraction": float(cfg.get("profile_top_fraction", 0.5)),
+                "profile_bottom_seed": int(cfg.get("profile_bottom_seed") or seed),
+            },
         )
-        if candidates
-        else []
+        if checkpoint_path is not None
+        else None
     )
     effects_by_unit: dict[str, list[dict[str, Any]]] = {}
-    for unit_index, unit in enumerate(candidates):
+    completed_chunks = 0
+    if checkpoint_path is not None and bool(cfg.get("resume")):
+        loaded_checkpoint = load_profile_checkpoint(checkpoint_path)
+        effects_by_unit = checkpoint_effects(
+            loaded_checkpoint,
+            signature=checkpoint_signature or "",
+            candidates=candidate_names,
+        )
+        completed_chunks = int((loaded_checkpoint or {}).get("completed_chunks") or 0)
+        if progress_fn is not None:
+            progress_fn(
+                "label_free_fine_profile_resume",
+                completed_units=len(effects_by_unit),
+                n_units=len(candidates),
+                completed_chunks=completed_chunks,
+            )
+
+    def _write_profile_checkpoint(stage: str) -> None:
+        if checkpoint_path is None or checkpoint_signature is None:
+            return
+        save_profile_checkpoint(
+            checkpoint_path,
+            build_profile_checkpoint(
+                signature=checkpoint_signature,
+                candidates=candidate_names,
+                effects_by_unit=effects_by_unit,
+                chunk_size=profile_chunk_size,
+                completed_chunks=completed_chunks,
+                stage=stage,
+                extra={
+                    "out_dir": str(out_dir),
+                    "n_items": len(train_batches_only),
+                    "profile_target_units": int(cfg.get("profile_target_units") or 0),
+                },
+            ),
+        )
+
+    def _profile_unit(unit, unit_index: int, caches: list) -> None:
         if progress_fn is not None:
             progress_fn(
                 "label_free_fine_profile",
                 unit=unit_index + 1,
                 n_units=len(candidates),
                 kind=unit.kind,
+                completed_units=len(effects_by_unit),
             )
         mean = means.get(unit.name)
         if mean is None:
-            continue
+            return
         rows: list[dict[str, Any]] = []
-        for item_index, (cache, bucket) in enumerate(zip(profile_caches, buckets)):
+        for item_index, (cache, bucket) in enumerate(zip(caches, buckets)):
             drop = fine_unit_ablation_effect_cached(
                 model,
                 train_batches_only[item_index],
@@ -1242,6 +1301,53 @@ def discover_fine_and_cluster(
             )
             rows.append({"item_index": item_index, "bucket": bucket, "effect": float(drop)})
         effects_by_unit[unit.name] = rows
+
+    if profile_chunk_size > 0 and candidates:
+        for start in range(0, len(candidates), profile_chunk_size):
+            chunk = candidates[start : start + profile_chunk_size]
+            pending = [unit for unit in chunk if unit.name not in effects_by_unit]
+            if not pending:
+                completed_chunks = max(completed_chunks, start // profile_chunk_size + 1)
+                continue
+            chunk_caches = warm_fine_patch_caches(
+                model,
+                train_batches_only,
+                pending,
+                bases,
+                ledger,
+                progress=progress_fn,
+                progress_every=progress_every,
+            )
+            for offset, unit in enumerate(pending):
+                _profile_unit(unit, start + offset, chunk_caches)
+            completed_chunks = start // profile_chunk_size + 1
+            _write_profile_checkpoint("profiling")
+            if progress_fn is not None:
+                progress_fn(
+                    "label_free_fine_profile_chunk",
+                    chunk=completed_chunks,
+                    n_chunks=(len(candidates) + profile_chunk_size - 1) // profile_chunk_size,
+                    completed_units=len(effects_by_unit),
+                    n_units=len(candidates),
+                )
+    else:
+        profile_caches = (
+            warm_fine_patch_caches(
+                model,
+                train_batches_only,
+                candidates,
+                bases,
+                ledger,
+                progress=progress_fn,
+                progress_every=progress_every,
+            )
+            if candidates
+            else []
+        )
+        for unit_index, unit in enumerate(candidates):
+            _profile_unit(unit, unit_index, profile_caches)
+    if checkpoint_path is not None:
+        _write_profile_checkpoint("profiles_complete")
     profiles = build_profiles(effects_by_unit)
     profiling_seconds = time.perf_counter() - profiling_started
     attribution_correlation = correlation_report(screen["profiles"], profiles)
@@ -1332,6 +1438,26 @@ def discover_fine_and_cluster(
         normalization=normalization,
         distance=cluster_distance,
     )
+    consensus_threshold = float(cfg.get("consensus_min_jaccard") or 0.0)
+    consensus = None
+    cluster_source_ids = list(range(len(clusters_raw)))
+    if consensus_threshold > 0.0 and clusters_raw:
+        consensus = consensus_filter(
+            clusters_raw,
+            resample.get("per_cluster_best_jaccard") if isinstance(resample, dict) else None,
+            consensus_threshold,
+        )
+        clusters_raw = consensus["clusters"]
+        cluster_source_ids = list(consensus["keep_indices"])
+        cluster_quality["consensus"] = consensus["report"]
+        if progress_fn is not None:
+            progress_fn(
+                "label_free_cluster_consensus",
+                threshold=consensus_threshold,
+                kept=len(consensus["keep_indices"]),
+                dropped=len(consensus["report"]["dropped"]),
+                available=consensus["report"]["available"],
+            )
     cluster_quality["cluster_sizes"] = [len(members) for members in clusters_raw]
     cluster_quality["cluster_layer_spans"] = [_layer_span(members) for members in clusters_raw]
     cluster_quality["cluster_kind_mixes"] = [_kind_mix(members) for members in clusters_raw]
@@ -1644,6 +1770,18 @@ def discover_fine_and_cluster(
                     seed=seed + 9,
                 ),
             }
+        source_cluster_id = (
+            int(cluster_source_ids[idx]) if idx < len(cluster_source_ids) else int(idx)
+        )
+        consensus_score = (
+            float(
+                (consensus["report"].get("per_cluster_best_jaccard") or {}).get(
+                    str(source_cluster_id), 0.0
+                )
+            )
+            if consensus is not None and consensus["report"].get("available")
+            else None
+        )
         member_magnitudes = [unit_magnitudes[name] for name in members if name in unit_magnitudes]
         magnitude_summary = (
             {
@@ -1659,6 +1797,9 @@ def discover_fine_and_cluster(
         cluster_reports.append(
             {
                 "cluster_id": idx,
+                "source_cluster_id": source_cluster_id,
+                "consensus_jaccard": consensus_score,
+                "consensus_kept": True if consensus is not None else None,
                 "units": proved,
                 "members": list(members),
                 "full_size": proof["full_size"],
