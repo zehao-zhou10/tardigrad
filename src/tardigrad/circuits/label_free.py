@@ -10,6 +10,20 @@ from typing import Any
 from torch import nn
 
 from tardigrad.circuits.discovery import discover_circuit, validate_structure, _units_by_name
+from tardigrad.circuits.fine_units import (
+    attribution_screen,
+    correlation_report,
+    direction_bases_summary,
+    fine_set_ablation_drops,
+    fine_structure_sufficiency,
+    fine_unit_ablation_effect_cached,
+    fine_unit_means,
+    fine_units_for_granularity,
+    fit_direction_bases,
+    matched_fine_random_sets,
+    save_direction_bases,
+    warm_fine_patch_caches,
+)
 from tardigrad.circuits.label_free_metrics import (
     adjusted_rand_index,
     assignments_from_clusters,
@@ -289,6 +303,15 @@ def _layer_span(names: list[str]) -> list[int] | None:
             except (ValueError, IndexError):
                 continue
     return [min(layers), max(layers)] if layers else None
+
+
+def _kind_mix(names: list[str]) -> dict[str, int]:
+    mix: dict[str, int] = {}
+    for name in names:
+        unit = parse_unit_name(str(name))
+        kind = unit.kind if unit is not None else "unknown"
+        mix[kind] = mix.get(kind, 0) + 1
+    return mix
 
 
 def select_central_units(
@@ -628,6 +651,7 @@ def select_k(
             "n_clusters_nonempty": len(clusters),
             "cluster_sizes": [len(members) for members in clusters],
             "layer_spans": [_layer_span(members) for members in clusters],
+            "kind_mixes": [_kind_mix(members) for members in clusters],
         }
         out["table"].append(entry)
         out["silhouette_by_k"][str(k)] = silhouette
@@ -850,6 +874,7 @@ def cluster_held_out_proof(
     dominant_step_label: str | None,
     seed: int,
     sufficiency_min_gap: float = 0.5,
+    sufficiency_min_items: int = 15,
     sufficiency_random_sets: int = 3,
     caches: list | None = None,
     baseline_units: list | None = None,
@@ -961,6 +986,7 @@ def cluster_held_out_proof(
         baseline_units=baseline,
         exclude_units=exclude_units,
         min_gap=float(sufficiency_min_gap),
+        min_items=int(sufficiency_min_items),
         n_random_sets=int(sufficiency_random_sets),
         seed=seed + 6,
         caches=_caches_for(target_items),
@@ -978,6 +1004,7 @@ def cluster_held_out_proof(
         baseline_units=baseline,
         exclude_units=exclude_units,
         min_gap=float(sufficiency_min_gap),
+        min_items=int(sufficiency_min_items),
         n_random_sets=int(sufficiency_random_sets),
         seed=seed + 16,
         caches=_caches_for(all_step_items),
@@ -1030,6 +1057,588 @@ def cluster_held_out_proof(
     }
 
 
+def discover_fine_and_cluster(
+    model: nn.Module,
+    batches: dict[str, list[TokenBatch]],
+    examples: dict[str, list[SkillExample]],
+    ledger: PassLedger,
+    cfg: dict,
+    granularity: str,
+) -> dict[str, Any]:
+    """Label-free discovery/clustering over fine units (neurons/directions)."""
+    started = time.perf_counter()
+    discover_cfg = dict(cfg)
+    discover_cfg.setdefault("structure_modes", ["components", "mask", "subspace"])
+    discover_cfg.setdefault("unit_kinds", ["head", "mlp"])
+    train_pools = {"discovery", "train", "stage_b_train"}
+    train_batches: dict[str, list[TokenBatch]] = {}
+    from dataclasses import replace
+
+    for skill, rows in batches.items():
+        mapped = [replace(row, split="train") for row in rows if str(row.split) in train_pools]
+        if mapped:
+            train_batches[skill] = mapped
+    discover_cfg["reasoning_skills"] = list(train_batches.keys())
+    progress_fn = cfg.get("progress")
+    progress_every = max(1, int(cfg.get("progress_every") or 1))
+    if progress_fn is not None:
+        discover_cfg["progress"] = progress_fn
+        discover_cfg["progress_every"] = progress_every
+    report = discover_circuit(model, train_batches, ledger, discover_cfg)
+    discovery_seconds = time.perf_counter() - started
+    kinds = set(str(x) for x in (discover_cfg.get("unit_kinds") or ("head", "mlp")))
+    baseline_units = baseline_units_for_model(model, list(kinds))
+    train_items = [row for rows in train_batches.values() for row in rows]
+    train_pairs = [
+        (ex, replace(batch, split="train"))
+        for ex, batch in align_example_batch_pairs(examples, batches)
+        if str(batch.split) in train_pools
+    ]
+    train_batches_only = [batch for _, batch in train_pairs]
+    max_length = int(cfg.get("max_length") or 128)
+    tokenizer = cfg.get("_tokenizer")
+    seed = int(cfg.get("seed") or 0)
+    n_init = max(1, int(cfg.get("cluster_n_init") or 8))
+    normalization = str(cfg.get("profile_normalization") or "l2")
+    cluster_distance = str(cfg.get("cluster_distance") or "cosine")
+    proof_limit = int(cfg.get("cluster_proof_max_units") or 64)
+    min_items = int(cfg.get("sufficiency_min_items") or 15)
+    min_gap = float(cfg.get("sufficiency_min_gap", 0.2))
+    direction_rank = max(1, min(32, int(cfg.get("direction_rank") or 16)))
+    fine_unit_kinds = tuple(cfg.get("fine_unit_kinds") or ())
+    if not fine_unit_kinds:
+        fine_unit_kinds = (
+            ("mlp_neuron", "head_direction", "mlp_direction")
+            if granularity == "mixed"
+            else ("mlp_neuron",)
+            if granularity == "neuron"
+            else ("head_direction", "mlp_direction")
+        )
+
+    directions_started = time.perf_counter()
+    direction_kinds = [kind for kind in fine_unit_kinds if kind.endswith("_direction")]
+    bases = (
+        fit_direction_bases(
+            model,
+            train_batches_only,
+            kinds=direction_kinds,
+            direction_rank=direction_rank,
+            progress=progress_fn,
+            progress_every=progress_every,
+        )
+        if direction_kinds and train_batches_only
+        else {}
+    )
+    direction_seconds = time.perf_counter() - directions_started
+    out_dir = cfg.get("_out_dir")
+    if out_dir and bases:
+        from pathlib import Path
+
+        save_direction_bases(bases, Path(str(out_dir)) / "direction_bases.pt")
+
+    fine_pool = fine_units_for_granularity(
+        model,
+        granularity,
+        fine_unit_kinds=fine_unit_kinds,
+        direction_rank=direction_rank,
+    )
+    means = fine_unit_means(
+        model,
+        train_batches_only,
+        fine_pool,
+        bases,
+        progress=progress_fn,
+        progress_every=progress_every,
+    )
+    buckets = [
+        _example_bucket(ex, batch, tokenizer=tokenizer, max_length=max_length)
+        for ex, batch in train_pairs
+    ]
+    screen_started = time.perf_counter()
+    screen = attribution_screen(
+        model,
+        train_batches_only,
+        buckets,
+        fine_pool,
+        bases,
+        means,
+        top_units=int(cfg.get("screen_top_units") or 400),
+        min_per_kind=int(cfg.get("screen_min_per_kind") or 32),
+        progress=progress_fn,
+        progress_every=progress_every,
+    )
+    screening_seconds = time.perf_counter() - screen_started
+    pool_by_name = {unit.name: unit for unit in fine_pool}
+    candidates = [pool_by_name[name] for name in screen["selected"] if name in pool_by_name]
+
+    profiling_started = time.perf_counter()
+    profile_caches = (
+        warm_fine_patch_caches(
+            model,
+            train_batches_only,
+            candidates,
+            bases,
+            ledger,
+            progress=progress_fn,
+            progress_every=progress_every,
+        )
+        if candidates
+        else []
+    )
+    effects_by_unit: dict[str, list[dict[str, Any]]] = {}
+    for unit_index, unit in enumerate(candidates):
+        if progress_fn is not None:
+            progress_fn(
+                "label_free_fine_profile",
+                unit=unit_index + 1,
+                n_units=len(candidates),
+                kind=unit.kind,
+            )
+        mean = means.get(unit.name)
+        if mean is None:
+            continue
+        rows: list[dict[str, Any]] = []
+        for item_index, (cache, bucket) in enumerate(zip(profile_caches, buckets)):
+            drop = fine_unit_ablation_effect_cached(
+                model,
+                train_batches_only[item_index],
+                unit,
+                mean,
+                bases,
+                cache,
+                ledger,
+            )
+            rows.append({"item_index": item_index, "bucket": bucket, "effect": float(drop)})
+        effects_by_unit[unit.name] = rows
+    profiles = build_profiles(effects_by_unit)
+    profiling_seconds = time.perf_counter() - profiling_started
+    attribution_correlation = correlation_report(screen["profiles"], profiles)
+
+    clustering_started = time.perf_counter()
+    unit_magnitudes: dict[str, dict[str, Any]] = {}
+    for name, profile in profiles.items():
+        unit = parse_unit_name(name)
+        unit_magnitudes[name] = {
+            "kind": unit.kind if unit is not None else None,
+            **unit_magnitude(profile),
+        }
+    generic_report = flag_generic_units(
+        profiles,
+        entropy_threshold=float(cfg.get("generic_entropy_threshold", 0.95)),
+        magnitude_quantile=float(cfg.get("generic_magnitude_quantile", 0.90)),
+        broadness_threshold=float(cfg.get("generic_broadness_threshold", 0.6)),
+        broadness_magnitude_quantile=float(cfg.get("generic_broadness_magnitude_quantile", 0.75)),
+    )
+    generic_names = list(generic_report["names"])
+    generic_set = set(generic_names)
+    cluster_profiles = {name: profile for name, profile in profiles.items() if name not in generic_set}
+    cluster_effects = {name: effects_by_unit[name] for name in cluster_profiles if name in effects_by_unit}
+    k_selection = select_k(
+        cluster_profiles,
+        k_range=cfg.get("k_range", [3, 12]),
+        seed=seed,
+        n_init=n_init,
+        normalization=normalization,
+        distance=cluster_distance,
+        progress=progress_fn,
+    )
+    if int(k_selection.get("chosen_k") or 0) > 0:
+        k = int(k_selection["chosen_k"])
+    else:
+        k = max(1, min(int(cfg.get("n_clusters") or 5), max(1, len(cluster_profiles))))
+        k_selection["chosen_k"] = int(k)
+        k_selection["method"] = "fallback_n_clusters"
+    stability_seeds = tuple(cfg.get("cluster_stability_seeds") or (seed, seed + 17))
+    cluster_quality = stability_report(
+        cluster_profiles,
+        k=k,
+        seeds=(int(stability_seeds[0]), int(stability_seeds[1])),
+        cluster_fn=lambda prof, k, seed: cluster_units(
+            prof,
+            k=k,
+            seed=seed,
+            n_init=n_init,
+            normalization=normalization,
+            distance=cluster_distance,
+        ),
+        normalization=normalization,
+        distance=cluster_distance,
+    )
+    resample = resample_stability(
+        cluster_effects,
+        k=k,
+        seed=seed,
+        n_resamples=int(cfg.get("stability_resamples") or 5),
+        n_init=n_init,
+        normalization=normalization,
+        distance=cluster_distance,
+        progress=progress_fn,
+        progress_every=progress_every,
+    )
+    cluster_quality.update(
+        {
+            "k_selection": k_selection,
+            "chosen_k": int(k),
+            "profile_normalization": normalization,
+            "cluster_distance": cluster_distance,
+            "n_profiled_units": len(profiles),
+            "n_generic_units": len(generic_names),
+            "generic_names": generic_names,
+            "n_units": len(cluster_profiles),
+            "n_baseline_units": len(baseline_units),
+            "n_items": len(train_batches_only),
+            "resample_stability": resample,
+            "unit_granularity": granularity,
+            "n_fine_units": len(fine_pool),
+        }
+    )
+    clusters_raw = cluster_units(
+        cluster_profiles,
+        k=k,
+        seed=seed,
+        n_init=n_init,
+        normalization=normalization,
+        distance=cluster_distance,
+    )
+    cluster_quality["cluster_sizes"] = [len(members) for members in clusters_raw]
+    cluster_quality["cluster_layer_spans"] = [_layer_span(members) for members in clusters_raw]
+    cluster_quality["cluster_kind_mixes"] = [_kind_mix(members) for members in clusters_raw]
+    clustering_seconds = time.perf_counter() - clustering_started
+
+    proof_started = time.perf_counter()
+    held_pairs = [
+        (ex, batch)
+        for ex, batch in align_example_batch_pairs(examples, batches)
+        if str(batch.split) == "held_out_eval"
+    ]
+    held_items = [batch for _, batch in held_pairs]
+    held_caches = (
+        warm_item_patch_caches(
+            model,
+            held_items,
+            baseline_units,
+            ledger,
+            neuron_group_size=0,
+            progress=progress_fn,
+            progress_every=progress_every,
+        )
+        if held_items
+        else None
+    )
+    held_cache_by_id = {
+        id(batch): cache for (_, batch), cache in zip(held_pairs, held_caches or [])
+    }
+    held_bucket_by_id: dict[int, str] = {}
+    for example, batch in held_pairs:
+        held_bucket_by_id[id(batch)] = _example_bucket(
+            example, batch, tokenizer=tokenizer, max_length=max_length
+        )
+    discovery_structure = (report.get("structure") or {}) if isinstance(report, dict) else {}
+    cluster_reports: list[dict] = []
+    label_map: dict[str, Any] = {}
+    for idx, members in enumerate(clusters_raw):
+        proof = proof_unit_selection(
+            profiles,
+            members,
+            proof_limit,
+            normalization=normalization,
+            distance=cluster_distance,
+        )
+        proved = proof["proved_units"]
+        proved_units = [pool_by_name[name] for name in proved if name in pool_by_name]
+        if not proved_units:
+            continue
+        if progress_fn is not None:
+            progress_fn(
+                "label_free_cluster",
+                cluster=idx + 1,
+                n_clusters=len(clusters_raw),
+                size=proof["proved_size"],
+                full_size=proof["full_size"],
+                truncated=proof["truncated"],
+            )
+        rng = random.Random(seed + idx + 50)
+        random_sets = matched_fine_random_sets(
+            proved_units,
+            fine_pool,
+            rng,
+            int(cfg.get("sufficiency_random_sets") or 3),
+            exclude=generic_set,
+        )
+        random_units = random_sets[0] if random_sets else []
+        if not random_units:
+            random_units = list(proved_units)
+            random_sets = [random_units]
+        overlap = label_overlap_scores(proved, profiles)
+        dominant = max(overlap, key=lambda pid: overlap[pid]) if overlap else None
+        if dominant is not None and float(overlap[dominant]) <= 0.0:
+            dominant = None
+        label_map[str(idx)] = dominant
+        own_items = [
+            batch
+            for batch in held_items
+            if held_bucket_by_id.get(id(batch), "").startswith("step:")
+            and dominant is not None
+            and held_bucket_by_id[id(batch)].split(":", 1)[-1] == dominant
+        ]
+        other_step_items = [
+            batch
+            for batch in held_items
+            if held_bucket_by_id.get(id(batch), "").startswith("step:")
+            and (dominant is None or held_bucket_by_id[id(batch)].split(":", 1)[-1] != dominant)
+        ]
+        all_step_items = own_items + other_step_items
+        target_items = own_items or held_items
+        off_items = other_step_items or held_items
+        target_drops = (
+            fine_set_ablation_drops(
+                model,
+                target_items,
+                [proved_units, random_units],
+                means,
+                bases,
+                ledger,
+                progress=progress_fn,
+                progress_every=progress_every,
+            )
+            if target_items
+            else [[], []]
+        )
+        off_drops = (
+            fine_set_ablation_drops(
+                model,
+                off_items,
+                [proved_units],
+                means,
+                bases,
+                ledger,
+                progress=progress_fn,
+                progress_every=progress_every,
+            )
+            if off_items
+            else [[]]
+        )
+        held_drops = (
+            fine_set_ablation_drops(
+                model,
+                held_items,
+                [proved_units, random_units],
+                means,
+                bases,
+                ledger,
+                progress=progress_fn,
+                progress_every=progress_every,
+            )
+            if held_items
+            else [[], []]
+        )
+        train_drops = (
+            fine_set_ablation_drops(
+                model,
+                train_items,
+                [proved_units, random_units],
+                means,
+                bases,
+                ledger,
+                progress=progress_fn,
+                progress_every=progress_every,
+            )
+            if train_items
+            else [[], []]
+        )
+        necessity = {
+            "target_circuit": bootstrap_ci(target_drops[0], seed=seed),
+            "target_random": bootstrap_ci(target_drops[1], seed=seed + 1),
+            "off_target_circuit": bootstrap_ci(off_drops[0], seed=seed + 2),
+            "necessity_gap": bootstrap_ci(
+                [c - r for c, r in zip(target_drops[0], target_drops[1], strict=False)],
+                seed=seed + 4,
+            ),
+            "specificity_gap": bootstrap_ci(
+                [c - o for c, o in zip(target_drops[0], off_drops[0], strict=False)],
+                seed=seed + 5,
+            ),
+        }
+        necessity["necessity_beats_random"] = float(necessity["target_circuit"]["mean"]) > float(
+            necessity["target_random"]["hi"]
+        )
+        held_cluster_ci = bootstrap_ci(held_drops[0], seed=0)
+        held_random_ci = bootstrap_ci(held_drops[1], seed=1)
+        held_summary = {
+            "cluster_ablation": held_cluster_ci,
+            "random_ablation": held_random_ci,
+            "cluster_beats_random": float(held_cluster_ci["mean"]) > float(held_random_ci["hi"]),
+        }
+        train_cluster_ci = bootstrap_ci(train_drops[0], seed=seed + 30)
+        train_random_ci = bootstrap_ci(train_drops[1], seed=seed + 31)
+        validation = {
+            "method": "fine_mean_ablation_train",
+            "circuit_mean_ablation": train_cluster_ci,
+            "random_mean_ablation": train_random_ci,
+            "random_beats_circuit": float(train_random_ci["mean"])
+            > float(train_cluster_ci["mean"]) + 1e-6,
+            "score": float(train_cluster_ci["mean"]),
+        }
+        sufficiency = (
+            fine_structure_sufficiency(
+                model,
+                target_items,
+                baseline_units,
+                proved_units,
+                random_sets,
+                bases,
+                [held_cache_by_id[id(batch)] for batch in target_items],
+                ledger,
+                neuron_group_size=0,
+                min_gap=min_gap,
+                min_items=min_items,
+                seed=seed + 6,
+                progress=progress_fn,
+                progress_every=progress_every,
+            )
+            if target_items and held_caches
+            else {}
+        )
+        sufficiency["n_target_items"] = len(target_items)
+        sufficiency_all_steps = (
+            fine_structure_sufficiency(
+                model,
+                all_step_items,
+                baseline_units,
+                proved_units,
+                random_sets,
+                bases,
+                [held_cache_by_id[id(batch)] for batch in all_step_items],
+                ledger,
+                neuron_group_size=0,
+                min_gap=min_gap,
+                min_items=min_items,
+                seed=seed + 16,
+                progress=progress_fn,
+                progress_every=progress_every,
+            )
+            if all_step_items and held_caches
+            else {}
+        )
+        sufficiency_all_steps["n_all_step_items"] = len(all_step_items)
+        specificity: dict[str, Any] = {}
+        if own_items and other_step_items:
+            own_drops = fine_set_ablation_drops(
+                model,
+                own_items,
+                [proved_units],
+                means,
+                bases,
+                ledger,
+                progress=progress_fn,
+                progress_every=progress_every,
+            )
+            other_drops = fine_set_ablation_drops(
+                model,
+                other_step_items,
+                [proved_units],
+                means,
+                bases,
+                ledger,
+                progress=progress_fn,
+                progress_every=progress_every,
+            )
+            specificity = {
+                "own_step_ablation": bootstrap_ci(own_drops[0], seed=seed + 7),
+                "other_step_ablation": bootstrap_ci(other_drops[0], seed=seed + 8),
+                "own_vs_other_gap": bootstrap_ci(
+                    [o - t for o, t in zip(own_drops[0], other_drops[0], strict=False)],
+                    seed=seed + 9,
+                ),
+            }
+        member_magnitudes = [unit_magnitudes[name] for name in members if name in unit_magnitudes]
+        magnitude_summary = (
+            {
+                "mean_l2_norm": sum(row["l2_norm"] for row in member_magnitudes) / len(member_magnitudes),
+                "min_l2_norm": min(row["l2_norm"] for row in member_magnitudes),
+                "max_l2_norm": max(row["l2_norm"] for row in member_magnitudes),
+                "mean_abs_effect": sum(row["mean_abs_effect"] for row in member_magnitudes)
+                / len(member_magnitudes),
+            }
+            if member_magnitudes
+            else {"mean_l2_norm": 0.0, "min_l2_norm": 0.0, "max_l2_norm": 0.0, "mean_abs_effect": 0.0}
+        )
+        cluster_reports.append(
+            {
+                "cluster_id": idx,
+                "units": proved,
+                "members": list(members),
+                "full_size": proof["full_size"],
+                "proved_size": proof["proved_size"],
+                "proved_units": proved,
+                "truncated": proof["truncated"],
+                "size": proof["proved_size"],
+                "layer_span": _layer_span(members),
+                "proved_layer_span": _layer_span(proved),
+                "kind_mix": _kind_mix(members),
+                "proved_kind_mix": _kind_mix(proved),
+                "magnitude_summary": magnitude_summary,
+                "label_overlap": overlap,
+                "post_hoc_dominant_label": dominant,
+                "validation": validation,
+                "held_out_proof": {
+                    "n_held_out_items": len(held_items),
+                    "n_own_step_items": len(own_items),
+                    "n_other_step_items": len(other_step_items),
+                    "n_all_step_items": len(all_step_items),
+                    "dominant_step_label": dominant,
+                    "necessity": necessity,
+                    "sufficiency": sufficiency,
+                    "sufficiency_all_steps": sufficiency_all_steps,
+                    "specificity": specificity,
+                },
+                "held_out_vs_random": held_summary,
+                "profile_keys": sorted({key for name in proved for key in profiles.get(name, {})}),
+            }
+        )
+    cluster_proof_seconds = time.perf_counter() - proof_started
+    stage_seconds = {
+        "discovery": round(discovery_seconds, 3),
+        "direction_fit": round(direction_seconds, 3),
+        "attribution_screen": round(screening_seconds, 3),
+        "profiling": round(profiling_seconds, 3),
+        "clustering": round(clustering_seconds, 3),
+        "cluster_proof": round(cluster_proof_seconds, 3),
+        "total": round(time.perf_counter() - started, 3),
+    }
+    return {
+        "discovery": report,
+        "structure_summary": _structure_summary(discovery_structure),
+        "unit_profiles": profiles,
+        "unit_magnitudes": unit_magnitudes,
+        "generic_units": generic_report["generic"],
+        "generic_summary": {
+            "n_profiled_units": len(profiles),
+            "n_generic_units": len(generic_names),
+            "names": generic_names,
+            "thresholds": generic_report["thresholds"],
+            "magnitude_percentiles": generic_report["magnitude_percentiles"],
+        },
+        "attribution_screen": {
+            **{key: value for key, value in screen.items() if key != "profiles"},
+            "correlation": attribution_correlation,
+        },
+        "direction_bases": direction_bases_summary(bases),
+        "unit_granularity": granularity,
+        "profile_normalization": normalization,
+        "cluster_distance": cluster_distance,
+        "label_map": label_map,
+        "cluster_quality": cluster_quality,
+        "k_selection": k_selection,
+        "stability": resample,
+        "clusters": cluster_reports,
+        "stage_seconds": stage_seconds,
+        "n_train_batches": len(train_items),
+        "n_held_out_batches": len(held_items),
+        "held_out_eval_items": len(held_items),
+    }
+
+
 def discover_and_cluster(
     model: nn.Module,
     batches: dict[str, list[TokenBatch]],
@@ -1038,6 +1647,9 @@ def discover_and_cluster(
     ledger: PassLedger,
     cfg: dict,
 ) -> dict[str, Any]:
+    granularity = str(cfg.get("unit_granularity") or "component")
+    if granularity != "component":
+        return discover_fine_and_cluster(model, batches, examples, ledger, cfg, granularity)
     started = time.perf_counter()
     discover_cfg = dict(cfg)
     discover_cfg.setdefault("structure_modes", ["components", "mask", "subspace"])
@@ -1235,6 +1847,7 @@ def discover_and_cluster(
     validation_pool = [unit for unit in units if unit.name not in generic_set]
     discovery_structure = (report.get("structure") or {}) if isinstance(report, dict) else {}
     cluster_reports: list[dict] = []
+    label_map: dict[str, Any] = {}
     for idx, members in enumerate(clusters_raw):
         proof = proof_unit_selection(
             profiles,
@@ -1271,6 +1884,7 @@ def discover_and_cluster(
         dominant = max(overlap, key=lambda pid: overlap[pid]) if overlap else None
         if dominant is not None and float(overlap[dominant]) <= 0.0:
             dominant = None
+        label_map[str(idx)] = dominant
         member_magnitudes = [unit_magnitudes[name] for name in members if name in unit_magnitudes]
         if member_magnitudes:
             magnitude_summary = {
@@ -1313,6 +1927,7 @@ def discover_and_cluster(
                 dominant_step_label=dominant,
                 seed=seed + idx * 10,
                 sufficiency_min_gap=float(cfg.get("sufficiency_min_gap", 0.5)),
+                sufficiency_min_items=int(cfg.get("sufficiency_min_items") or 15),
                 sufficiency_random_sets=int(cfg.get("sufficiency_random_sets") or 3),
                 caches=held_caches,
                 baseline_units=baseline_units,
@@ -1382,6 +1997,7 @@ def discover_and_cluster(
         },
         "profile_normalization": normalization,
         "cluster_distance": cluster_distance,
+        "label_map": label_map,
         "cluster_quality": cluster_quality,
         "k_selection": k_selection,
         "stability": resample,

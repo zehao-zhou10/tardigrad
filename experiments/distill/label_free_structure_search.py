@@ -58,6 +58,8 @@ def extrapolate_gpu_hours(
     full_profile_top_units: int = 0,
     probe_clusters: int = 0,
     full_clusters: int = 0,
+    probe_screen_top_units: int = 0,
+    full_screen_top_units: int = 0,
     item_ratio: float = 1.0,
 ) -> dict:
     """Scale the probe's measured per-stage wall time to the full config.
@@ -79,10 +81,24 @@ def extrapolate_gpu_hours(
     if stage_seconds:
         measured = {key: float(value) for key, value in stage_seconds.items()}
         discovery_s = measured.get("discovery", 0.0) * unit_ratio * (0.7 + 0.3 * mask_ratio)
-        profiling_s = measured.get("profiling", 0.0) * top_ratio * (0.5 + 0.5 * unit_ratio) * item_ratio
-        clustering_s = measured.get("clustering", 0.0) * top_ratio
+        fine_mode = "attribution_screen" in measured
+        exact_ratio = (
+            (full_screen_top_units or probe_screen_top_units) / max(1, probe_screen_top_units)
+            if fine_mode
+            else 1.0
+        )
+        direction_s = measured.get("direction_fit", 0.0) * item_ratio
+        screening_s = measured.get("attribution_screen", 0.0) * item_ratio
+        if fine_mode:
+            profiling_s = measured.get("profiling", 0.0) * exact_ratio * item_ratio
+            clustering_s = measured.get("clustering", 0.0) * exact_ratio
+        else:
+            profiling_s = (
+                measured.get("profiling", 0.0) * top_ratio * (0.5 + 0.5 * unit_ratio) * item_ratio
+            )
+            clustering_s = measured.get("clustering", 0.0) * top_ratio
         cluster_proof_s = measured.get("cluster_proof", 0.0) * cluster_ratio * item_ratio
-        total_s = discovery_s + profiling_s + clustering_s + cluster_proof_s
+        total_s = discovery_s + direction_s + screening_s + profiling_s + clustering_s + cluster_proof_s
         total_h = total_s / 3600.0 / max(parallel_share, 0.1)
         return {
             "method": "measured_stage_scaling",
@@ -93,9 +109,12 @@ def extrapolate_gpu_hours(
                 "mask_ratio": mask_ratio,
                 "profile_top_ratio": top_ratio,
                 "cluster_ratio": cluster_ratio,
+                "exact_profile_ratio": exact_ratio,
                 "item_ratio": item_ratio,
             },
             "discovery_gpu_h": discovery_s / 3600.0,
+            "direction_fit_gpu_h": direction_s / 3600.0,
+            "attribution_screen_gpu_h": screening_s / 3600.0,
             "profiling_gpu_h": profiling_s / 3600.0,
             "clustering_gpu_h": clustering_s / 3600.0,
             "cluster_proof_gpu_h": cluster_proof_s / 3600.0,
@@ -214,6 +233,12 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         "profile_top_units": int(run_cfg.get("profile_top_units") or 30),
         "n_clusters": int(run_cfg.get("n_clusters") or 5),
         "k_range": k_range,
+        "unit_granularity": str(run_cfg.get("unit_granularity") or "component"),
+        "fine_unit_kinds": list(run_cfg.get("fine_unit_kinds") or []),
+        "direction_rank": int(run_cfg.get("direction_rank") or 16),
+        "screen_top_units": int(run_cfg.get("screen_top_units") or 400),
+        "screen_min_per_kind": int(run_cfg.get("screen_min_per_kind") or 32),
+        "sufficiency_min_items": int(run_cfg.get("sufficiency_min_items") or 15),
         "cluster_n_init": int(run_cfg.get("cluster_n_init") or 8),
         "profile_normalization": str(run_cfg.get("profile_normalization") or "l2"),
         "cluster_distance": str(run_cfg.get("cluster_distance") or "cosine"),
@@ -237,7 +262,11 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         discover_cfg["mask_steps"] = int(run_cfg.get("probe_mask_steps") or 8)
         discover_cfg["profile_top_units"] = int(run_cfg.get("probe_profile_top_units") or 12)
         discover_cfg["max_train_items"] = int(run_cfg.get("probe_max_train_items") or 48)
+        probe_modes = run_cfg.get("probe_discovery_modes")
+        if probe_modes:
+            discover_cfg["structure_modes"] = list(probe_modes)
 
+    discover_cfg["_out_dir"] = str(out_dir)
     discover_cfg["progress"] = progress.line
     discover_cfg["progress_every"] = int(run_cfg.get("progress_every") or 5)
     progress.line("discovery_start", probe=probe)
@@ -263,6 +292,10 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         "unit_magnitudes": result.get("unit_magnitudes"),
         "generic_units": result.get("generic_units"),
         "generic_summary": result.get("generic_summary"),
+        "unit_granularity": result.get("unit_granularity") or "component",
+        "attribution_screen": result.get("attribution_screen"),
+        "direction_bases": result.get("direction_bases"),
+        "label_map": result.get("label_map"),
         "profile_normalization": result.get("profile_normalization"),
         "cluster_distance": result.get("cluster_distance"),
         "stage_seconds": stage_seconds,
@@ -283,6 +316,8 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
             full_profile_top_units=int(run_cfg.get("profile_top_units") or 32),
             probe_clusters=len(result.get("clusters") or []),
             full_clusters=len(result.get("clusters") or []),
+            probe_screen_top_units=int(run_cfg.get("screen_top_units") or 400),
+            full_screen_top_units=int(run_cfg.get("screen_top_units") or 400),
             item_ratio=float(run_cfg.get("probe_full_item_ratio") or 1.0),
         )
         payload["ok"] = True

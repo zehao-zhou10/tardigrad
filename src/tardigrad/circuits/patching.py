@@ -241,6 +241,7 @@ def structure_sufficiency(
     unit_kinds: tuple[str, ...] | list[str] | None = ("head", "mlp"),
     exclude_units: list[str] | set[str] | tuple[str, ...] | None = None,
     min_gap: float = 0.5,
+    min_items: int = 0,
     n_random_sets: int = 3,
     seed: int = 0,
     caches: list | None = None,
@@ -275,6 +276,8 @@ def structure_sufficiency(
             "n_skipped": 0,
             "n_baseline_units": len(baseline),
             "min_gap": float(min_gap),
+            "sufficiency_min_items": int(min_items),
+            "sufficiency_underpowered": True,
             "cluster_recovery": bootstrap_ci([], seed=seed + 11),
             "random_recovery": bootstrap_ci([], seed=seed + 12),
             "random_recovery_per_item": bootstrap_ci([], seed=seed + 13),
@@ -292,6 +295,8 @@ def structure_sufficiency(
             "n_skipped": len(items),
             "n_baseline_units": 0,
             "min_gap": float(min_gap),
+            "sufficiency_min_items": int(min_items),
+            "sufficiency_underpowered": True,
             "cluster_recovery": bootstrap_ci([], seed=seed + 11),
             "random_recovery": bootstrap_ci([], seed=seed + 12),
             "random_recovery_per_item": bootstrap_ci([], seed=seed + 13),
@@ -403,6 +408,7 @@ def structure_sufficiency(
     cluster_ci = bootstrap_ci(cluster_recoveries, seed=seed + 11)
     random_ci = bootstrap_ci(random_pooled, seed=seed + 12)
     degenerate = bool(float(cluster_ci["mean"]) > 0.9 and float(random_ci["mean"]) > 0.9 and cluster_recoveries)
+    underpowered = bool(int(min_items) > 0 and len(cluster_recoveries) < int(min_items))
     if degenerate:
         message = (
             "structure_sufficiency is degenerate: cluster mean "
@@ -421,6 +427,8 @@ def structure_sufficiency(
         "n_skipped": int(skipped),
         "n_baseline_units": len(baseline),
         "min_gap": float(min_gap),
+        "sufficiency_min_items": int(min_items),
+        "sufficiency_underpowered": underpowered,
         "cluster_recovery": cluster_ci,
         "random_recovery": random_ci,
         "random_recovery_per_item": bootstrap_ci(random_item_mean, seed=seed + 13),

@@ -12,20 +12,30 @@ from torch import Tensor, nn
 from tardigrad.edit.components import Component, _hidden, _replace_hidden, decoder_layers, model_dims
 
 
+FINE_UNIT_KINDS: tuple[str, ...] = ("mlp_neuron", "head_direction", "mlp_direction")
+
+
 @dataclass(frozen=True)
 class CircuitUnit:
-    kind: str  # head, mlp, layer, mlp_group
+    kind: str  # head, mlp, layer, mlp_group, mlp_neuron, head_direction, mlp_direction
     layer: int
     head: int | None = None
     group: int | None = None
+    index: int | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in ("head", "mlp", "layer", "mlp_group"):
+        if self.kind not in ("head", "mlp", "layer", "mlp_group", *FINE_UNIT_KINDS):
             raise ValueError(f"unknown circuit unit kind: {self.kind}")
         if self.kind == "head" and self.head is None:
             raise ValueError("head unit needs head index")
         if self.kind == "mlp_group" and self.group is None:
             raise ValueError("mlp_group unit needs group index")
+        if self.kind == "mlp_neuron" and self.index is None:
+            raise ValueError("mlp_neuron unit needs a neuron index")
+        if self.kind == "mlp_direction" and self.index is None:
+            raise ValueError("mlp_direction unit needs a direction index")
+        if self.kind == "head_direction" and (self.head is None or self.index is None):
+            raise ValueError("head_direction unit needs head and direction indices")
 
     @property
     def name(self) -> str:
@@ -35,10 +45,20 @@ class CircuitUnit:
             return f"L{self.layer}.MLP"
         if self.kind == "mlp_group":
             return f"L{self.layer}.G{self.group}"
+        if self.kind == "mlp_neuron":
+            return f"L{self.layer}.MLP.n{self.index}"
+        if self.kind == "mlp_direction":
+            return f"L{self.layer}.MLP.d{self.index}"
+        if self.kind == "head_direction":
+            return f"L{self.layer}.H{self.head}.d{self.index}"
         return f"L{self.layer}.LAYER"
 
+    @property
+    def is_fine(self) -> bool:
+        return self.kind in FINE_UNIT_KINDS
+
     def as_component(self) -> Component | None:
-        if self.kind == "mlp_group":
+        if self.kind in ("mlp_group", *FINE_UNIT_KINDS):
             return None
         return Component(self.kind, self.layer, self.head)
 
@@ -62,20 +82,36 @@ def iter_circuit_units(model: nn.Module, *, neuron_group_size: int = 0) -> list[
 
 def parse_unit_name(name: str) -> CircuitUnit | None:
     text = str(name or "")
-    if text.endswith(".MLP"):
-        layer = int(text[1:].split(".")[0])
-        return CircuitUnit("mlp", layer)
-    if ".H" in text and text.startswith("L"):
-        layer = int(text[1:].split(".")[0])
-        head = int(text.split(".H")[1])
-        return CircuitUnit("head", layer, head)
-    if ".G" in text and text.startswith("L"):
-        layer = int(text[1:].split(".")[0])
-        group = int(text.split(".G")[1])
-        return CircuitUnit("mlp_group", layer, group=group)
-    if text.endswith(".LAYER"):
-        layer = int(text[1:].split(".")[0])
-        return CircuitUnit("layer", layer)
+    try:
+        if ".MLP.n" in text:
+            layer = int(text[1:].split(".")[0])
+            index = int(text.split(".MLP.n")[1])
+            return CircuitUnit("mlp_neuron", layer, index=index)
+        if ".MLP.d" in text:
+            layer = int(text[1:].split(".")[0])
+            index = int(text.split(".MLP.d")[1])
+            return CircuitUnit("mlp_direction", layer, index=index)
+        if ".H" in text and ".d" in text:
+            layer = int(text[1:].split(".")[0])
+            head = int(text.split(".H")[1].split(".d")[0])
+            index = int(text.split(".d")[1])
+            return CircuitUnit("head_direction", layer, head=head, index=index)
+        if text.endswith(".MLP"):
+            layer = int(text[1:].split(".")[0])
+            return CircuitUnit("mlp", layer)
+        if ".H" in text and text.startswith("L"):
+            layer = int(text[1:].split(".")[0])
+            head = int(text.split(".H")[1])
+            return CircuitUnit("head", layer, head)
+        if ".G" in text and text.startswith("L"):
+            layer = int(text[1:].split(".")[0])
+            group = int(text.split(".G")[1])
+            return CircuitUnit("mlp_group", layer, group=group)
+        if text.endswith(".LAYER"):
+            layer = int(text[1:].split(".")[0])
+            return CircuitUnit("layer", layer)
+    except (ValueError, IndexError):
+        return None
     return None
 
 

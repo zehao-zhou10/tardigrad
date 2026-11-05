@@ -1,0 +1,45 @@
+name: label-free-structure-fine-probe
+label_free:
+  model: HuggingFaceTB/SmolLM2-135M
+  device: cuda
+  dtype: bfloat16
+  seed: 0
+  max_length: 128
+  circuit_size: 8
+  structure_modes: [components, mask, subspace]
+  probe_discovery_modes: [components]
+  mask_steps: 16
+  probe_mask_steps: 8
+  unit_sample: 0
+  probe_unit_sample: 128
+  subspace_rank: 3
+  profile_top_units: 24
+  probe_profile_top_units: 100
+  probe_max_train_items: 48
+  probe_max_batches_per_skill: 4
+  unit_granularity: mixed
+  fine_unit_kinds: [mlp_neuron, head_direction, mlp_direction]
+  direction_rank: 16
+  screen_top_units: 400
+  screen_min_per_kind: 32
+  n_clusters: 5
+  k_range: [3, 12]
+  cluster_n_init: 8
+  profile_normalization: l2
+  cluster_distance: cosine
+  cluster_proof_max_units: 64
+  generic_entropy_threshold: 0.95
+  generic_magnitude_quantile: 0.90
+  generic_broadness_threshold: 0.6
+  generic_broadness_magnitude_quantile: 0.75
+  stability_resamples: 5
+  sufficiency_min_gap: 0.2
+  sufficiency_min_items: 15
+  sufficiency_random_sets: 3
+  probe_full_item_ratio: 1.5
+  data:
+    n_discovery_per_surface: 4
+    n_confirmation_per_surface: 2
+    n_held_out_per_surface: 5
+    reasoning_n_train: 6
+    reasoning_n_val: 4
