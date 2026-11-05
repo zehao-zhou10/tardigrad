@@ -12,6 +12,11 @@ label_free:
   subspace_rank: 3
   profile_top_units: 32
   n_clusters: 5
+  k_range: [3, 12]
+  cluster_n_init: 8
+  stability_resamples: 5
+  sufficiency_min_gap: 0.5
+  sufficiency_random_sets: 3
   data:
     n_discovery_per_surface: 6
     n_confirmation_per_surface: 3

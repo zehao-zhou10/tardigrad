@@ -34,12 +34,15 @@ def warm_item_patch_caches(
     ledger: PassLedger,
     *,
     neuron_group_size: int,
+    progress=None,
+    progress_every: int = 1,
 ) -> list[ItemPatchCache]:
     """One clean + corrupt capture (and means) per train item."""
     comps = [comp for unit in units if (comp := unit.as_component()) is not None]
     caches: list[ItemPatchCache] = []
+    heartbeat = max(1, int(progress_every))
     with torch.inference_mode():
-        for item in items:
+        for index, item in enumerate(items):
             start = _score_start(item)
             baseline = float(sequence_score(model, item.input_ids, start, ledger).detach())
             clean_acts = capture_all_activations(model, item.input_ids, units, neuron_group_size=neuron_group_size)
@@ -54,6 +57,8 @@ def warm_item_patch_caches(
                     means=means,
                 )
             )
+            if progress is not None and index % heartbeat == 0:
+                progress("patch_cache_warm", item=index + 1, n_items=len(items), n_units=len(units))
     return caches
 
 

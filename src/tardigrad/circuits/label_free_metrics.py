@@ -53,6 +53,25 @@ def cluster_pair_jaccard(labels_a: dict[str, int], labels_b: dict[str, int]) -> 
     return float(agree / len(names))
 
 
+def cluster_best_match_jaccard(
+    reference: list[list[str]],
+    other: list[list[str]],
+) -> dict[int, float]:
+    """For each reference cluster, the best Jaccard overlap with a cluster in ``other``."""
+    other_sets = [set(members) for members in other]
+    scores: dict[int, float] = {}
+    for idx, members in enumerate(reference):
+        ref = set(members)
+        best = 0.0
+        for candidate in other_sets:
+            union = ref | candidate
+            if not union:
+                continue
+            best = max(best, len(ref & candidate) / len(union))
+        scores[idx] = float(best)
+    return scores
+
+
 def mean_silhouette(
     profiles: dict[str, dict[str, float]],
     assignments: dict[str, int],

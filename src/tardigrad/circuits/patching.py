@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import random
+import warnings
+from collections import Counter
 from contextlib import ExitStack, contextmanager
-from typing import Iterator
+from typing import Any, Iterator
 
 import torch
 from torch import Tensor, nn
 
+from tardigrad.circuits.metrics import bootstrap_ci
 from tardigrad.edit.accounting import PassLedger
 from tardigrad.edit.components import (
     Component,
@@ -152,6 +156,219 @@ def patch_recovery_fraction(
         "gap": float(gap),
         "recovery_full": float((all_clean - all_corrupt) / gap),
         "recovery_none": float((all_corrupt - all_corrupt) / gap),
+    }
+
+
+def _matched_random_unit_sets(
+    cluster_names: list[str],
+    units: list[CircuitUnit],
+    rng: random.Random,
+    n_sets: int,
+) -> list[list[str]]:
+    """Draw random unit sets matching the cluster's size and kind mix."""
+    by_name = {unit.name: unit for unit in units}
+    cluster_set = set(cluster_names)
+    kind_counts = Counter(by_name[name].kind for name in cluster_names if name in by_name)
+    pool_by_kind: dict[str, list[str]] = {}
+    for unit in units:
+        if unit.name in cluster_set:
+            continue
+        pool_by_kind.setdefault(unit.kind, []).append(unit.name)
+    all_pool = [unit.name for unit in units if unit.name not in cluster_set]
+    sets: list[list[str]] = []
+    for _ in range(max(0, int(n_sets))):
+        chosen: list[str] = []
+        for kind, count in sorted(kind_counts.items()):
+            available = [name for name in pool_by_kind.get(kind, []) if name not in chosen]
+            rng.shuffle(available)
+            chosen.extend(available[:count])
+        if len(chosen) < len(cluster_names):
+            remaining = [name for name in all_pool if name not in set(chosen)]
+            rng.shuffle(remaining)
+            chosen.extend(remaining[: len(cluster_names) - len(chosen)])
+        sets.append(chosen)
+    return sets
+
+
+def _restored_recovery(
+    model: nn.Module,
+    item: TokenBatch,
+    units: list[CircuitUnit],
+    corrupt_patches: dict[str, Tensor],
+    clean_acts: dict[str, Tensor],
+    restore_names: list[str],
+    ledger: PassLedger,
+    *,
+    neuron_group_size: int,
+    all_corrupt: float,
+    gap: float,
+) -> float:
+    """Score with every unit corrupted except ``restore_names`` (patched clean)."""
+    patches = dict(corrupt_patches)
+    for name in restore_names:
+        if name in clean_acts:
+            patches[name] = clean_acts[name]
+    with torch.inference_mode():
+        with patch_many(model, patches, units, neuron_group_size=neuron_group_size):
+            restored = float(sequence_score(model, item.input_ids, _score_start(item), ledger).detach())
+    return float((restored - all_corrupt) / gap)
+
+
+def structure_sufficiency(
+    model: nn.Module,
+    items: list[TokenBatch],
+    units: list[CircuitUnit],
+    cluster_names: list[str],
+    ledger: PassLedger,
+    *,
+    neuron_group_size: int,
+    min_gap: float = 0.5,
+    n_random_sets: int = 3,
+    seed: int = 0,
+    caches: list | None = None,
+    progress=None,
+    progress_every: int = 1,
+) -> dict[str, Any]:
+    """Discriminative sufficiency: restore the structure out of an all-corrupt run.
+
+    Baseline ``all_corrupt`` patches every unit in ``units`` with the activations
+    captured on the corrupted prompt. ``clean`` is the unpatched clean-input
+    score. Only items with a usable clean-corrupt gap (``|gap| >= min_gap``)
+    are informative; the rest are counted as skipped.
+
+    The structure's recovery is compared against size/kind matched random unit
+    sets restored the same way. Recovery is reported raw (never clipped).
+    """
+    if not items or not units:
+        return {
+            "n_items": len(items),
+            "n_used": 0,
+            "n_skipped": len(items),
+            "min_gap": float(min_gap),
+            "cluster_recovery": bootstrap_ci([], seed=seed + 11),
+            "random_recovery": bootstrap_ci([], seed=seed + 12),
+            "random_recovery_per_item": bootstrap_ci([], seed=seed + 13),
+            "paired_gap": bootstrap_ci([], seed=seed + 14),
+            "n_random_sets": 0,
+            "sufficiency_beats_random": False,
+            "sufficiency_degenerate": False,
+            "degenerate_gap_items": 0,
+            "note": "no items or units",
+        }
+    if caches is None:
+        from tardigrad.circuits.patch_cache import warm_item_patch_caches
+
+        caches = warm_item_patch_caches(model, items, units, ledger, neuron_group_size=neuron_group_size)
+    names_all = [unit.name for unit in units]
+    name_set = set(names_all)
+    cluster = [name for name in cluster_names if name in name_set]
+    rng = random.Random(int(seed))
+    random_sets = _matched_random_unit_sets(cluster, units, rng, n_random_sets)
+    gap_floor = max(1e-9, abs(float(min_gap)))
+    cluster_recoveries: list[float] = []
+    random_recoveries: list[list[float]] = []
+    clean_scores: list[float] = []
+    corrupt_scores: list[float] = []
+    skipped = 0
+    degenerate_gaps = 0
+    heartbeat = max(1, int(progress_every))
+    for index, (item, cache) in enumerate(zip(items, caches)):
+        clean = float(cache.baseline)
+        clean_acts = cache.clean_acts
+        corrupt_acts = cache.corrupt_acts
+        corrupt_patches = {name: corrupt_acts[name] for name in names_all if name in corrupt_acts}
+        if not corrupt_patches:
+            skipped += 1
+            continue
+        with torch.inference_mode():
+            with patch_many(model, corrupt_patches, units, neuron_group_size=neuron_group_size):
+                all_corrupt = float(sequence_score(model, item.input_ids, _score_start(item), ledger).detach())
+        gap = clean - all_corrupt
+        if abs(gap) < gap_floor:
+            degenerate_gaps += 1
+            skipped += 1
+            continue
+        cluster_recoveries.append(
+            _restored_recovery(
+                model,
+                item,
+                units,
+                corrupt_patches,
+                clean_acts,
+                cluster,
+                ledger,
+                neuron_group_size=neuron_group_size,
+                all_corrupt=all_corrupt,
+                gap=gap,
+            )
+        )
+        item_random: list[float] = []
+        for restore_names in random_sets:
+            item_random.append(
+                _restored_recovery(
+                    model,
+                    item,
+                    units,
+                    corrupt_patches,
+                    clean_acts,
+                    restore_names,
+                    ledger,
+                    neuron_group_size=neuron_group_size,
+                    all_corrupt=all_corrupt,
+                    gap=gap,
+                )
+            )
+        random_recoveries.append(item_random)
+        clean_scores.append(clean)
+        corrupt_scores.append(all_corrupt)
+        if progress is not None and index % heartbeat == 0:
+            progress(
+                "label_free_sufficiency",
+                item=index + 1,
+                n_items=len(items),
+                n_used=len(cluster_recoveries),
+                n_skipped=skipped,
+            )
+    random_pooled = [value for row in random_recoveries for value in row]
+    random_item_mean = [sum(row) / len(row) for row in random_recoveries if row]
+    paired = [
+        cluster_value - random_value
+        for cluster_value, random_value in zip(cluster_recoveries, random_item_mean, strict=False)
+    ]
+    cluster_ci = bootstrap_ci(cluster_recoveries, seed=seed + 11)
+    random_ci = bootstrap_ci(random_pooled, seed=seed + 12)
+    degenerate = bool(float(cluster_ci["mean"]) > 0.9 and float(random_ci["mean"]) > 0.9 and cluster_recoveries)
+    if degenerate:
+        message = (
+            "structure_sufficiency is degenerate: cluster mean "
+            f"{float(cluster_ci['mean']):.3f} and random mean {float(random_ci['mean']):.3f} are both > 0.9"
+        )
+        warnings.warn(message, RuntimeWarning, stacklevel=2)
+        if progress is not None:
+            progress(
+                "label_free_sufficiency_degenerate",
+                cluster_mean=round(float(cluster_ci["mean"]), 4),
+                random_mean=round(float(random_ci["mean"]), 4),
+            )
+    return {
+        "n_items": len(items),
+        "n_used": len(cluster_recoveries),
+        "n_skipped": int(skipped),
+        "min_gap": float(min_gap),
+        "cluster_recovery": cluster_ci,
+        "random_recovery": random_ci,
+        "random_recovery_per_item": bootstrap_ci(random_item_mean, seed=seed + 13),
+        "paired_gap": bootstrap_ci(paired, seed=seed + 14),
+        "n_random_sets": len(random_sets),
+        "random_set_sizes": [len(names) for names in random_sets],
+        "cluster_units": cluster,
+        "n_cluster_units": len(cluster),
+        "clean_mean": float(sum(clean_scores) / len(clean_scores)) if clean_scores else 0.0,
+        "all_corrupt_mean": float(sum(corrupt_scores) / len(corrupt_scores)) if corrupt_scores else 0.0,
+        "sufficiency_beats_random": bool(cluster_ci["mean"] > random_ci["hi"]),
+        "sufficiency_degenerate": degenerate,
+        "degenerate_gap_items": int(degenerate_gaps),
+        "note": "recovery is raw (unclipped); empty restore set -> 0.0, all units -> ~1.0",
     }
 
 

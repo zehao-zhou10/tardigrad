@@ -53,13 +53,60 @@ def extrapolate_gpu_hours(
     probe_mask_steps: int,
     full_mask_steps: int,
     parallel_share: float = 0.55,
+    stage_seconds: dict | None = None,
+    probe_profile_top_units: int = 0,
+    full_profile_top_units: int = 0,
+    probe_clusters: int = 0,
+    full_clusters: int = 0,
+    item_ratio: float = 1.0,
 ) -> dict:
+    """Scale the probe's measured per-stage wall time to the full config.
+
+    ``stage_seconds`` comes from ``discover_and_cluster`` (discovery,
+    profiling, clustering, cluster_proof). Profiling scales with the number of
+    profiled units and the unit-sample ratio; clustering shells out over the
+    same units, while cluster proof scales with the number of clusters.
+    """
     unit_ratio = (full_unit_sample or 480) / max(1, probe_unit_sample)
     mask_ratio = full_mask_steps / max(1, probe_mask_steps)
+    probe_top = max(1, int(probe_profile_top_units or 0))
+    full_top = int(full_profile_top_units or 0) or probe_top
+    top_ratio = full_top / probe_top
+    probe_cluster_count = max(1, int(probe_clusters or 0))
+    full_cluster_count = int(full_clusters or 0) or probe_cluster_count
+    cluster_ratio = full_cluster_count / probe_cluster_count
+    item_ratio = max(0.1, float(item_ratio))
+    if stage_seconds:
+        measured = {key: float(value) for key, value in stage_seconds.items()}
+        discovery_s = measured.get("discovery", 0.0) * unit_ratio * (0.7 + 0.3 * mask_ratio)
+        profiling_s = measured.get("profiling", 0.0) * top_ratio * (0.5 + 0.5 * unit_ratio) * item_ratio
+        clustering_s = measured.get("clustering", 0.0) * top_ratio
+        cluster_proof_s = measured.get("cluster_proof", 0.0) * cluster_ratio * item_ratio
+        total_s = discovery_s + profiling_s + clustering_s + cluster_proof_s
+        total_h = total_s / 3600.0 / max(parallel_share, 0.1)
+        return {
+            "method": "measured_stage_scaling",
+            "probe_gpu_h": probe_hours,
+            "probe_stage_seconds": stage_seconds,
+            "stage_scaling": {
+                "unit_ratio": unit_ratio,
+                "mask_ratio": mask_ratio,
+                "profile_top_ratio": top_ratio,
+                "cluster_ratio": cluster_ratio,
+                "item_ratio": item_ratio,
+            },
+            "discovery_gpu_h": discovery_s / 3600.0,
+            "profiling_gpu_h": profiling_s / 3600.0,
+            "clustering_gpu_h": clustering_s / 3600.0,
+            "cluster_proof_gpu_h": cluster_proof_s / 3600.0,
+            "total_gpu_h": total_h,
+            "within_4_gpu_h": total_h <= 4.0,
+        }
     discovery = probe_hours * unit_ratio * (0.7 + 0.3 * mask_ratio)
     clustering = discovery * 0.25
     total = (discovery + clustering) / max(parallel_share, 0.1)
     return {
+        "method": "heuristic",
         "probe_gpu_h": probe_hours,
         "discovery_gpu_h": discovery,
         "clustering_gpu_h": clustering,
@@ -137,12 +184,15 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         reasoning_n_val=int(data_cfg.get("reasoning_n_val") or 6),
     )
     counts = split_counts(examples)
-    progress.line("data_build_done", seconds=round(time.perf_counter() - t_data, 3), **counts)
+    data_seconds = time.perf_counter() - t_data
+    progress.line("data_build_done", seconds=round(data_seconds, 3), **counts)
     (out_dir / "split_counts.json").write_text(json.dumps(counts, indent=2) + "\n")
 
     progress.line("model_load_start", model=model_name)
+    t_model = time.perf_counter()
     model, tokenizer = _load_model(model_name, device, dtype)
-    progress.line("model_load_done")
+    model_load_seconds = time.perf_counter() - t_model
+    progress.line("model_load_done", seconds=round(model_load_seconds, 3))
     ledger = PassLedger()
     t0 = time.perf_counter()
 
@@ -152,6 +202,8 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         cap = int(run_cfg.get("probe_max_batches_per_skill") or 6)
         batches = _cap_probe_batches({k: v for k, v in batches.items() if v}, cap)
 
+    k_range_cfg = run_cfg.get("k_range", [3, 12])
+    k_range = list(k_range_cfg) if k_range_cfg else None
     discover_cfg = {
         "circuit_size": int(run_cfg.get("circuit_size") or 8),
         "structure_modes": list(run_cfg.get("structure_modes") or ["components", "mask", "subspace"]),
@@ -161,6 +213,12 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         "unit_sample": int(run_cfg.get("unit_sample") or 0),
         "profile_top_units": int(run_cfg.get("profile_top_units") or 30),
         "n_clusters": int(run_cfg.get("n_clusters") or 5),
+        "k_range": k_range,
+        "cluster_n_init": int(run_cfg.get("cluster_n_init") or 8),
+        "stability_resamples": int(run_cfg.get("stability_resamples") or 5),
+        "sufficiency_min_gap": float(run_cfg.get("sufficiency_min_gap", 0.5)),
+        "sufficiency_random_sets": int(run_cfg.get("sufficiency_random_sets") or 3),
+        "cluster_stability_seeds": list(run_cfg.get("cluster_stability_seeds") or []),
         "seed": seed,
         "max_length": max_length,
         "_tokenizer": tokenizer,
@@ -176,9 +234,14 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
     progress.line("discovery_start", probe=probe)
     result = discover_and_cluster(model, batches, examples, examples, ledger, discover_cfg)
     progress.line("discovery_done", n_clusters=len(result.get("clusters") or []))
-    gpu_h = (time.perf_counter() - t0) / 3600.0
+    run_seconds = time.perf_counter() - t0
+    gpu_h = run_seconds / 3600.0
     discovery = result.get("discovery") or {}
     structure = discovery.get("structure") or {}
+    stage_seconds = dict(result.get("stage_seconds") or {})
+    stage_seconds["data_build"] = round(data_seconds, 3)
+    stage_seconds["model_load"] = round(model_load_seconds, 3)
+    stage_seconds["run_total"] = round(run_seconds, 3)
     payload = {
         "split_counts": counts,
         "gpu_hours": gpu_h,
@@ -186,6 +249,9 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
         "held_out_eval_items": int(result.get("held_out_eval_items") or 0),
         "n_held_out_batches": int(result.get("n_held_out_batches") or 0),
         "cluster_quality": result.get("cluster_quality"),
+        "k_selection": result.get("k_selection"),
+        "stability": result.get("stability"),
+        "stage_seconds": stage_seconds,
         "structure_summary": result.get("structure_summary") or _structure_summary(structure),
         "discovery_structure": structure,
         "n_clusters": len(result.get("clusters") or []),
@@ -198,6 +264,12 @@ def _run(cfg: dict, out_dir: Path, *, probe: bool, progress) -> dict:
             full_unit_sample=int(run_cfg.get("unit_sample") or 0) or 480,
             probe_mask_steps=int(run_cfg.get("probe_mask_steps") or 8),
             full_mask_steps=int(run_cfg.get("mask_steps") or 16),
+            stage_seconds=stage_seconds,
+            probe_profile_top_units=int(run_cfg.get("probe_profile_top_units") or 12),
+            full_profile_top_units=int(run_cfg.get("profile_top_units") or 32),
+            probe_clusters=len(result.get("clusters") or []),
+            full_clusters=len(result.get("clusters") or []),
+            item_ratio=float(run_cfg.get("probe_full_item_ratio") or 1.0),
         )
         payload["ok"] = True
         payload["extrapolation"] = extrap

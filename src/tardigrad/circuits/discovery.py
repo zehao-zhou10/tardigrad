@@ -61,16 +61,26 @@ def _skill_ablation_drops(
     units: list[CircuitUnit],
     names: list[str],
     ledger: PassLedger,
+    *,
+    progress=None,
+    progress_every: int = 1,
 ) -> dict[str, dict]:
     """Mean ablation drop on the answer score, grouped by skill."""
     circuit_units = _units_by_name(units, names)
     by_skill: dict[str, list[float]] = {}
-    for item in items:
-        base = item_baseline_score(model, item, ledger)
+    heartbeat = max(1, int(progress_every))
+    for index, item in enumerate(items):
         drop = 0.0
         for unit in circuit_units:
             drop += unit_mean_ablation_effect(model, item, unit, units, ledger)
         by_skill.setdefault(str(item.skill), []).append(float(drop))
+        if progress is not None and index % heartbeat == 0:
+            progress(
+                "structure_validate_ablation",
+                item=index + 1,
+                n_items=len(items),
+                n_units=len(circuit_units),
+            )
     return {skill: bootstrap_ci(vals, seed=hash(skill) % 10_000) for skill, vals in by_skill.items()}
 
 
@@ -84,6 +94,8 @@ def _validate_component_set(
     *,
     neuron_group_size: int,
     seed: int,
+    progress=None,
+    progress_every: int = 1,
 ) -> dict:
     circuit_units = _units_by_name(units, names)
     random_units = _units_by_name(units, random_names)
@@ -94,7 +106,8 @@ def _validate_component_set(
     recovered_diff: list[float] = []
     gap_vals: list[float] = []
     degenerate = 0
-    for item in items:
+    heartbeat = max(1, int(progress_every))
+    for item_index, item in enumerate(items):
         base = item_baseline_score(model, item, ledger)
         for unit in circuit_units:
             circuit_ablate.append(unit_mean_ablation_effect(model, item, unit, units, ledger))
@@ -117,6 +130,13 @@ def _validate_component_set(
         if stats.get("degenerate_gap"):
             degenerate += 1
         recovered_diff.append(float(stats.get("all_clean_patch") or patched) - float(stats.get("all_corrupt") or full_bad))
+        if progress is not None and item_index % heartbeat == 0:
+            progress(
+                "structure_validate",
+                item=item_index + 1,
+                n_items=len(items),
+                n_units=len(circuit_units),
+            )
     c_mean, _ = mean_std(circuit_ablate)
     r_mean, _ = mean_std(random_ablate)
     p_mean, _ = mean_std(circuit_patch)
@@ -138,7 +158,15 @@ def _validate_component_set(
         "degenerate_gap_items": int(degenerate),
         "random_beats_circuit": bool(r_mean > c_mean + 1e-6),
         "score": float(p_mean),
-        "ablation_by_skill": _skill_ablation_drops(model, items, units, names, ledger),
+        "ablation_by_skill": _skill_ablation_drops(
+            model,
+            items,
+            units,
+            names,
+            ledger,
+            progress=progress,
+            progress_every=progress_every,
+        ),
     }
 
 
@@ -184,12 +212,23 @@ def validate_structure(
     component_rows: list[dict],
     neuron_group_size: int,
     seed: int,
+    progress=None,
+    progress_every: int = 1,
 ) -> dict:
     if structure.kind == "component_set":
         names = structure.components
         random_names = _random_control(component_rows, names, seed=seed + 3)
         return _validate_component_set(
-            model, items, units, names, random_names, ledger, neuron_group_size=neuron_group_size, seed=seed
+            model,
+            items,
+            units,
+            names,
+            random_names,
+            ledger,
+            neuron_group_size=neuron_group_size,
+            seed=seed,
+            progress=progress,
+            progress_every=progress_every,
         )
     if structure.kind == "edge_set":
         pool = [(str(a), str(b)) for a, b in structure.edges]
@@ -207,7 +246,16 @@ def validate_structure(
         comp = CircuitStructure("component_set", components=names)
         random_names = _random_control(component_rows, names, seed=seed + 4)
         out = _validate_component_set(
-            model, items, units, names, random_names, ledger, neuron_group_size=neuron_group_size, seed=seed
+            model,
+            items,
+            units,
+            names,
+            random_names,
+            ledger,
+            neuron_group_size=neuron_group_size,
+            seed=seed,
+            progress=progress,
+            progress_every=progress_every,
         )
         out["kind"] = "neuron_mask"
         return out
@@ -216,7 +264,16 @@ def validate_structure(
         names = [f"L{layer}.MLP" for layer in layers[: max(1, structure.budget)]]
         random_names = _random_control(component_rows, names, seed=seed + 4)
         out = _validate_component_set(
-            model, items, units, names, random_names, ledger, neuron_group_size=neuron_group_size, seed=seed
+            model,
+            items,
+            units,
+            names,
+            random_names,
+            ledger,
+            neuron_group_size=neuron_group_size,
+            seed=seed,
+            progress=progress,
+            progress_every=progress_every,
         )
         out["kind"] = "low_rank_subspace"
         out["subspace_layers"] = layers
