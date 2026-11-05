@@ -543,7 +543,8 @@ def run_recheck(
         clusters_state = seed_state.setdefault("clusters", {})
         for cluster_id in cluster_ids:
             cluster_key = str(cluster_id)
-            if cluster_key in clusters_state:
+            existing = clusters_state.get(cluster_key)
+            if existing and not existing.get("skipped"):
                 emit("recheck_skip_completed", seed=seed, cluster=cluster_id)
                 continue
             cluster = artifact["clusters"].get(cluster_key)
@@ -676,8 +677,8 @@ def main() -> None:
         out = run_recheck(cfg, args.out_dir, resume=args.resume, progress=progress.line)
         print(json.dumps(out, indent=2, default=str))
     except Exception as exc:
-        _write_json(
-            args.out_dir / "recheck.json",
+        failed = _load_recheck(args.out_dir / "recheck.json") or {}
+        failed.update(
             {
                 "ok": False,
                 "partial": True,
@@ -686,8 +687,9 @@ def main() -> None:
                 "error": f"{type(exc).__name__}: {exc}",
                 "traceback": traceback.format_exc(),
                 "config": cfg,
-            },
+            }
         )
+        _write_json(args.out_dir / "recheck.json", failed)
         progress.line("recheck_failed", error=f"{type(exc).__name__}: {exc}")
         raise
     finally:

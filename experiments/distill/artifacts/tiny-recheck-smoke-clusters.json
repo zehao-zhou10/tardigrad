@@ -1,0 +1,48 @@
+{
+  "source_probe": "cpu smoke fixture (tiny 2-layer Llama)",
+  "source_commit_note": "synthetic members for tests/test_label_free_cluster_recheck.py and the CPU recheck smoke",
+  "n_profiled_units": 8,
+  "chosen_k": 2,
+  "clusters": {
+    "0": {
+      "cluster_id": 0,
+      "post_hoc_dominant_label": "retrieval",
+      "full_size": 5,
+      "proved_size": 5,
+      "truncated": false,
+      "members": [
+        "L0.MLP.n0",
+        "L0.MLP.n1",
+        "L0.MLP.d0",
+        "L1.MLP.n2",
+        "L1.MLP.d1"
+      ],
+      "proved_units": [
+        "L0.MLP.n0",
+        "L0.MLP.n1",
+        "L0.MLP.d0",
+        "L1.MLP.n2",
+        "L1.MLP.d1"
+      ]
+    },
+    "1": {
+      "cluster_id": 1,
+      "post_hoc_dominant_label": "commitment",
+      "full_size": 4,
+      "proved_size": 4,
+      "truncated": false,
+      "members": [
+        "L0.H0.d0",
+        "L0.H1.d1",
+        "L1.MLP.n3",
+        "L1.H2.d0"
+      ],
+      "proved_units": [
+        "L0.H0.d0",
+        "L0.H1.d1",
+        "L1.MLP.n3",
+        "L1.H2.d0"
+      ]
+    }
+  }
+}
