@@ -164,10 +164,16 @@ def _matched_random_unit_sets(
     units: list[CircuitUnit],
     rng: random.Random,
     n_sets: int,
+    *,
+    exclude: list[str] | set[str] | tuple[str, ...] | None = None,
 ) -> list[list[str]]:
-    """Draw random unit sets matching the cluster's size and kind mix."""
+    """Draw random unit sets matching the cluster's size and kind mix.
+
+    ``exclude`` removes extra units from the pool (for example generic
+    infrastructure units flagged before clustering).
+    """
     by_name = {unit.name: unit for unit in units}
-    cluster_set = set(cluster_names)
+    cluster_set = set(cluster_names) | set(str(name) for name in (exclude or ()))
     kind_counts = Counter(by_name[name].kind for name in cluster_names if name in by_name)
     pool_by_kind: dict[str, list[str]] = {}
     for unit in units:
@@ -233,6 +239,7 @@ def structure_sufficiency(
     neuron_group_size: int,
     baseline_units: list[CircuitUnit] | None = None,
     unit_kinds: tuple[str, ...] | list[str] | None = ("head", "mlp"),
+    exclude_units: list[str] | set[str] | tuple[str, ...] | None = None,
     min_gap: float = 0.5,
     n_random_sets: int = 3,
     seed: int = 0,
@@ -299,7 +306,13 @@ def structure_sufficiency(
     name_set = set(names_all)
     cluster = [name for name in cluster_names if name in name_set]
     rng = random.Random(int(seed))
-    random_sets = _matched_random_unit_sets(cluster, baseline, rng, n_random_sets)
+    random_sets = _matched_random_unit_sets(
+        cluster,
+        baseline,
+        rng,
+        n_random_sets,
+        exclude=exclude_units,
+    )
     if caches is not None:
         available = getattr(caches[0], "corrupt_acts", {}) if caches else {}
         if not name_set <= set(available):

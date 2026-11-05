@@ -8,8 +8,10 @@ import pytest
 
 from tardigrad.circuits.label_free import (
     cluster_units,
+    flag_generic_units,
     kmeans_plus_plus_init,
     kmeans_vectors,
+    proof_unit_selection,
     resample_stability,
     select_k,
 )
@@ -17,8 +19,13 @@ from tardigrad.circuits.label_free_metrics import (
     adjusted_rand_index,
     assignments_from_clusters,
     cluster_pair_jaccard,
+    normalize_profiles,
     stability_report,
+    vector_distance,
 )
+from tardigrad.circuits.patching import _matched_random_unit_sets
+from tardigrad.circuits.units import CircuitUnit
+from tardigrad.primitives.catalog import PRIMITIVE_IDS
 
 
 def _blob_profiles(
@@ -79,6 +86,102 @@ def test_select_k_by_silhouette_picks_true_k():
     assert selection["chosen_k"] == 3
     assert set(selection["silhouette_by_k"]) == {"2", "3", "4", "5", "6"}
     assert max(selection["silhouette_by_k"].values()) == pytest.approx(selection["chosen_silhouette"])
+    for row in selection["table"]:
+        assert len(row["cluster_sizes"]) == row["n_clusters_nonempty"]
+        assert len(row["layer_spans"]) == row["n_clusters_nonempty"]
+
+
+def test_normalization_is_scale_invariant():
+    profile = {"step:retrieval": 1.0, "step:binding": 2.0, "step:commitment": 3.0}
+    scaled = {key: 10.0 * value for key, value in profile.items()}
+    keys = sorted(profile)
+    for mode in ("l2", "zscore"):
+        normalized = normalize_profiles({"a": profile, "b": scaled}, mode=mode)
+        vec_a = [normalized["a"][key] for key in keys]
+        vec_b = [normalized["b"][key] for key in keys]
+        assert vec_a == pytest.approx(vec_b)
+        assert vector_distance(vec_a, vec_b, distance="cosine") == pytest.approx(0.0, abs=1e-9)
+    zscore = normalize_profiles({"a": profile}, mode="zscore")["a"]
+    assert sum(zscore.values()) / len(zscore) == pytest.approx(0.0, abs=1e-12)
+    std = (sum(value**2 for value in zscore.values()) / len(zscore)) ** 0.5
+    assert std == pytest.approx(1.0, abs=1e-12)
+    raw = normalize_profiles({"a": profile}, mode="none")["a"]
+    assert raw == pytest.approx(profile)
+
+
+def test_clustering_groups_by_shape_not_magnitude():
+    profiles = {
+        "big": {"step:retrieval": 10.0, "step:binding": 1.0},
+        "small": {"step:retrieval": 1.0, "step:binding": 0.1},
+        "other": {"step:binding": 10.0, "step:retrieval": 1.0},
+    }
+    assignments = assignments_from_clusters(cluster_units(profiles, k=2, seed=0))
+    assert assignments["big"] == assignments["small"]
+    assert assignments["other"] != assignments["big"]
+
+
+def test_generic_flag_flags_broad_high_magnitude_unit():
+    broad = {f"step:{primitive}": 5.0 for primitive in PRIMITIVE_IDS}
+    specific = {
+        f"step:{primitive}": (8.0 if primitive == "retrieval" else 0.01)
+        for primitive in PRIMITIVE_IDS
+    }
+    filler = {f"step:{primitive}": 0.5 for primitive in PRIMITIVE_IDS}
+    profiles = {"L0.MLP": broad, "L1.H0": specific}
+    profiles.update({f"L1.H{index + 1}": dict(filler) for index in range(4)})
+    report = flag_generic_units(profiles)
+    assert "L0.MLP" in report["names"]
+    assert "L1.H0" not in report["names"]
+    assert not any(name.startswith("L1.H") for name in report["names"])
+    entry = next(item for item in report["generic"] if item["name"] == "L0.MLP")
+    assert entry["label_entropy"] >= 0.95
+    assert entry["generic_reasons"]
+
+
+def test_random_pool_excludes_generic_and_cluster_units():
+    units = [CircuitUnit("head", 0, head) for head in range(6)] + [CircuitUnit("mlp", 0)]
+    rng = random.Random(0)
+    sets = _matched_random_unit_sets(
+        ["L0.H0"],
+        units,
+        rng,
+        5,
+        exclude=["L0.H1", "L0.MLP"],
+    )
+    assert len(sets) == 5
+    for sample in sets:
+        assert len(sample) == 1
+        assert sample[0].startswith("L0.H")
+        assert sample[0] not in {"L0.H0", "L0.H1", "L0.MLP"}
+
+
+def test_proof_unit_selection_truncates_to_central_units():
+    profiles = {
+        "a": {"f0": 1.0},
+        "b": {"f0": 2.0},
+        "c": {"f0": 10.0},
+        "d": {"f0": -10.0},
+    }
+    selection = proof_unit_selection(
+        profiles,
+        ["a", "b", "c", "d"],
+        2,
+        normalization="none",
+        distance="euclidean",
+    )
+    assert selection["full_size"] == 4
+    assert selection["proved_size"] == 2
+    assert selection["truncated"] is True
+    assert set(selection["proved_units"]) == {"a", "b"}
+    whole = proof_unit_selection(
+        profiles,
+        ["a", "b"],
+        16,
+        normalization="none",
+        distance="euclidean",
+    )
+    assert whole["truncated"] is False
+    assert whole["proved_size"] == 2
 
 
 def _effects_from_profiles(

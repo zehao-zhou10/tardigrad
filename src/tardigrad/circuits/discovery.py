@@ -214,10 +214,13 @@ def validate_structure(
     seed: int,
     progress=None,
     progress_every: int = 1,
+    random_names: list[str] | None = None,
 ) -> dict:
     if structure.kind == "component_set":
         names = structure.components
-        random_names = _random_control(component_rows, names, seed=seed + 3)
+        control_names = list(random_names) if random_names is not None else _random_control(
+            component_rows, names, seed=seed + 3
+        )
         return _validate_component_set(
             model,
             items,
@@ -244,13 +247,15 @@ def validate_structure(
     if structure.kind == "neuron_mask":
         names = masked_unit_names(structure) or list(structure.mask.keys())
         comp = CircuitStructure("component_set", components=names)
-        random_names = _random_control(component_rows, names, seed=seed + 4)
+        control_names = list(random_names) if random_names is not None else _random_control(
+            component_rows, names, seed=seed + 4
+        )
         out = _validate_component_set(
             model,
             items,
             units,
             names,
-            random_names,
+            control_names,
             ledger,
             neuron_group_size=neuron_group_size,
             seed=seed,
@@ -262,13 +267,15 @@ def validate_structure(
     if structure.kind == "low_rank_subspace":
         layers = [int(layer) for layer in (structure.subspace.get("layers") or [])]
         names = [f"L{layer}.MLP" for layer in layers[: max(1, structure.budget)]]
-        random_names = _random_control(component_rows, names, seed=seed + 4)
+        control_names = list(random_names) if random_names is not None else _random_control(
+            component_rows, names, seed=seed + 4
+        )
         out = _validate_component_set(
             model,
             items,
             units,
             names,
-            random_names,
+            control_names,
             ledger,
             neuron_group_size=neuron_group_size,
             seed=seed,

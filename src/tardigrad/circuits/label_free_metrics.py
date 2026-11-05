@@ -6,12 +6,81 @@ import math
 import random
 
 
+NORMALIZATIONS = ("l2", "zscore", "none")
+DISTANCES = ("euclidean", "cosine")
+
+
 def _profile_vector(profile: dict[str, float], keys: list[str]) -> list[float]:
     return [float(profile.get(key, 0.0)) for key in keys]
 
 
 def _euclidean(a: list[float], b: list[float]) -> float:
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
+def l2_norm(values: list[float]) -> float:
+    return math.sqrt(sum(float(value) * float(value) for value in values))
+
+
+def l2_normalize(values: list[float]) -> list[float]:
+    norm = l2_norm(values)
+    if norm <= 1e-12:
+        return [0.0 for _ in values]
+    return [float(value) / norm for value in values]
+
+
+def normalize_profiles(
+    profiles: dict[str, dict[str, float]],
+    *,
+    mode: str = "l2",
+) -> dict[str, dict[str, float]]:
+    """Shape-normalize each unit profile independently.
+
+    ``l2`` divides by the profile L2 norm, ``zscore`` subtracts the per-unit
+    mean and divides by its std across steps, and ``none`` keeps raw values.
+    Missing keys stay missing; vector construction fills them with zeros.
+    """
+    mode = str(mode or "none")
+    if mode not in NORMALIZATIONS:
+        raise ValueError(f"unknown profile normalization: {mode!r}; expected one of {NORMALIZATIONS}")
+    normalized: dict[str, dict[str, float]] = {}
+    for name, profile in profiles.items():
+        values = [float(value) for value in profile.values()]
+        if mode == "none":
+            normalized[name] = {key: float(value) for key, value in profile.items()}
+            continue
+        if mode == "l2":
+            scale = l2_norm(values)
+            if scale <= 1e-12:
+                normalized[name] = {key: 0.0 for key in profile}
+            else:
+                normalized[name] = {key: float(value) / scale for key, value in profile.items()}
+            continue
+        count = len(values)
+        if count == 0:
+            normalized[name] = {}
+            continue
+        mean = sum(values) / count
+        std = math.sqrt(sum((value - mean) ** 2 for value in values) / count)
+        if std <= 1e-12:
+            normalized[name] = {key: 0.0 for key in profile}
+        else:
+            normalized[name] = {key: (float(value) - mean) / std for key, value in profile.items()}
+    return normalized
+
+
+def vector_distance(a: list[float], b: list[float], *, distance: str = "euclidean") -> float:
+    distance = str(distance or "euclidean")
+    if distance == "euclidean":
+        return _euclidean(a, b)
+    if distance == "cosine":
+        norm_a = l2_norm(a)
+        norm_b = l2_norm(b)
+        if norm_a <= 1e-12 or norm_b <= 1e-12:
+            return 1.0
+        dot = sum(float(x) * float(y) for x, y in zip(a, b))
+        return float(1.0 - dot / (norm_a * norm_b))
+    raise ValueError(f"unknown cluster distance: {distance!r}; expected one of {DISTANCES}")
 
 
 def assignments_from_clusters(clusters: list[list[str]]) -> dict[str, int]:
@@ -75,6 +144,8 @@ def cluster_best_match_jaccard(
 def mean_silhouette(
     profiles: dict[str, dict[str, float]],
     assignments: dict[str, int],
+    *,
+    distance: str = "euclidean",
 ) -> float:
     keys = sorted({key for prof in profiles.values() for key in prof})
     names = [name for name in profiles if name in assignments]
@@ -87,7 +158,7 @@ def mean_silhouette(
         same = [other for other in names if assignments[other] == cid and other != name]
         if not same:
             continue
-        a = sum(_euclidean(vectors[name], vectors[other]) for other in same) / len(same)
+        a = sum(vector_distance(vectors[name], vectors[other], distance=distance) for other in same) / len(same)
         b_dist = float("inf")
         for other_cid in set(assignments.values()):
             if other_cid == cid:
@@ -95,7 +166,10 @@ def mean_silhouette(
             others = [other for other in names if assignments[other] == other_cid]
             if not others:
                 continue
-            mean_d = sum(_euclidean(vectors[name], vectors[other]) for other in others) / len(others)
+            mean_d = (
+                sum(vector_distance(vectors[name], vectors[other], distance=distance) for other in others)
+                / len(others)
+            )
             b_dist = min(b_dist, mean_d)
         if not math.isfinite(b_dist):
             continue
@@ -142,6 +216,8 @@ def stability_report(
     k: int,
     seeds: tuple[int, ...],
     cluster_fn,
+    normalization: str = "none",
+    distance: str = "euclidean",
 ) -> dict:
     """cluster_fn(profiles, k, seed) -> list[list[str]]."""
     if not profiles:
@@ -151,12 +227,15 @@ def stability_report(
     n_chosen = len(active[0]) if active else 0
     assigns = [assignments_from_clusters(r) for r in active]
     primary = assigns[0]
-    silhouette = mean_silhouette(profiles, primary)
+    scored = normalize_profiles(profiles, mode=normalization)
+    silhouette = mean_silhouette(scored, primary, distance=distance)
     separation = cluster_separation_ratio(profiles, primary)
     out: dict = {
         "n_clusters_requested": k,
         "n_clusters_nonempty": n_chosen,
         "method": "kmeans_profile_ablation",
+        "profile_normalization": normalization,
+        "cluster_distance": distance,
         "silhouette_mean": silhouette,
         "separation_ratio": separation,
         "seeds": list(seeds),

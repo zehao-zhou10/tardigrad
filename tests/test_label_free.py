@@ -121,7 +121,12 @@ def test_structure_sufficiency_skips_small_gaps():
 
 def test_probe_payload_new_keys_json_serializable():
     from experiments.distill.label_free_structure_search import extrapolate_gpu_hours
-    from tardigrad.circuits.label_free import resample_stability, select_k
+    from tardigrad.circuits.label_free import (
+        flag_generic_units,
+        resample_stability,
+        select_k,
+        unit_magnitude,
+    )
 
     profiles = {
         f"u{blob}_{member}": {
@@ -140,10 +145,14 @@ def test_probe_payload_new_keys_json_serializable():
     }
     selection = select_k(profiles, k_range=[2, 5], seed=0)
     stability = resample_stability(effects, k=3, seed=0, n_resamples=3, n_init=3)
+    generic = flag_generic_units(profiles)
     payload = {
         "cluster_quality": {"k_selection": selection, "resample_stability": stability},
         "k_selection": selection,
         "stability": stability,
+        "unit_magnitudes": {name: unit_magnitude(prof) for name, prof in profiles.items()},
+        "generic_units": generic["generic"],
+        "generic_summary": {"names": generic["names"], "thresholds": generic["thresholds"]},
         "stage_seconds": {"discovery": 1.5, "profiling": 2.5, "clustering": 0.5, "cluster_proof": 3.0},
         "clusters": [],
     }
@@ -163,6 +172,8 @@ def test_probe_payload_new_keys_json_serializable():
     assert decoded["k_selection"]["chosen_k"] == 3
     assert decoded["extrapolation"]["method"] == "measured_stage_scaling"
     assert decoded["extrapolation"]["profiling_gpu_h"] > 0.0
+    assert set(decoded["unit_magnitudes"]) == set(profiles)
+    assert decoded["generic_summary"]["names"] == generic["names"]
 
 
 def test_label_free_splits():

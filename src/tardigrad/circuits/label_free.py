@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 import time
 from typing import Any
@@ -14,13 +15,23 @@ from tardigrad.circuits.label_free_metrics import (
     assignments_from_clusters,
     cluster_best_match_jaccard,
     cluster_pair_jaccard,
+    l2_norm,
+    l2_normalize,
     mean_silhouette,
+    normalize_profiles,
     stability_report,
+    vector_distance,
 )
 from tardigrad.circuits.metrics import bootstrap_ci
 from tardigrad.circuits.patch_cache import warm_item_patch_caches, unit_mean_ablation_cached
-from tardigrad.circuits.patching import baseline_units_for_model, default_units, structure_sufficiency
+from tardigrad.circuits.patching import (
+    _matched_random_unit_sets,
+    baseline_units_for_model,
+    default_units,
+    structure_sufficiency,
+)
 from tardigrad.circuits.structures import CircuitStructure
+from tardigrad.circuits.units import parse_unit_name
 from tardigrad.edit.accounting import PassLedger
 from tardigrad.edit.data import SkillExample
 from tardigrad.edit.localize import TokenBatch
@@ -141,6 +152,198 @@ def _profile_vector(profile: dict[str, float], keys: list[str]) -> list[float]:
     return [float(profile.get(key, 0.0)) for key in keys]
 
 
+def _percentile(values: list[float], quantile: float) -> float:
+    ordered = sorted(float(value) for value in values)
+    if not ordered:
+        return 0.0
+    if len(ordered) == 1:
+        return ordered[0]
+    quantile = min(1.0, max(0.0, float(quantile)))
+    position = quantile * (len(ordered) - 1)
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = position - lower
+    return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
+
+
+def unit_magnitude(profile: dict[str, float]) -> dict[str, float]:
+    """Raw (un-normalized) magnitude of a unit's ablation profile."""
+    values = [float(value) for value in profile.values()]
+    return {
+        "l2_norm": float(l2_norm(values)) if values else 0.0,
+        "mean_abs_effect": float(sum(abs(value) for value in values) / len(values)) if values else 0.0,
+    }
+
+
+def unit_label_metrics(profile: dict[str, float]) -> dict[str, Any]:
+    """On-label vs off-label damage stats from the step buckets of a profile."""
+    damage: dict[str, float] = {primitive: 0.0 for primitive in PRIMITIVE_IDS}
+    total = 0.0
+    for key, value in profile.items():
+        if not str(key).startswith("step:"):
+            continue
+        primitive = str(key).split(":", 1)[-1]
+        if primitive not in damage:
+            continue
+        mass = abs(float(value))
+        damage[primitive] += mass
+        total += mass
+    if total <= 1e-12:
+        return {
+            "dominant_label": None,
+            "max_label_share": 0.0,
+            "label_entropy": 0.0,
+            "broadness": 0.0,
+            "label_damage": damage,
+        }
+    dominant = max(damage, key=lambda primitive: (damage[primitive], primitive))
+    max_label_share = damage[dominant] / total
+    entropy = -sum(
+        (mass / total) * math.log(mass / total) for mass in damage.values() if mass > 0.0
+    )
+    max_entropy = math.log(len(PRIMITIVE_IDS)) if len(PRIMITIVE_IDS) > 1 else 1.0
+    label_entropy = entropy / max_entropy if max_entropy > 1e-12 else 0.0
+    off_label = [mass for primitive, mass in damage.items() if primitive != dominant]
+    mean_off = sum(off_label) / len(off_label) if off_label else 0.0
+    broadness = mean_off / damage[dominant] if damage[dominant] > 1e-12 else 0.0
+    return {
+        "dominant_label": dominant,
+        "max_label_share": float(max_label_share),
+        "label_entropy": float(min(1.0, max(0.0, label_entropy))),
+        "broadness": float(broadness),
+        "label_damage": damage,
+    }
+
+
+def flag_generic_units(
+    profiles: dict[str, dict[str, float]],
+    *,
+    entropy_threshold: float = 0.95,
+    magnitude_quantile: float = 0.90,
+    broadness_threshold: float = 0.6,
+    broadness_magnitude_quantile: float = 0.75,
+) -> dict[str, Any]:
+    """Flag generic infrastructure units (broad damage at large magnitude)."""
+    entries: list[dict[str, Any]] = []
+    magnitudes: list[float] = []
+    for name in sorted(profiles):
+        profile = profiles[name]
+        magnitude = unit_magnitude(profile)
+        metrics = unit_label_metrics(profile)
+        unit = parse_unit_name(name)
+        entries.append(
+            {
+                "name": name,
+                "kind": unit.kind if unit is not None else None,
+                "l2_norm": float(magnitude["l2_norm"]),
+                "mean_abs_effect": float(magnitude["mean_abs_effect"]),
+                "dominant_label": metrics["dominant_label"],
+                "max_label_share": float(metrics["max_label_share"]),
+                "label_entropy": float(metrics["label_entropy"]),
+                "broadness": float(metrics["broadness"]),
+                "label_damage": {key: float(value) for key, value in metrics["label_damage"].items()},
+            }
+        )
+        magnitudes.append(float(magnitude["l2_norm"]))
+    entropy_cut = _percentile(magnitudes, magnitude_quantile)
+    broadness_cut = _percentile(magnitudes, broadness_magnitude_quantile)
+    generic: list[dict[str, Any]] = []
+    for entry in entries:
+        reasons: list[str] = []
+        if entry["label_entropy"] >= float(entropy_threshold) and entry["l2_norm"] >= entropy_cut:
+            reasons.append("entropy")
+        if entry["broadness"] >= float(broadness_threshold) and entry["l2_norm"] >= broadness_cut:
+            reasons.append("broadness")
+        entry["generic"] = bool(reasons)
+        entry["generic_reasons"] = reasons
+        if reasons:
+            generic.append(entry)
+    return {
+        "units": entries,
+        "generic": generic,
+        "names": [str(entry["name"]) for entry in generic],
+        "thresholds": {
+            "entropy_threshold": float(entropy_threshold),
+            "magnitude_quantile": float(magnitude_quantile),
+            "broadness_threshold": float(broadness_threshold),
+            "broadness_magnitude_quantile": float(broadness_magnitude_quantile),
+        },
+        "magnitude_percentiles": {
+            "entropy_quantile": float(entropy_cut),
+            "broadness_quantile": float(broadness_cut),
+        },
+    }
+
+
+def _layer_span(names: list[str]) -> list[int] | None:
+    layers: list[int] = []
+    for name in names:
+        unit = parse_unit_name(str(name))
+        if unit is not None:
+            layers.append(int(unit.layer))
+            continue
+        text = str(name)
+        if text.startswith("L"):
+            try:
+                layers.append(int(text[1:].split(".")[0]))
+            except (ValueError, IndexError):
+                continue
+    return [min(layers), max(layers)] if layers else None
+
+
+def select_central_units(
+    profiles: dict[str, dict[str, float]],
+    members: list[str],
+    limit: int,
+    *,
+    normalization: str = "l2",
+    distance: str = "cosine",
+) -> list[str]:
+    """Return the ``limit`` cluster members closest to the cluster centroid."""
+    limit = max(1, int(limit))
+    present = [member for member in members if member in profiles]
+    if not present:
+        return []
+    normalized = normalize_profiles({member: profiles[member] for member in present}, mode=normalization)
+    keys = sorted({key for member in present for key in normalized[member]})
+    if not keys:
+        return sorted(present)[:limit]
+    vectors = {member: _profile_vector(normalized[member], keys) for member in present}
+    centroid = [sum(vectors[member][i] for member in present) / len(present) for i in range(len(keys))]
+    if distance == "cosine":
+        centroid = l2_normalize(centroid)
+    ranked = sorted(
+        present,
+        key=lambda member: (vector_distance(vectors[member], centroid, distance=distance), member),
+    )
+    return ranked[:limit]
+
+
+def proof_unit_selection(
+    profiles: dict[str, dict[str, float]],
+    members: list[str],
+    max_units: int,
+    *,
+    normalization: str = "l2",
+    distance: str = "cosine",
+) -> dict[str, Any]:
+    """Prove the whole cluster when small, else its most central units."""
+    max_units = max(1, int(max_units))
+    proved = select_central_units(
+        profiles,
+        members,
+        max_units,
+        normalization=normalization,
+        distance=distance,
+    )
+    return {
+        "proved_units": proved,
+        "full_size": len(members),
+        "proved_size": len(proved),
+        "truncated": bool(len(proved) < len(members)),
+    }
+
+
 def _sq_distance(a: list[float], b: list[float]) -> float:
     total = 0.0
     for x, y in zip(a, b):
@@ -149,15 +352,38 @@ def _sq_distance(a: list[float], b: list[float]) -> float:
     return total
 
 
-def kmeans_plus_plus_init(vectors: list[list[float]], k: int, seed: int) -> list[list[float]]:
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    norm_a = l2_norm(a)
+    norm_b = l2_norm(b)
+    if norm_a <= 1e-12 or norm_b <= 1e-12:
+        return 0.0
+    return sum(float(x) * float(y) for x, y in zip(a, b)) / (norm_a * norm_b)
+
+
+def _point_distance(a: list[float], b: list[float], *, distance: str) -> float:
+    if distance == "cosine":
+        return float(1.0 - _cosine_similarity(a, b))
+    return _sq_distance(a, b)
+
+
+def kmeans_plus_plus_init(
+    vectors: list[list[float]],
+    k: int,
+    seed: int,
+    *,
+    distance: str = "euclidean",
+) -> list[list[float]]:
     """Seed-dependent k-means++ initialisation (no dependency beyond stdlib)."""
+    distance = str(distance or "euclidean")
+    if distance not in ("euclidean", "cosine"):
+        raise ValueError(f"unknown cluster distance: {distance!r}")
     rng = random.Random(int(seed))
     n = len(vectors)
     if n == 0 or int(k) <= 0:
         return []
     first = rng.randrange(n)
-    centroids = [list(vectors[first])]
-    distances = [_sq_distance(vec, centroids[0]) for vec in vectors]
+    centroids = [l2_normalize(vectors[first]) if distance == "cosine" else list(vectors[first])]
+    distances = [_point_distance(vec, centroids[0], distance=distance) for vec in vectors]
     for _ in range(1, min(int(k), n)):
         total = sum(distances)
         if total <= 1e-12:
@@ -166,35 +392,38 @@ def kmeans_plus_plus_init(vectors: list[list[float]], k: int, seed: int) -> list
             target = rng.random() * total
             accumulated = 0.0
             index = n - 1
-            for i, distance in enumerate(distances):
-                accumulated += distance
+            for i, dist in enumerate(distances):
+                accumulated += dist
                 if accumulated >= target:
                     index = i
                     break
-        centroids.append(list(vectors[index]))
+        centroids.append(l2_normalize(vectors[index]) if distance == "cosine" else list(vectors[index]))
         distances = [
-            min(distance, _sq_distance(vec, centroids[-1]))
-            for distance, vec in zip(distances, vectors)
+            min(dist, _point_distance(vec, centroids[-1], distance=distance))
+            for dist, vec in zip(distances, vectors)
         ]
     while len(centroids) < int(k):
-        centroids.append(list(vectors[rng.randrange(n)]))
+        index = rng.randrange(n)
+        centroids.append(l2_normalize(vectors[index]) if distance == "cosine" else list(vectors[index]))
     return centroids
 
 
 def _assign_vectors(
     vectors: list[list[float]],
     centroids: list[list[float]],
+    *,
+    distance: str = "euclidean",
 ) -> tuple[list[int], float]:
     assignment: list[int] = []
     inertia = 0.0
     for vec in vectors:
         best = 0
-        best_distance = _sq_distance(vec, centroids[0])
+        best_distance = _point_distance(vec, centroids[0], distance=distance)
         for cid in range(1, len(centroids)):
-            distance = _sq_distance(vec, centroids[cid])
-            if distance < best_distance:
+            dist = _point_distance(vec, centroids[cid], distance=distance)
+            if dist < best_distance:
                 best = cid
-                best_distance = distance
+                best_distance = dist
         assignment.append(best)
         inertia += best_distance
     return assignment, float(inertia)
@@ -206,6 +435,8 @@ def _update_centroids(
     centroids: list[list[float]],
     k: int,
     rng: random.Random,
+    *,
+    distance: str = "euclidean",
 ) -> list[list[float]]:
     dim = len(vectors[0]) if vectors else 0
     sums = [[0.0] * dim for _ in range(k)]
@@ -220,11 +451,14 @@ def _update_centroids(
         if counts[cid] == 0:
             farthest = max(
                 range(len(vectors)),
-                key=lambda i: _sq_distance(vectors[i], centroids[assignment[i]]),
+                key=lambda i: _point_distance(vectors[i], centroids[assignment[i]], distance=distance),
             )
-            updated.append(list(vectors[farthest]))
+            updated.append(
+                l2_normalize(vectors[farthest]) if distance == "cosine" else list(vectors[farthest])
+            )
             continue
-        updated.append([value / counts[cid] for value in sums[cid]])
+        centroid = [value / counts[cid] for value in sums[cid]]
+        updated.append(l2_normalize(centroid) if distance == "cosine" else centroid)
     return updated
 
 
@@ -233,19 +467,20 @@ def _kmeans_once(
     k: int,
     init_seed: int,
     *,
+    distance: str = "euclidean",
     max_iter: int = 50,
 ) -> tuple[list[int], float, list[list[float]]]:
-    centroids = kmeans_plus_plus_init(vectors, k, init_seed)
+    centroids = kmeans_plus_plus_init(vectors, k, init_seed, distance=distance)
     rng = random.Random(int(init_seed))
     assignment: list[int] = []
     inertia = 0.0
     previous: list[int] | None = None
     for _ in range(max(1, int(max_iter))):
-        assignment, inertia = _assign_vectors(vectors, centroids)
+        assignment, inertia = _assign_vectors(vectors, centroids, distance=distance)
         if previous is not None and assignment == previous:
             break
         previous = assignment
-        centroids = _update_centroids(vectors, assignment, centroids, k, rng)
+        centroids = _update_centroids(vectors, assignment, centroids, k, rng, distance=distance)
     return assignment, float(inertia), centroids
 
 
@@ -256,11 +491,22 @@ def kmeans_vectors(
     seed: int = 0,
     n_init: int = 8,
     max_iter: int = 50,
+    distance: str = "euclidean",
 ) -> dict[str, Any]:
-    """Seeded k-means++ with ``n_init`` restarts, keeping the lowest inertia."""
+    """Seeded k-means++ with ``n_init`` restarts, keeping the lowest inertia.
+
+    With ``distance="cosine"`` this is spherical k-means: vectors and centroids
+    are L2-normalised, assignment uses cosine distance and inertia is the summed
+    cosine distance.
+    """
+    distance = str(distance or "euclidean")
+    if distance not in ("euclidean", "cosine"):
+        raise ValueError(f"unknown cluster distance: {distance!r}")
     n = len(vectors)
     if n == 0:
         return {"assignment": [], "inertia": 0.0, "inertias": [], "n_init": 0, "k": 0}
+    if distance == "cosine":
+        vectors = [l2_normalize(vec) for vec in vectors]
     k_eff = max(1, min(int(k), n))
     restarts = max(1, int(n_init))
     best_assignment: list[int] = [min(i, k_eff - 1) for i in range(n)]
@@ -268,7 +514,13 @@ def kmeans_vectors(
     inertias: list[float] = []
     for run in range(restarts):
         init_seed = int(seed) * 100_003 + run * 7_919
-        assignment, inertia, _centroids = _kmeans_once(vectors, k_eff, init_seed, max_iter=max_iter)
+        assignment, inertia, _centroids = _kmeans_once(
+            vectors,
+            k_eff,
+            init_seed,
+            distance=distance,
+            max_iter=max_iter,
+        )
         inertias.append(float(inertia))
         if inertia < best_inertia - 1e-12:
             best_inertia = float(inertia)
@@ -279,6 +531,7 @@ def kmeans_vectors(
         "inertias": inertias,
         "n_init": restarts,
         "k": k_eff,
+        "distance": distance,
     }
 
 
@@ -288,8 +541,10 @@ def cluster_units(
     k: int,
     seed: int,
     n_init: int = 8,
+    normalization: str = "l2",
+    distance: str = "cosine",
 ) -> list[list[str]]:
-    """Seeded k-means++ clustering of unit ablation profiles.
+    """Seeded k-means++ clustering of shape-normalized unit ablation profiles.
 
     Output order is canonical (largest cluster first, then by first member) so
     downstream per-cluster reports are stable across runs with the same seed.
@@ -297,12 +552,13 @@ def cluster_units(
     k = int(k)
     if not profiles or k <= 0:
         return []
-    keys = sorted({key for prof in profiles.values() for key in prof})
+    normalized = normalize_profiles(profiles, mode=normalization)
+    keys = sorted({key for prof in normalized.values() for key in prof})
     names = list(profiles.keys())
     if len(names) <= k:
         return [[name] for name in names]
-    vectors = [_profile_vector(profiles[name], keys) for name in names]
-    fit = kmeans_vectors(vectors, k, seed=seed, n_init=n_init)
+    vectors = [_profile_vector(normalized[name], keys) for name in names]
+    fit = kmeans_vectors(vectors, k, seed=seed, n_init=n_init, distance=distance)
     groups: dict[int, list[str]] = {}
     for name, cid in zip(names, fit["assignment"]):
         groups.setdefault(int(cid), []).append(name)
@@ -320,6 +576,8 @@ def select_k(
     k_range: list[int] | tuple[int, ...] | None,
     seed: int,
     n_init: int = 8,
+    normalization: str = "l2",
+    distance: str = "cosine",
     progress=None,
 ) -> dict[str, Any]:
     """Pick k by mean silhouette over ``k_range`` (None falls back to n_clusters)."""
@@ -327,6 +585,8 @@ def select_k(
     out: dict[str, Any] = {
         "method": "silhouette_profile_ablation",
         "n_units": int(n_units),
+        "profile_normalization": normalization,
+        "cluster_distance": distance,
         "k_range": None,
         "silhouette_by_k": {},
         "table": [],
@@ -350,15 +610,24 @@ def select_k(
         out["silhouette_by_k"] = {str(int(chosen)): 0.0}
         return out
     best: dict[str, Any] | None = None
+    scored_profiles = normalize_profiles(profiles, mode=normalization)
     for k in range(low, high + 1):
-        clusters = cluster_units(profiles, k=k, seed=seed + 7 * k, n_init=n_init)
+        clusters = cluster_units(
+            profiles,
+            k=k,
+            seed=seed + 7 * k,
+            n_init=n_init,
+            normalization=normalization,
+            distance=distance,
+        )
         assignments = assignments_from_clusters(clusters)
-        silhouette = float(mean_silhouette(profiles, assignments))
+        silhouette = float(mean_silhouette(scored_profiles, assignments, distance=distance))
         entry = {
             "k": int(k),
             "silhouette": silhouette,
             "n_clusters_nonempty": len(clusters),
-            "cluster_sizes": sorted((len(members) for members in clusters), reverse=True),
+            "cluster_sizes": [len(members) for members in clusters],
+            "layer_spans": [_layer_span(members) for members in clusters],
         }
         out["table"].append(entry)
         out["silhouette_by_k"][str(k)] = silhouette
@@ -381,6 +650,8 @@ def resample_stability(
     seed: int,
     n_resamples: int = 5,
     n_init: int = 8,
+    normalization: str = "l2",
+    distance: str = "cosine",
     progress=None,
     progress_every: int = 1,
 ) -> dict[str, Any]:
@@ -391,7 +662,14 @@ def resample_stability(
     if n_items < 2:
         return {"available": False, "n_resamples": 0, "n_items": int(n_items), "reason": "too_few_items"}
     reference_profiles = build_profiles(effects_by_unit)
-    reference_clusters = cluster_units(reference_profiles, k=k, seed=seed, n_init=n_init)
+    reference_clusters = cluster_units(
+        reference_profiles,
+        k=k,
+        seed=seed,
+        n_init=n_init,
+        normalization=normalization,
+        distance=distance,
+    )
     reference = assignments_from_clusters(reference_clusters)
     resamples = max(3, int(n_resamples))
     rng = random.Random(int(seed) + 5_000)
@@ -401,7 +679,14 @@ def resample_stability(
     for index in range(resamples):
         sampled = [rng.randrange(n_items) for _ in range(n_items)]
         resampled_profiles = build_profiles(effects_by_unit, item_indices=sampled)
-        clusters = cluster_units(resampled_profiles, k=k, seed=seed + 101 * (index + 1), n_init=n_init)
+        clusters = cluster_units(
+            resampled_profiles,
+            k=k,
+            seed=seed + 101 * (index + 1),
+            n_init=n_init,
+            normalization=normalization,
+            distance=distance,
+        )
         assignments = assignments_from_clusters(clusters)
         ari = float(adjusted_rand_index(reference, assignments))
         jaccard = float(cluster_pair_jaccard(reference, assignments))
@@ -435,6 +720,8 @@ def resample_stability(
     return {
         "available": True,
         "method": "bootstrap_items_kmeans",
+        "profile_normalization": normalization,
+        "cluster_distance": distance,
         "n_resamples": int(resamples),
         "n_items": int(n_items),
         "k": int(k),
@@ -566,6 +853,7 @@ def cluster_held_out_proof(
     sufficiency_random_sets: int = 3,
     caches: list | None = None,
     baseline_units: list | None = None,
+    exclude_units: list[str] | None = None,
     progress=None,
     progress_every: int = 1,
 ) -> dict[str, Any]:
@@ -671,6 +959,7 @@ def cluster_held_out_proof(
         ledger,
         neuron_group_size=0,
         baseline_units=baseline,
+        exclude_units=exclude_units,
         min_gap=float(sufficiency_min_gap),
         n_random_sets=int(sufficiency_random_sets),
         seed=seed + 6,
@@ -687,6 +976,7 @@ def cluster_held_out_proof(
         ledger,
         neuron_group_size=0,
         baseline_units=baseline,
+        exclude_units=exclude_units,
         min_gap=float(sufficiency_min_gap),
         n_random_sets=int(sufficiency_random_sets),
         seed=seed + 16,
@@ -831,48 +1121,98 @@ def discover_and_cluster(
     clustering_started = time.perf_counter()
     seed = int(cfg.get("seed") or 0)
     n_init = max(1, int(cfg.get("cluster_n_init") or 8))
+    normalization = str(cfg.get("profile_normalization") or "l2")
+    cluster_distance = str(cfg.get("cluster_distance") or "cosine")
+    unit_magnitudes: dict[str, dict[str, Any]] = {}
+    for name, profile in profiles.items():
+        unit = parse_unit_name(name)
+        unit_magnitudes[name] = {
+            "kind": unit.kind if unit is not None else None,
+            **unit_magnitude(profile),
+        }
+    generic_report = flag_generic_units(
+        profiles,
+        entropy_threshold=float(cfg.get("generic_entropy_threshold", 0.95)),
+        magnitude_quantile=float(cfg.get("generic_magnitude_quantile", 0.90)),
+        broadness_threshold=float(cfg.get("generic_broadness_threshold", 0.6)),
+        broadness_magnitude_quantile=float(cfg.get("generic_broadness_magnitude_quantile", 0.75)),
+    )
+    generic_names = list(generic_report["names"])
+    generic_set = set(generic_names)
+    cluster_profiles = {
+        name: profile for name, profile in profiles.items() if name not in generic_set
+    }
+    cluster_effects = {
+        name: effects_by_unit[name] for name in cluster_profiles if name in effects_by_unit
+    }
     k_range = cfg.get("k_range", [3, 12])
     k_selection = select_k(
-        profiles,
+        cluster_profiles,
         k_range=k_range,
         seed=seed,
         n_init=n_init,
+        normalization=normalization,
+        distance=cluster_distance,
         progress=progress_fn,
     )
     if int(k_selection.get("chosen_k") or 0) > 0:
         k = int(k_selection["chosen_k"])
     else:
-        k = max(1, min(int(cfg.get("n_clusters") or 5), max(1, len(profiles))))
+        k = max(1, min(int(cfg.get("n_clusters") or 5), max(1, len(cluster_profiles))))
         k_selection["chosen_k"] = int(k)
         k_selection["method"] = "fallback_n_clusters"
     stability_seeds = tuple(cfg.get("cluster_stability_seeds") or (seed, seed + 17))
     cluster_quality = stability_report(
-        profiles,
+        cluster_profiles,
         k=k,
         seeds=(int(stability_seeds[0]), int(stability_seeds[1])),
-        cluster_fn=lambda prof, k, seed: cluster_units(prof, k=k, seed=seed, n_init=n_init),
+        cluster_fn=lambda prof, k, seed: cluster_units(
+            prof,
+            k=k,
+            seed=seed,
+            n_init=n_init,
+            normalization=normalization,
+            distance=cluster_distance,
+        ),
+        normalization=normalization,
+        distance=cluster_distance,
     )
     resample = resample_stability(
-        effects_by_unit,
+        cluster_effects,
         k=k,
         seed=seed,
         n_resamples=int(cfg.get("stability_resamples") or 5),
         n_init=n_init,
+        normalization=normalization,
+        distance=cluster_distance,
         progress=progress_fn,
         progress_every=progress_every,
     )
     cluster_quality["k_selection"] = k_selection
     cluster_quality["chosen_k"] = int(k)
-    cluster_quality["n_units"] = len(profiles)
+    cluster_quality["profile_normalization"] = normalization
+    cluster_quality["cluster_distance"] = cluster_distance
+    cluster_quality["n_profiled_units"] = len(profiles)
+    cluster_quality["n_generic_units"] = len(generic_names)
+    cluster_quality["generic_names"] = generic_names
+    cluster_quality["n_units"] = len(cluster_profiles)
     cluster_quality["n_baseline_units"] = len(baseline_units)
     cluster_quality["n_items"] = max((len(v) for v in effects_by_unit.values()), default=0)
     cluster_quality["resample_stability"] = resample
-    clusters_raw = cluster_units(profiles, k=k, seed=seed, n_init=n_init)
+    clusters_raw = cluster_units(
+        cluster_profiles,
+        k=k,
+        seed=seed,
+        n_init=n_init,
+        normalization=normalization,
+        distance=cluster_distance,
+    )
     cluster_quality["cluster_sizes"] = [len(members) for members in clusters_raw]
+    cluster_quality["cluster_layer_spans"] = [_layer_span(members) for members in clusters_raw]
     clustering_seconds = time.perf_counter() - clustering_started
 
     proof_started = time.perf_counter()
-    budget = int(cfg.get("circuit_size") or 8)
+    proof_limit = int(cfg.get("cluster_proof_max_units") or 16)
     held_pairs = [
         (ex, batch)
         for ex, batch in align_example_batch_pairs(examples, batches)
@@ -892,27 +1232,61 @@ def discover_and_cluster(
         if held_items
         else None
     )
+    validation_pool = [unit for unit in units if unit.name not in generic_set]
     discovery_structure = (report.get("structure") or {}) if isinstance(report, dict) else {}
     cluster_reports: list[dict] = []
     for idx, members in enumerate(clusters_raw):
-        chosen = members[:budget]
-        if not chosen:
+        proof = proof_unit_selection(
+            profiles,
+            members,
+            proof_limit,
+            normalization=normalization,
+            distance=cluster_distance,
+        )
+        proved = proof["proved_units"]
+        if not proved:
             continue
         if progress_fn is not None:
-            progress_fn("label_free_cluster", cluster=idx + 1, n_clusters=len(clusters_raw), size=len(chosen))
+            progress_fn(
+                "label_free_cluster",
+                cluster=idx + 1,
+                n_clusters=len(clusters_raw),
+                size=proof["proved_size"],
+                full_size=proof["full_size"],
+                truncated=proof["truncated"],
+            )
         rng = random.Random(seed + idx + 50)
-        pool = [str(r["name"]) for r in component_rows if str(r["name"]) not in set(chosen)]
-        rng.shuffle(pool)
-        random_names = pool[: len(chosen)] or chosen
-        structure = CircuitStructure("component_set", components=chosen)
-        layers = []
-        for name in chosen:
-            if str(name).startswith("L"):
-                layers.append(int(str(name)[1:].split(".")[0]))
-        overlap = label_overlap_scores(chosen, profiles)
+        matched = _matched_random_unit_sets(
+            proved,
+            validation_pool,
+            rng,
+            1,
+            exclude=generic_names,
+        )
+        random_names = matched[0] if matched else []
+        if not random_names:
+            random_names = list(proved)
+        structure = CircuitStructure("component_set", components=proved)
+        overlap = label_overlap_scores(proved, profiles)
         dominant = max(overlap, key=lambda pid: overlap[pid]) if overlap else None
         if dominant is not None and float(overlap[dominant]) <= 0.0:
             dominant = None
+        member_magnitudes = [unit_magnitudes[name] for name in members if name in unit_magnitudes]
+        if member_magnitudes:
+            magnitude_summary = {
+                "mean_l2_norm": sum(row["l2_norm"] for row in member_magnitudes) / len(member_magnitudes),
+                "min_l2_norm": min(row["l2_norm"] for row in member_magnitudes),
+                "max_l2_norm": max(row["l2_norm"] for row in member_magnitudes),
+                "mean_abs_effect": sum(row["mean_abs_effect"] for row in member_magnitudes)
+                / len(member_magnitudes),
+            }
+        else:
+            magnitude_summary = {
+                "mean_l2_norm": 0.0,
+                "min_l2_norm": 0.0,
+                "max_l2_norm": 0.0,
+                "mean_abs_effect": 0.0,
+            }
         validation = validate_structure(
             model,
             train_items,
@@ -924,13 +1298,14 @@ def discover_and_cluster(
             seed=seed + idx,
             progress=progress_fn,
             progress_every=progress_every,
+            random_names=random_names,
         )
         held_proof = (
             cluster_held_out_proof(
                 model,
                 held_pairs,
                 units,
-                chosen,
+                proved,
                 random_names,
                 ledger,
                 tokenizer=tokenizer,
@@ -941,6 +1316,7 @@ def discover_and_cluster(
                 sufficiency_random_sets=int(cfg.get("sufficiency_random_sets") or 3),
                 caches=held_caches,
                 baseline_units=baseline_units,
+                exclude_units=generic_names,
                 progress=progress_fn,
                 progress_every=progress_every,
             )
@@ -952,7 +1328,7 @@ def discover_and_cluster(
                 model,
                 held_items,
                 units,
-                chosen,
+                proved,
                 random_names,
                 ledger,
                 caches=held_caches,
@@ -965,15 +1341,22 @@ def discover_and_cluster(
         cluster_reports.append(
             {
                 "cluster_id": idx,
-                "units": chosen,
-                "size": len(chosen),
-                "layer_span": [min(layers), max(layers)] if layers else None,
+                "units": proved,
+                "members": list(members),
+                "full_size": proof["full_size"],
+                "proved_size": proof["proved_size"],
+                "proved_units": proved,
+                "truncated": proof["truncated"],
+                "size": proof["proved_size"],
+                "layer_span": _layer_span(members),
+                "proved_layer_span": _layer_span(proved),
+                "magnitude_summary": magnitude_summary,
                 "label_overlap": overlap,
                 "post_hoc_dominant_label": dominant,
                 "validation": validation,
                 "held_out_proof": held_proof,
                 "held_out_vs_random": held_summary,
-                "profile_keys": sorted({k for n in chosen for k in profiles.get(n, {})}),
+                "profile_keys": sorted({k for n in proved for k in profiles.get(n, {})}),
             }
         )
     cluster_proof_seconds = time.perf_counter() - proof_started
@@ -988,6 +1371,17 @@ def discover_and_cluster(
         "discovery": report,
         "structure_summary": _structure_summary(discovery_structure),
         "unit_profiles": profiles,
+        "unit_magnitudes": unit_magnitudes,
+        "generic_units": generic_report["generic"],
+        "generic_summary": {
+            "n_profiled_units": len(profiles),
+            "n_generic_units": len(generic_names),
+            "names": generic_names,
+            "thresholds": generic_report["thresholds"],
+            "magnitude_percentiles": generic_report["magnitude_percentiles"],
+        },
+        "profile_normalization": normalization,
+        "cluster_distance": cluster_distance,
         "cluster_quality": cluster_quality,
         "k_selection": k_selection,
         "stability": resample,

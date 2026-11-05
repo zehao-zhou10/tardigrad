@@ -19,6 +19,13 @@ label_free:
   n_clusters: 5
   k_range: [3, 12]
   cluster_n_init: 8
+  profile_normalization: l2
+  cluster_distance: cosine
+  cluster_proof_max_units: 16
+  generic_entropy_threshold: 0.95
+  generic_magnitude_quantile: 0.90
+  generic_broadness_threshold: 0.6
+  generic_broadness_magnitude_quantile: 0.75
   stability_resamples: 5
   sufficiency_min_gap: 0.5
   sufficiency_random_sets: 3
