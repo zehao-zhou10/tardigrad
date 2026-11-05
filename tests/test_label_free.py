@@ -2,15 +2,137 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 import torch
 
 from tardigrad.circuits.label_free import cluster_units, label_overlap_scores
-from tardigrad.circuits.patching import default_units
+from tardigrad.circuits.patch_cache import warm_item_patch_caches
+from tardigrad.circuits.patching import default_units, structure_sufficiency
 from tardigrad.circuits.label_free_data import build_label_free_splits, split_counts
 from tardigrad.edit.accounting import PassLedger
+from tardigrad.edit.localize import TokenBatch
 from tardigrad.primitives.tokenize import expand_batches_all_step_targets
 from tests.test_primitives import _fake_tokenizer, _tiny_llama
+
+
+def _sufficiency_items(count: int = 3) -> list[TokenBatch]:
+    items: list[TokenBatch] = []
+    for index in range(count):
+        torch.manual_seed(10 + index)
+        clean = torch.randint(0, 128, (10,))
+        corrupt = clean.clone()
+        corrupt[2:6] = (corrupt[2:6] + 11) % 128
+        items.append(
+            TokenBatch(
+                skill="toy",
+                split="train",
+                input_ids=clean,
+                prompt_len=4,
+                corrupted_ids=corrupt,
+                corrupted_prompt_len=4,
+            )
+        )
+    return items
+
+
+def test_structure_sufficiency_empty_and_full_sets():
+    torch.manual_seed(0)
+    model = _tiny_llama()
+    units = [unit for unit in default_units(model, {}) if unit.kind in ("head", "mlp")]
+    items = _sufficiency_items()
+    ledger = PassLedger()
+    caches = warm_item_patch_caches(model, items, units, ledger, neuron_group_size=0)
+    kwargs = {"neuron_group_size": 0, "min_gap": 0.0, "n_random_sets": 3, "seed": 0, "caches": caches}
+
+    empty = structure_sufficiency(model, items, units, [], ledger, **kwargs)
+    full = structure_sufficiency(model, items, units, [unit.name for unit in units], ledger, **kwargs)
+
+    assert empty["cluster_recovery"]["mean"] == pytest.approx(0.0, abs=1e-4)
+    assert full["cluster_recovery"]["mean"] == pytest.approx(1.0, abs=1e-3)
+    assert full["n_used"] >= 1
+    for key in (
+        "cluster_recovery",
+        "random_recovery",
+        "random_recovery_per_item",
+        "paired_gap",
+        "n_used",
+        "n_skipped",
+        "sufficiency_beats_random",
+        "sufficiency_degenerate",
+    ):
+        assert key in full
+    assert empty["n_random_sets"] == 3
+    assert full["sufficiency_degenerate"] is False
+
+
+def test_structure_sufficiency_skips_small_gaps():
+    torch.manual_seed(1)
+    model = _tiny_llama()
+    units = [unit for unit in default_units(model, {}) if unit.kind in ("head", "mlp")][:4]
+    items = _sufficiency_items(count=2)
+    ledger = PassLedger()
+    stats = structure_sufficiency(
+        model,
+        items,
+        units,
+        [units[0].name],
+        ledger,
+        neuron_group_size=0,
+        min_gap=1e6,
+        n_random_sets=1,
+        seed=0,
+    )
+    assert stats["n_used"] == 0
+    assert stats["n_skipped"] == len(items)
+    assert stats["cluster_recovery"]["mean"] == 0.0
+
+
+def test_probe_payload_new_keys_json_serializable():
+    from experiments.distill.label_free_structure_search import extrapolate_gpu_hours
+    from tardigrad.circuits.label_free import resample_stability, select_k
+
+    profiles = {
+        f"u{blob}_{member}": {
+            f"f{dim}": (4.0 if dim == blob else 0.0) + 0.05 * (((blob * 7 + member * 3 + dim) % 5) - 2)
+            for dim in range(3)
+        }
+        for blob in range(3)
+        for member in range(4)
+    }
+    effects = {
+        name: [
+            {"item_index": index, "bucket": f"f{index % 3}", "effect": float(prof[f"f{index % 3}"])}
+            for index in range(9)
+        ]
+        for name, prof in profiles.items()
+    }
+    selection = select_k(profiles, k_range=[2, 5], seed=0)
+    stability = resample_stability(effects, k=3, seed=0, n_resamples=3, n_init=3)
+    payload = {
+        "cluster_quality": {"k_selection": selection, "resample_stability": stability},
+        "k_selection": selection,
+        "stability": stability,
+        "stage_seconds": {"discovery": 1.5, "profiling": 2.5, "clustering": 0.5, "cluster_proof": 3.0},
+        "clusters": [],
+    }
+    payload["extrapolation"] = extrapolate_gpu_hours(
+        0.01,
+        probe_unit_sample=128,
+        full_unit_sample=480,
+        probe_mask_steps=8,
+        full_mask_steps=16,
+        stage_seconds=payload["stage_seconds"],
+        probe_profile_top_units=100,
+        full_profile_top_units=32,
+        item_ratio=1.5,
+    )
+    encoded = json.dumps(payload)
+    decoded = json.loads(encoded)
+    assert decoded["k_selection"]["chosen_k"] == 3
+    assert decoded["extrapolation"]["method"] == "measured_stage_scaling"
+    assert decoded["extrapolation"]["profiling_gpu_h"] > 0.0
 
 
 def test_label_free_splits():
