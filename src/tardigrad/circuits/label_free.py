@@ -1365,29 +1365,37 @@ def discover_fine_and_cluster(
             "cluster_proof": round(cluster_proof_seconds, 3),
             "partial": round(time.perf_counter() - started, 3),
         }
-        partial_writer(
-            {
-                "unit_granularity": granularity,
-                "profile_normalization": normalization,
-                "cluster_distance": cluster_distance,
-                "cluster_quality": cluster_quality,
-                "k_selection": k_selection,
-                "stability": resample,
-                "unit_magnitudes": unit_magnitudes,
-                "generic_units": generic_report["generic"],
-                "generic_summary": generic_summary,
-                "attribution_screen": attribution_summary,
-                "direction_bases": direction_bases_summary(bases),
-                "discovery": report,
-                "structure_summary": _structure_summary(discovery_structure),
-                "discovery_skipped": bool(skip_component_discovery),
-                "label_map": dict(partial_label_map),
-                "clusters": list(partial_clusters),
-                "n_clusters": len(clusters_raw),
-                "stage_seconds": stage_payload,
-            },
-            stage_name,
-        )
+        try:
+            partial_writer(
+                {
+                    "unit_granularity": granularity,
+                    "profile_normalization": normalization,
+                    "cluster_distance": cluster_distance,
+                    "cluster_quality": cluster_quality,
+                    "k_selection": k_selection,
+                    "stability": resample,
+                    "unit_magnitudes": unit_magnitudes,
+                    "generic_units": generic_report["generic"],
+                    "generic_summary": generic_summary,
+                    "attribution_screen": attribution_summary,
+                    "direction_bases": direction_bases_summary(bases),
+                    "discovery": report,
+                    "structure_summary": _structure_summary(discovery_structure),
+                    "discovery_skipped": bool(skip_component_discovery),
+                    "label_map": dict(partial_label_map),
+                    "clusters": list(partial_clusters),
+                    "n_clusters": len(clusters_raw),
+                    "stage_seconds": stage_payload,
+                },
+                stage_name,
+            )
+        except Exception as exc:  # partial reporting must never kill the probe
+            if progress_fn is not None:
+                progress_fn(
+                    "label_free_partial_write_failed",
+                    stage=stage_name,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
 
     _emit_partial("profiled_and_clustered")
 

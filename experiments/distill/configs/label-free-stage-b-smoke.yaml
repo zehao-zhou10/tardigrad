@@ -1,0 +1,44 @@
+# CPU smoke: tiny random Llama + synthetic probe matching its shapes.
+# Run with --smoke (the flag applies the same tiny overrides defensively).
+name: label-free-stage-b-smoke
+base_config: label-free-stage-b-c1.yaml
+model: tiny
+device: cpu
+train_dtype: float32
+max_length: 48
+synthetic_probe: true
+cluster_id: 0
+seeds: [0]
+train:
+  steps: 4
+  lr: 0.0003
+  batch_size: 2
+  eval_every: 2
+  early_stop_patience: 1
+  weight_decay: 0.0
+data:
+  n_train_per_surface: 2
+  n_val_per_surface: 1
+  n_off_target_train: 0
+  n_off_target_val: 0
+  reasoning_n_train: 0
+  reasoning_n_val: 0
+held_out:
+  seed: 0
+  n_discovery_per_surface: 1
+  n_confirmation_per_surface: 0
+  n_held_out_per_surface: 1
+reasoning_eval:
+  n_val: 0
+eval:
+  skills: []
+  n_facts: 0
+  n_arc: 0
+  n_ifeval: 0
+  n_ppl: 0
+  max_new: 2
+  max_held_out_items: 4
+  max_reasoning_items: 4
+  reset_eval_seeds: [0]
+recheck:
+  enabled: false

@@ -1,0 +1,52 @@
+name: label-free-stage-b-c1
+probe_dir: experiments/distill/runs/label-free-structure-fine-probe-v4-20261104-2243
+cluster_id: 1
+unit_source: proved_units
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+train_dtype: float32
+max_length: 128
+seed: 0
+seeds: [0, 1]
+random_layer_window: 4
+train:
+  steps: 400
+  lr: 0.0003
+  batch_size: 8
+  eval_every: 25
+  early_stop_patience: 6
+  weight_decay: 0.0
+data:
+  seed_offset: 10000
+  n_train_per_surface: 16
+  n_val_per_surface: 2
+  n_off_target_train: 8
+  n_off_target_val: 1
+  reasoning_n_train: 8
+  reasoning_n_val: 2
+held_out:
+  seed: 0
+  n_discovery_per_surface: 4
+  n_confirmation_per_surface: 2
+  n_held_out_per_surface: 5
+reasoning_eval:
+  seed: 0
+  n_val: 4
+  skills: [procedural, gsm8k, arc]
+eval:
+  skills: [facts, arc, general_ppl, ifeval]
+  n_facts: 40
+  n_arc: 80
+  n_ifeval: 40
+  n_ppl: 32
+  max_new: 8
+  max_held_out_items: 0
+  max_reasoning_items: 0
+  reset_eval_seeds: [0]
+recheck:
+  enabled: true
+  max_train_items: 24
+  max_items: 20
+  min_items: 15
+  min_gap: 0.2
