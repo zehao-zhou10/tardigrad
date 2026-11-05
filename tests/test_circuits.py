@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from tardigrad.circuits.structures import CircuitStructure
-from tardigrad.circuits.discovery import discover_circuit, select_circuit
+from tardigrad.circuits.discovery import discover_circuit, select_circuit, validate_structure
 from tardigrad.circuits.patching import patch_recovery_fraction
 from tardigrad.circuits.replacement import reinitialize_targets, run_circuit_replacement
 from tardigrad.circuits.units import iter_circuit_units
@@ -67,6 +67,42 @@ def test_patch_recovery_sanity():
     assert stats["recovery_none"] == pytest.approx(0.0, abs=1e-5)
     assert stats["recovery_full"] == pytest.approx(1.0, abs=0.15)
     assert abs(stats["gap"]) > 1e-6 or stats["recovery_full"] >= 0.0
+
+
+def test_validate_structure_default_and_injected_random_names():
+    torch.manual_seed(4)
+    model = _tiny_llama()
+    units = [unit for unit in iter_circuit_units(model) if unit.kind in ("head", "mlp")][:4]
+    component_rows = [
+        {"name": unit.name, "patch_effect": float(len(units) - index)}
+        for index, unit in enumerate(units)
+    ]
+    structure = CircuitStructure("component_set", components=[units[0].name])
+    ledger = PassLedger()
+    default = validate_structure(
+        model,
+        [_item(5)],
+        units,
+        structure,
+        ledger,
+        component_rows=component_rows,
+        neuron_group_size=0,
+        seed=0,
+    )
+    assert default["kind"] == "component_set"
+    injected = validate_structure(
+        model,
+        [_item(5)],
+        units,
+        structure,
+        ledger,
+        component_rows=component_rows,
+        neuron_group_size=0,
+        seed=0,
+        random_names=[units[1].name],
+    )
+    assert injected["kind"] == "component_set"
+    assert injected["score"] == pytest.approx(default["score"], rel=1e-5, abs=1e-5)
 
 
 def test_discovery_ranks_components():

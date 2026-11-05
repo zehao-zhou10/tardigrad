@@ -226,7 +226,7 @@ def validate_structure(
             items,
             units,
             names,
-            random_names,
+            control_names,
             ledger,
             neuron_group_size=neuron_group_size,
             seed=seed,
