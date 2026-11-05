@@ -24,3 +24,6 @@ experiments/distill/runs/*
 experiments/distill/results/
 experiments/distill/final_eval/
 .DS_Store
+
+# GPU flock
+.gpu-run.lock

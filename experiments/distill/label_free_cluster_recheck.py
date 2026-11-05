@@ -145,7 +145,9 @@ def _recheck_cluster(
 ) -> dict[str, Any]:
     started = time.perf_counter()
     unit_source = str(cfg.get("unit_source") or "members")
-    proof_limit = int(cfg.get("proof_max_units") or 0)
+    proof_limit = int(
+        cfg.get("cluster_proof_max_units") or cfg.get("proof_max_units") or 0
+    )
     names = _cluster_members(cluster, unit_source, proof_limit)
     from tardigrad.circuits.fine_stage_b import units_from_names
 
@@ -401,11 +403,19 @@ def run_recheck(
     progress,
 ) -> dict[str, Any]:
     run_cfg = dict(cfg.get("label_free") or cfg)
-    artifact_path = Path(
-        str(run_cfg.get("artifact") or "experiments/distill/artifacts/wide-20261105-0048-pass-clusters.json")
+    artifact_value = str(
+        run_cfg.get("frozen_clusters_path")
+        or run_cfg.get("artifact")
+        or "experiments/distill/artifacts/wide-20261105-0048-pass-clusters.json"
     )
+    artifact_path = Path(artifact_value)
+    if not artifact_path.is_absolute():
+        artifact_path = Path(__file__).resolve().parents[2] / artifact_path
     artifact = _load_artifact(artifact_path)
-    cluster_ids = [int(value) for value in (run_cfg.get("clusters") or [])]
+    cluster_ids = [
+        int(value)
+        for value in (run_cfg.get("cluster_ids") or run_cfg.get("clusters") or [])
+    ]
     if not cluster_ids:
         cluster_ids = sorted(int(key) for key in artifact["clusters"])
     unit_source = str(run_cfg.get("unit_source") or "members")
@@ -451,7 +461,10 @@ def run_recheck(
 
     data_cfg = dict(run_cfg.get("data") or {})
     held_cfg = dict(run_cfg.get("held_out") or {})
-    discovery_seed = int(data_cfg.get("seed_offset") or run_cfg.get("seed") or 0)
+    base_seed = int(run_cfg.get("seed") or 0)
+    offset_value = run_cfg.get("held_out_seed_offset")
+    default_offset = int(offset_value) if offset_value is not None else 0
+    discovery_seed = int(data_cfg.get("seed_offset") or (base_seed + default_offset))
     held_seed = int(held_cfg.get("seed_offset") or discovery_seed)
     discovery_counts = _data_counts(run_cfg, "data")
     held_counts = _data_counts(run_cfg, "held_out")
