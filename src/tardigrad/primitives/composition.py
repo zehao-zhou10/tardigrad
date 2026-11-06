@@ -75,7 +75,15 @@ def neutral_episode(rng: random.Random, split: str, surface: str) -> SkillExampl
         StepRecord("retrieval", str(value), str(value + 1)),
         StepRecord("commitment", str(value), str(value + 1)),
     ]
-    return episode_row("composed", surface, split, _prompt_for(value, surface), steps)
+    # The neutral control must not reuse the format prompt: asking the model to
+    # "write A column by column" and then scoring plain retrievals is an
+    # incoherent task, which is why it scored a flat 1.000.
+    prompt = (
+        f"Store A={value}. Then repeat A four times, then answer with A."
+        if surface != "code"
+        else f"x={value}; print(x); print(x); print(x); print(x); print(x);"
+    )
+    return episode_row("composed", surface, split, prompt, steps)
 
 
 def composed_episode(rng: random.Random, split: str, surface: str) -> SkillExample:

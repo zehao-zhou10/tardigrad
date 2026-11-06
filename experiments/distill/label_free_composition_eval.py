@@ -40,7 +40,7 @@ from tardigrad.circuits.fine_units import (
     matched_fine_random_sets,
     patch_fine_units,
 )
-from tardigrad.circuits.metrics import bootstrap_ci
+from tardigrad.circuits.metrics import bootstrap_ci, bootstrap_ci_clustered
 from tardigrad.edit.accounting import PassLedger
 from tardigrad.primitives.composition import (
     build_composed_examples,
@@ -191,6 +191,7 @@ def run_composition_eval(
                 ledger.note_forward(int(ids.numel()) * 2)
                 records.append(
                     {
+                        "episode": id(example),
                         "primitive": str(steps[index].primitive),
                         "bucket": buckets[index],
                         "intact": float(intact == gold),
@@ -220,7 +221,7 @@ def run_composition_eval(
                 with torch.inference_mode(), patch_fine_units(model, patches, units, bases):
                     ablated_n = int(model(input_ids=ids).logits[0, -1].argmax(dim=-1).item())
                 neutral_records.append(
-                    {"primitive": steps[index].primitive, "bucket": "neutral_matched",
+                    {"episode": id(example), "primitive": steps[index].primitive, "bucket": "neutral_matched",
                      "intact": float(intact_n == gold), "ablated": float(ablated_n == gold)}
                 )
     finally:
@@ -230,6 +231,15 @@ def run_composition_eval(
         intact = [row["intact"] for row in rows]
         ablated = [row["ablated"] for row in rows]
         deltas = [a - b for a, b in zip(intact, ablated)]
+        clusters = [row.get("episode") for row in rows]
+        if all(c is not None for c in clusters) and len(set(clusters)) < len(rows):
+            return {
+                "n": len(rows),
+                "n_clusters": len(set(clusters)),
+                "intact": bootstrap_ci_clustered(intact, clusters, seed=seed_value),
+                "ablated": bootstrap_ci_clustered(ablated, clusters, seed=seed_value + 1),
+                "drop": bootstrap_ci_clustered(deltas, clusters, seed=seed_value + 2),
+            }
         return {
             "n": len(rows),
             "intact": bootstrap_ci(intact, seed=seed_value),
