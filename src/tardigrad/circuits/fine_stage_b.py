@@ -604,6 +604,21 @@ def evaluate_lm_loss(
     return total / max(1, count)
 
 
+def _probe_at(history: list[dict[str, Any]], step: int) -> dict[str, Any] | None:
+    """Probe entry recorded at ``step`` (or the closest earlier one)."""
+    if not history:
+        return None
+    if int(step) <= 0:
+        return history[-1]
+    chosen = None
+    for entry in history:
+        if int(entry.get("step") or 0) <= int(step):
+            chosen = entry
+        else:
+            break
+    return chosen or history[0]
+
+
 def train_fine_target_set(
     model: nn.Module,
     target_set: FineTargetSet,
@@ -618,8 +633,16 @@ def train_fine_target_set(
     early_stop_patience: int | None = 8,
     weight_decay: float = 0.0,
     progress=None,
+    probe_fn=None,
 ) -> dict[str, Any]:
-    """Train only the target slices, restoring the complement after each step."""
+    """Train only the target slices, restoring the complement after each step.
+
+    ``probe_fn`` is an optional callable taking the live model and returning a
+    JSON-serialisable dict of held-out metrics.  It runs at every ``eval_every``
+    step so a run keeps the learning curve, not just the final numbers; the
+    end-of-run readout saturates long before the budget is spent and cannot
+    separate arms that have all memorised the training rows.
+    """
     if not train_rows:
         return {"changed": False, "reason": "no train rows", "losses": [], "param_count": target_set.param_count}
     device = next(model.parameters()).device
@@ -633,6 +656,7 @@ def train_fine_target_set(
     generator = _cycle_batches(train_rows, int(batch_size), int(seed))
     losses: list[float] = []
     val_history: list[dict[str, Any]] = []
+    probe_history: list[dict[str, Any]] = []
     best_val = float("inf")
     best_step = -1
     best_state = target_set.snapshot(model)
@@ -685,6 +709,28 @@ def train_fine_target_set(
                     and stale >= int(early_stop_patience)
                 ):
                     break
+            if (
+                probe_fn is not None
+                and callable(probe_fn)
+                and int(eval_every) > 0
+                and (step + 1) % int(eval_every) == 0
+            ):
+                try:
+                    probe = dict(probe_fn(model) or {})
+                except Exception as exc:  # a probe failure must not lose the run
+                    probe = {"error": f"{type(exc).__name__}: {exc}"}
+                entry = {"step": step + 1, "probe": probe}
+                probe_history.append(entry)
+                if progress is not None:
+                    progress(
+                        "fine_stage_b_probe",
+                        step=step + 1,
+                        **{
+                            key: value
+                            for key, value in probe.items()
+                            if isinstance(value, (int, float, str, bool))
+                        },
+                    )
         if val_rows and best_step > 0:
             target_set.restore(model, best_state)
     finally:
@@ -702,6 +748,8 @@ def train_fine_target_set(
         "best_val_loss": best_val if best_step > 0 else None,
         "best_step": best_step,
         "val_history": val_history,
+        "probe_history": probe_history,
+        "probe_at_best_step": _probe_at(probe_history, best_step),
         "seconds": round(time.perf_counter() - started, 3),
         "lr": float(lr),
         "batch_size": int(batch_size),

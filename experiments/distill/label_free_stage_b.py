@@ -612,6 +612,65 @@ def _seed_list(cfg: dict) -> list[int]:
     return [int(seed) for seed in seeds]
 
 
+def _probe_examples(
+    examples: list,
+    cfg: dict,
+    *,
+    n: int,
+    focus: str = "",
+) -> list:
+    """Small deterministic held-out probe set used for per-eval-step metrics.
+
+    Prefers episodes that contain the cluster's focus primitive and keeps the
+    cheapest (fewest steps) so the probe does not dominate training time.
+    """
+    if n <= 0 or not examples:
+        return []
+
+    def steps(example) -> list:
+        return steps_from_meta(getattr(example, "meta", None) or {})
+
+    if focus:
+        matched = [e for e in examples if any(s.primitive == focus for s in steps(e))]
+    else:
+        matched = []
+    pool = matched or list(examples)
+    ordered = sorted(pool, key=lambda e: (len(steps(e)), str(getattr(e, "prompt", ""))))
+    return ordered[: max(1, int(n))]
+
+
+def _make_probe_fn(tokenizer, examples: list, *, max_length: int, seed: int):
+    """Build the ``probe_fn`` handed to ``train_fine_target_set``."""
+    if not examples:
+        return None
+
+    def probe(model) -> dict[str, Any]:
+        was_training = model.training
+        model.eval()
+        try:
+            records = _example_step_pairs(
+                model,
+                tokenizer,
+                examples,
+                max_length=int(max_length),
+                ledger=None,
+            )
+            summary = _step_metrics(records, seed=int(seed))["summary"]
+        finally:
+            model.train(was_training)
+        out: dict[str, Any] = {
+            "step_accuracy": round(float(summary["step_accuracy"]["mean"]), 6),
+            "episode_accuracy": round(float(summary["episode_accuracy"]["mean"]), 6),
+            "n_step_tokens": int(summary["n_step_tokens"]),
+            "n_episodes": int(summary["n_episodes"]),
+        }
+        for kind, ci in (summary.get("step_accuracy_by_type") or {}).items():
+            out[f"by_type:{kind}"] = round(float(ci["mean"]), 6)
+        return out
+
+    return probe
+
+
 def _run_training(
     model,
     target_set,
@@ -623,6 +682,7 @@ def _run_training(
     progress,
     reset: bool,
     reset_seed: int,
+    probe_fn=None,
 ) -> dict[str, Any]:
     if reset:
         target_set.reset(model, seed=reset_seed)
@@ -640,6 +700,7 @@ def _run_training(
         early_stop_patience=train_cfg.get("early_stop_patience", 8),
         weight_decay=float(train_cfg.get("weight_decay") or 0.0),
         progress=progress,
+        probe_fn=probe_fn,
     )
     detail["reset"] = bool(reset)
     detail["reset_seed"] = int(reset_seed) if reset else None
@@ -753,6 +814,22 @@ def run_stage_b(
         benchmark_bundles, benchmark_skipped = _benchmark_examples(
             cfg, forbidden=forbidden
         )
+
+    probe_cfg = dict(cfg.get("probe") or {})
+    probe_examples = _probe_examples(
+        held_examples,
+        cfg,
+        n=int(probe_cfg.get("n_examples") or 0),
+        focus=str(probe_cfg.get("focus_primitive") or ""),
+    )
+    probe_fn = _make_probe_fn(
+        tokenizer,
+        probe_examples,
+        max_length=max_length,
+        seed=int(cfg.get("seed") or 0),
+    )
+    if probe_examples:
+        emit("stage_b_probe_ready", n_examples=len(probe_examples))
 
     cluster_target = build_fine_target_set(model, cluster_units, bases)
     model_info = {
@@ -891,6 +968,7 @@ def run_stage_b(
             progress=emit,
             reset=True,
             reset_seed=int(seed),
+            probe_fn=probe_fn,
         )
         metrics_a = evaluate_current("circuit_reset_train", full=True)
         metrics_a["training"] = detail_a
@@ -945,6 +1023,7 @@ def run_stage_b(
             progress=emit,
             reset=True,
             reset_seed=int(seed),
+            probe_fn=probe_fn,
         )
         metrics_b = evaluate_current("random_reset_train", full=True)
         metrics_b["training"] = detail_b
@@ -979,6 +1058,7 @@ def run_stage_b(
             progress=emit,
             reset=False,
             reset_seed=int(seed),
+            probe_fn=probe_fn,
         )
         metrics_c = evaluate_current("circuit_train_only", full=True)
         metrics_c["training"] = detail_c
@@ -1000,6 +1080,7 @@ def run_stage_b(
             progress=emit,
             reset=False,
             reset_seed=int(seed),
+            probe_fn=probe_fn,
         )
         metrics_d = evaluate_current("data_control", full=True)
         metrics_d["training"] = detail_d

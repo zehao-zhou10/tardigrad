@@ -9,7 +9,9 @@ import torch
 
 from tardigrad.circuits.fine_stage_b import (
     STAGE_B_TRAIN_POOL,
+    _probe_at,
     build_fine_target_set,
+    build_held_out_examples,
     build_stage_b_examples,
     draw_matched_random_units,
     filter_pool,
@@ -422,3 +424,113 @@ def test_stage_b_driver_smoke_writes_all_arms(tmp_path: Path):
     assert saved["data"]["overlap_with_held_out"] == 0
     assert isinstance(payload["summary"]["a_beats_random_reset"], bool)
     assert "primitive_step_accuracy" in payload["summary"]["a_beats_random_reset_detail"]
+
+
+def test_training_records_probe_history_at_every_eval():
+    """The probe hook keeps a learning curve, not just the final readout."""
+    torch.manual_seed(21)
+    model = _tiny_llama()
+    bases = _bases(model, rank=2)
+    unit = CircuitUnit("mlp_neuron", 0, index=1)
+    target = build_fine_target_set(model, [unit], bases)
+    tokenizer = _fake_tokenizer()
+    examples = build_stage_b_examples(
+        seed=5,
+        n_train_per_surface=1,
+        n_val_per_surface=0,
+        forbidden_prompts=(),
+    )
+    rows = tokenize_stage_b_rows(
+        tokenizer, filter_pool(examples, STAGE_B_TRAIN_POOL)[:2], max_length=32
+    )
+    calls: list[int] = []
+
+    def probe(live_model):
+        calls.append(1)
+        was = live_model.training
+        live_model.eval()
+        try:
+            return {"step_accuracy": 0.5, "n_step_tokens": 4}
+        finally:
+            live_model.train(was)
+
+    detail = train_fine_target_set(
+        model,
+        target,
+        rows,
+        steps=4,
+        lr=1e-3,
+        batch_size=1,
+        seed=0,
+        eval_every=2,
+        probe_fn=probe,
+    )
+    assert len(calls) == 2
+    assert [entry["step"] for entry in detail["probe_history"]] == [2, 4]
+    assert detail["probe_history"][0]["probe"]["step_accuracy"] == 0.5
+    # No val rows means no best step, so the final probe is the readout.
+    assert detail["probe_at_best_step"]["step"] == 4
+
+
+def test_probe_failure_is_recorded_without_losing_training():
+    torch.manual_seed(22)
+    model = _tiny_llama()
+    bases = _bases(model, rank=2)
+    unit = CircuitUnit("mlp_neuron", 0, index=2)
+    target = build_fine_target_set(model, [unit], bases)
+    tokenizer = _fake_tokenizer()
+    examples = build_stage_b_examples(
+        seed=6,
+        n_train_per_surface=1,
+        n_val_per_surface=0,
+        forbidden_prompts=(),
+    )
+    rows = tokenize_stage_b_rows(
+        tokenizer, filter_pool(examples, STAGE_B_TRAIN_POOL)[:2], max_length=32
+    )
+
+    def probe(live_model):
+        raise RuntimeError("boom")
+
+    detail = train_fine_target_set(
+        model,
+        target,
+        rows,
+        steps=2,
+        lr=1e-3,
+        batch_size=1,
+        seed=0,
+        eval_every=1,
+        probe_fn=probe,
+    )
+    assert detail["steps"] == 2
+    assert "boom" in detail["probe_history"][0]["probe"]["error"]
+
+
+def test_probe_at_picks_closest_earlier_entry():
+    history = [{"step": 25, "probe": {"step_accuracy": 0.1}}, {"step": 50, "probe": {"step_accuracy": 0.2}}]
+    assert _probe_at(history, 50)["probe"]["step_accuracy"] == 0.2
+    assert _probe_at(history, 40)["step"] == 25
+    assert _probe_at(history, 0)["step"] == 50
+    assert _probe_at([], 10) is None
+
+
+def test_probe_examples_prefer_focus_primitive_and_stay_deterministic():
+    from experiments.distill.label_free_stage_b import _probe_examples
+
+    examples = build_held_out_examples(
+        seed=0,
+        n_discovery_per_surface=2,
+        n_confirmation_per_surface=1,
+        n_held_out_per_surface=2,
+    )
+    picked = _probe_examples(examples, {}, n=6, focus="position_format")
+    again = _probe_examples(examples, {}, n=6, focus="position_format")
+    assert [str(item.prompt) for item in picked] == [str(item.prompt) for item in again]
+    assert len(picked) == min(6, len(examples))
+
+    def focus_steps(item) -> list[str]:
+        return [str(step.get("primitive")) for step in (item.meta or {}).get("steps") or []]
+
+    if any("position_format" in focus_steps(item) for item in examples):
+        assert all("position_format" in focus_steps(item) for item in picked)

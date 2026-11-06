@@ -50,3 +50,9 @@ recheck:
   max_items: 20
   min_items: 15
   min_gap: 0.2
+
+# Per-eval-step probe so arms keep a learning curve instead of only the
+# saturated end-of-run numbers (all arms memorise 231 train rows by ~400 steps).
+probe:
+  n_examples: 12
+  focus_primitive: position_format

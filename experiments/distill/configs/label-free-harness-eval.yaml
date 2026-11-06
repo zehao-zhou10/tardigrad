@@ -1,0 +1,17 @@
+name: label-free-harness-eval
+# Value of a format-fixing harness: gold prefix vs drifted prefix.
+# Measures what a grammar/scaffold can recover when the model generates its own
+# steps; the published step metric always feeds a gold prefix, so it cannot.
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+max_length: 128
+# The primitive the ultrawide cluster (cluster_id 0) is about, and the only
+# step type corrupted in the `drift_format` arm.
+format_primitive: position_format
+max_examples: 0
+held_out:
+  seed: 0
+  n_discovery_per_surface: 4
+  n_confirmation_per_surface: 2
+  n_held_out_per_surface: 5

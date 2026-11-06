@@ -1,0 +1,50 @@
+name: label-free-stage-b-ultrawide-c0
+# Stage B (reset-and-retrain) on the single consensus cluster from the
+# ultrawide discovery run: source_cluster_id 7 -> cluster_id 0 in the report.
+# The ultrawide driver only writes label_free_report.json, so the report is
+# aliased to probe.json under runs/label-free-ultrawide-probe/.
+probe_dir: experiments/distill/runs/label-free-ultrawide-probe
+cluster_id: 0
+unit_source: proved_units
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+train_dtype: float32
+max_length: 128
+seed: 0
+seeds: [0, 1]
+random_layer_window: 4
+train:
+  steps: 400
+  lr: 0.0003
+  batch_size: 8
+  eval_every: 25
+  early_stop_patience: 6
+  weight_decay: 0.0
+data:
+  seed_offset: 10000
+  n_train_per_surface: 16
+  n_val_per_surface: 2
+  n_off_target_train: 8
+  n_off_target_val: 1
+  reasoning_n_train: 8
+  reasoning_n_val: 2
+held_out:
+  seed: 0
+  n_discovery_per_surface: 4
+  n_confirmation_per_surface: 2
+  n_held_out_per_surface: 5
+reasoning_eval:
+  seed: 0
+  n_val: 4
+  skills: [procedural, gsm8k, arc]
+eval:
+  skills: [facts, arc, general_ppl, ifeval]
+  n_facts: 40
+  n_arc: 80
+
+# Per-eval-step probe so arms keep a learning curve instead of only the
+# saturated end-of-run numbers (all arms memorise 231 train rows by ~400 steps).
+probe:
+  n_examples: 12
+  focus_primitive: position_format

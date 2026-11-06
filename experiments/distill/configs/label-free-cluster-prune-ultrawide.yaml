@@ -1,0 +1,30 @@
+name: label-free-cluster-prune-ultrawide
+# How much of the ultrawide position_format cluster is redundant?
+# Run against the ultrawide report:
+#   --artifact experiments/distill/runs/label-free-structure-fine-ultrawide/label_free_report.json
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+max_length: 128
+seed: 0
+unit_source: proved_units
+cluster_proof_max_units: 128
+direction_bases: experiments/distill/runs/label-free-structure-fine-ultrawide/direction_bases.pt
+# Nested keep-fractions of the cluster, ranked by measured per-unit necessity.
+prune_fractions: [1.0, 0.9, 0.75, 0.5, 0.25]
+# Held-out own-step items used to score each unit (cost control).
+prune_score_items: 24
+prune_ppl:
+  n_items: 16
+data:
+  n_discovery_per_surface: 8
+  n_confirmation_per_surface: 4
+  n_held_out_per_surface: 10
+  reasoning_n_train: 12
+  reasoning_n_val: 8
+  seed_offset: 1
+held_out:
+  seed_offset: 1
+  n_discovery_per_surface: 4
+  n_confirmation_per_surface: 2
+  n_held_out_per_surface: 5
