@@ -119,7 +119,10 @@ def test_steering_sweep_records_every_alpha(tmp_path: Path, monkeypatch):
         artifact_path=artifact_path,
         out_dir=tmp_path / "steer",
         cluster_id=0,
-        split_override={"held_pairs": [(examples[i], items[i]) for i in range(len(items))]},
+        split_override={
+            "discovery_pairs": [(examples[0], item) for item in items],
+            "held_pairs": [(examples[i], items[i]) for i in range(len(items))],
+        },
     )
     assert payload["status"] == "complete"
     assert [row["alpha"] for row in payload["rows"]] == [0.0, 1.0, 2.0]

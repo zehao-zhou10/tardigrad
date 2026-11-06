@@ -43,17 +43,20 @@ from experiments.distill.label_free_cluster_recheck import (
 
 
 def _format_token_ids(tokenizer, stop_text: str = "STOP") -> set[int]:
-    """Token ids that a format grammar could allow: single digits and STOP."""
+    """Token ids a format grammar could allow: single digits and STOP.
+
+    Every token of every variant is included.  Taking only the first id of
+    ``STOP`` missed 27% of the format-step golds on the first run: the word is
+    split, and the boundary token is its *last* piece.
+    """
     allowed: set[int] = set()
     for digit in range(10):
         for text in (str(digit), f" {digit}"):
             ids = tokenizer(text, add_special_tokens=False)["input_ids"]
-            if ids:
-                allowed.add(int(ids[-1]))
-    for text in (stop_text, f" {stop_text}"):
+            allowed.update(int(token) for token in ids)
+    for text in (stop_text, f" {stop_text}", stop_text.lower(), f" {stop_text.lower()}"):
         ids = tokenizer(text, add_special_tokens=False)["input_ids"]
-        if ids:
-            allowed.add(int(ids[0]))
+        allowed.update(int(token) for token in ids)
     return allowed
 
 
