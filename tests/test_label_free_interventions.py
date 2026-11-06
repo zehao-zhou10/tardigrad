@@ -307,3 +307,44 @@ def test_ablate_heal_reports_recovery_fraction(tmp_path: Path, monkeypatch):
     for key in ("base", "ablated", "healed"):
         assert "step_accuracy" in payload[key]["metrics"]
     assert payload["recovery_fraction"] is None or isinstance(payload["recovery_fraction"], float)
+
+
+def test_freegen_scores_generated_text(tmp_path: Path, monkeypatch):
+    from experiments.distill import label_free_freegen_eval as fg
+
+    model, tokenizer, items, examples, bases_path, artifact_path = _fixture(tmp_path)
+    monkeypatch.setattr(fg, "_load_model", lambda *a, **k: (model, tokenizer))
+    cfg = {
+        "model": "tiny", "device": "cpu", "dtype": "float32", "max_length": 48,
+        "max_new_tokens": 4, "seed": 0, "unit_source": "proved_units",
+        "direction_bases": str(bases_path), "alphas": [1.0, 1.25], "max_items": 3,
+        "guard": {"enabled": False},
+    }
+    payload = fg.run_freegen(
+        cfg,
+        artifact_path=artifact_path,
+        out_dir=tmp_path / "freegen",
+        cluster_id=0,
+        split_override={
+            "discovery_pairs": [(examples[0], item) for item in items],
+            "held_pairs": [(examples[i], items[i]) for i in range(len(items))],
+        },
+    )
+    assert payload["status"] == "complete"
+    assert [row["alpha"] for row in payload["rows"]] == [1.0, 1.25]
+    for row in payload["rows"]:
+        assert row["n"] > 0
+        for key in ("exact", "digit_match", "step_coverage"):
+            assert 0.0 <= row[key]["mean"] <= 1.0
+        assert row["samples"]
+    assert payload["best_alpha"] in (1.0, 1.25)
+
+
+def test_freegen_scoring_is_order_sensitive():
+    from experiments.distill.label_free_freegen_eval import _score
+
+    gold = "7 4 STOP"
+    assert _score("7 4 STOP", gold)["exact"] == 1.0
+    assert _score("4 7 STOP", gold)["exact"] == 0.0
+    assert _score("4 7 STOP", gold)["digit_match"] == 0.0
+    assert _score("7 4 STOP", gold)["digit_match"] == 1.0

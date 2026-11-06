@@ -1,0 +1,28 @@
+name: label-free-freegen
+# Free-generation evaluation of the alpha dial: greedy decode, score the text.
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+max_length: 128
+max_new_tokens: 16
+seed: 0
+unit_source: proved_units
+cluster_proof_max_units: 128
+direction_bases: experiments/distill/runs/label-free-structure-fine-ultrawide/direction_bases.pt
+alphas: [1.0, 1.25, 1.5]
+max_items: 0
+data:
+  seed_offset: 1
+  n_discovery_per_surface: 8
+  n_confirmation_per_surface: 4
+  n_held_out_per_surface: 10
+held_out:
+  seed_offset: 1
+  n_discovery_per_surface: 4
+  n_confirmation_per_surface: 2
+  n_held_out_per_surface: 5
+guard:
+  n_arc: 40
+  n_facts: 40
+  n_ppl: 16
+  max_new: 8
