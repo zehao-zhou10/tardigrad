@@ -1,0 +1,13 @@
+name: label-free-ood
+# Off-distribution stress on the format task: three/four digits, separated
+# columns, reversed order. Same ablation, new distributions.
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+max_length: 128
+seed: 0
+unit_source: proved_units
+cluster_proof_max_units: 128
+direction_bases: experiments/distill/runs/label-free-structure-fine-ultrawide/direction_bases.pt
+n_discovery: 8
+n_held_out: 12

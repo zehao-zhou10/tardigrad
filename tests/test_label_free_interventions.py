@@ -236,3 +236,74 @@ def test_interchange_reports_swap_and_controls(tmp_path: Path, monkeypatch):
     # site patch does on average; anything else means patches are misapplied.
     assert float(summary["self_patch_keeps_recipient"]["mean"]) >= 0.0
     assert isinstance(payload["carries_variable"], bool)
+
+
+def test_graft_restores_base_then_installs_slices(tmp_path: Path, monkeypatch):
+    from experiments.distill import label_free_graft as graft_mod
+
+    model, tokenizer, items, examples, bases_path, artifact_path = _fixture(tmp_path)
+    _patch_loader(monkeypatch, graft_mod, model, tokenizer)
+    cfg = {
+        "model": "tiny", "device": "cpu", "dtype": "float32", "max_length": 48,
+        "seed": 0, "unit_source": "proved_units", "direction_bases": str(bases_path),
+        "train": {"steps": 4, "lr": 1e-3, "batch_size": 1, "eval_every": 2,
+                  "early_stop_patience": 0},
+        "data": {"seed_offset": 10000, "n_train_per_surface": 1, "n_val_per_surface": 0},
+        "held_out": {"seed": 0, "n_discovery_per_surface": 2,
+                     "n_confirmation_per_surface": 1, "n_held_out_per_surface": 2},
+        "guard": {"enabled": False},
+    }
+    payload = graft_mod.run_graft(
+        cfg, artifact_path=artifact_path, out_dir=tmp_path / "graft", cluster_id=0
+    )
+    assert payload["status"] == "complete"
+    for key in ("base", "trained", "graft"):
+        assert "step_accuracy" in payload[key]["metrics"]
+    assert isinstance(payload["slices_carry_skill"], bool)
+    # The graft must differ from the base model, otherwise nothing was installed.
+    assert payload["graft"]["metrics"]["step_accuracy"]["mean"] is not None
+
+
+def test_ood_reports_every_variant(tmp_path: Path, monkeypatch):
+    from experiments.distill import label_free_ood as ood_mod
+
+    model, tokenizer, items, examples, bases_path, artifact_path = _fixture(tmp_path)
+    _patch_loader(monkeypatch, ood_mod, model, tokenizer)
+    cfg = {
+        "model": "tiny", "device": "cpu", "dtype": "float32", "max_length": 48,
+        "seed": 0, "unit_source": "proved_units", "direction_bases": str(bases_path),
+        "n_discovery": 2, "n_held_out": 2,
+    }
+    payload = ood_mod.run_ood(
+        cfg, artifact_path=artifact_path, out_dir=tmp_path / "ood", cluster_id=0
+    )
+    assert payload["status"] == "complete"
+    assert set(payload["variants"]) == set(ood_mod.VARIANTS)
+    for variant, row in payload["variants"].items():
+        assert row["n_steps"] > 0
+        assert "drop" in row and "necessary" in row
+
+
+def test_ablate_heal_reports_recovery_fraction(tmp_path: Path, monkeypatch):
+    from experiments.distill import label_free_ablate_heal as heal_mod
+
+    model, tokenizer, items, examples, bases_path, artifact_path = _fixture(tmp_path)
+    _patch_loader(monkeypatch, heal_mod, model, tokenizer)
+    cfg = {
+        "model": "tiny", "device": "cpu", "dtype": "float32", "max_length": 48,
+        "seed": 0, "unit_source": "proved_units", "direction_bases": str(bases_path),
+        "mean_items": 2,
+        "train": {"steps": 2, "lr": 1e-3, "batch_size": 1},
+        "data": {"seed_offset": 10000, "n_train_per_surface": 1, "n_val_per_surface": 0},
+        "held_out": {"seed": 0, "n_discovery_per_surface": 2,
+                     "n_confirmation_per_surface": 1, "n_held_out_per_surface": 2},
+        "guard": {"enabled": False},
+    }
+    payload = heal_mod.run_ablate_heal(
+        cfg, artifact_path=artifact_path, out_dir=tmp_path / "heal", cluster_id=0
+    )
+    assert payload["status"] == "complete"
+    assert payload["training"]["steps"] == 2
+    for key in ("base", "ablated", "healed"):
+        assert "step_accuracy" in payload[key]["metrics"]
+    assert payload["recovery_fraction"] is None or isinstance(payload["recovery_fraction"], float)

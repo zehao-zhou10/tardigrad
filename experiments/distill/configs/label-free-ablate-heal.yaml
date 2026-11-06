@@ -1,0 +1,31 @@
+name: label-free-ablate-heal
+# Pin the cluster to its mean, fine-tune the rest of the model, then unpin and
+# re-evaluate: can the substrate reabsorb the function?
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+train_dtype: float32
+max_length: 128
+seed: 0
+unit_source: proved_units
+cluster_proof_max_units: 128
+direction_bases: experiments/distill/runs/label-free-structure-fine-ultrawide/direction_bases.pt
+mean_items: 64
+train:
+  steps: 200
+  lr: 0.0001
+  batch_size: 8
+data:
+  seed_offset: 10000
+  n_train_per_surface: 16
+  n_val_per_surface: 2
+held_out:
+  seed: 0
+  n_discovery_per_surface: 4
+  n_confirmation_per_surface: 2
+  n_held_out_per_surface: 5
+guard:
+  n_arc: 40
+  n_facts: 40
+  n_ppl: 16
+  max_new: 8
