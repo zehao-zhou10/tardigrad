@@ -1,5 +1,12 @@
 # Distillation experiments
 
+> **Status (Nov 2026):** TardiGrad's focus is now **weight editing and circuit
+> discovery**. The `label_free_*`, `edit_factor.py` and `primitive_*` drivers
+> and the `label-free-*` configs/runs in this directory are current. The
+> distillation sections below (`screen.py`, `generate.py`, `train.py`,
+> `student_init.py`, `teacher_vram.py`, `screen-*` configs) are legacy and are
+> slated for removal in a separate cleanup.
+
 Screens distillation procedures for small open-weight students under matched
 budgets on a held-out procedural suite, before committing to larger runs.
 

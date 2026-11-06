@@ -1,7 +1,7 @@
 [project]
 name = "tardigrad"
 version = "0.2.0"
-description = "Distillation experiments for small open-weight language models"
+description = "Weight editing and circuit discovery for small open-weight language models"
 requires-python = ">=3.11"
 dependencies = [
     "torch>=2.5",
@@ -9,6 +9,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Legacy extra name; this dependency set also backs the circuits/edit stack.
 distill = [
     "transformers>=4.45,<5",
     "peft>=0.13",
