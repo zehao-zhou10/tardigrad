@@ -953,7 +953,16 @@ def run_stage_b(
                 seed=int(seed),
                 full=full,
             )
-            return {"arm": label, "seed": int(seed), "metrics": summary, "values": values}
+            from experiments.distill.eval_guard import guard_metrics
+
+            entry = {"arm": label, "seed": int(seed), "metrics": summary, "values": values}
+            if full:
+                # Accuracy alone already misled us once: a reset arm hit 1.00
+                # with perplexity 2,827. Every full evaluation carries the guard.
+                entry["guard"] = guard_metrics(
+                    model, tokenizer, cfg, ledger, max_length=max_length, device=device
+                )
+            return entry
 
         # (a) circuit reset + train
         restore_state(model, base_state)
@@ -1094,8 +1103,6 @@ def run_stage_b(
         # full-budget arm saturates, so the informative axis is budget.
         budgets = [int(value) for value in ((cfg.get("train") or {}).get("step_budgets") or [])]
         if budgets and seed == seeds[0]:
-            from experiments.distill.eval_guard import guard_metrics
-
             for budget in sorted({b for b in budgets if b > 0}):
                 for arm_name, target_set, do_reset in (
                     ("budget_circuit", cluster_target, True),
@@ -1119,9 +1126,6 @@ def run_stage_b(
                         probe_fn=probe_fn,
                     )
                     metrics = evaluate_current(arm_name, full=True)
-                    metrics["guard"] = guard_metrics(
-                        model, tokenizer, cfg, ledger, max_length=max_length, device=device
-                    )
                     metrics["budget"] = int(budget)
                     metrics["training"] = detail
                     metrics["seconds"] = round(time.perf_counter() - budget_started, 3)
