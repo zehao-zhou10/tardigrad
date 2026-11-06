@@ -53,13 +53,13 @@ def _device_dtype(cfg: dict) -> tuple[torch.device, torch.dtype]:
     return device, torch.bfloat16
 
 
-def wait_for_gpu(min_free_mb: int = 4500) -> None:
+def wait_for_gpu(min_free_mb: int = 4500, *, max_waits: int = 240) -> None:
     """Wait while another job leaves too little free memory. Do not stop it."""
     import subprocess
 
     if not torch.cuda.is_available():
         return
-    for _ in range(120):
+    for _ in range(max_waits):
         try:
             used = subprocess.check_output(
                 ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
@@ -180,6 +180,20 @@ def sft_batch(tokenizer, example: SkillExample, max_length: int) -> dict[str, to
 def _component(row: dict) -> Component:
     head = row.get("head")
     return Component(str(row["kind"]), int(row["layer"]), None if head is None else int(head))
+
+
+def _region_swap_components(op: dict) -> list[Component]:
+    if op.get("region") is None:
+        return []
+    layer = int(op.get("layer") if op.get("layer") is not None else 0)
+    region = str(op["region"])
+    if region == "attn":
+        return [Component("attn", layer)]
+    if region == "mlp":
+        return [Component("mlp", layer)]
+    if region in ("layer", "full", "block"):
+        return [Component("layer", layer)]
+    raise ValueError(f"unknown region swap part: {region}")
 
 
 def _repair_batches(tokenizer, examples: dict[str, list[SkillExample]], focus: str, max_length: int, general_frac: float) -> list[dict]:
@@ -555,15 +569,29 @@ def apply_edit(model, tokenizer, op: dict, examples: dict[str, list[SkillExample
         dtype = next(model.parameters()).dtype
         donor, _tok = load_student(donor_path, device, dtype)
         try:
-            rows = select_rows(report, focus, int(op.get("top_k") or 2), broken=False)
-            rows = [row for row in rows if row["kind"] in ("mlp", "layer", "head")]
-            detail_names = region_swap_names(model, donor, rows, float(op.get("alpha") or 1.0))
+            fixed = _region_swap_components(op)
+            if fixed:
+                from tardigrad.edit.edits import region_swap
+
+                detail_names = region_swap(model, donor, fixed, float(op.get("alpha") or 1.0))
+                component_names = [comp.name for comp in fixed]
+            else:
+                rows = select_rows(report, focus, int(op.get("top_k") or 2), broken=False)
+                rows = [row for row in rows if row["kind"] in ("mlp", "layer", "head")]
+                detail_names = region_swap_names(model, donor, rows, float(op.get("alpha") or 1.0))
+                component_names = [row["name"] for row in rows]
         finally:
             donor.to("cpu")
             del donor
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-        return {"op": name, "components": detail_names, "donor": donor_path}
+        return {
+            "op": name,
+            "components": component_names,
+            "donor": donor_path,
+            "region": op.get("region"),
+            "layer": op.get("layer"),
+        }
     if name == "targeted_ft":
         rows = select_rows(report, focus, int(op.get("top_k") or 4), broken=False)
         if not rows:
@@ -1124,6 +1152,91 @@ def _load_packs(path: Path) -> dict:
     return packs
 
 
+def _method_run_dir(out_dir: Path, method_name: str, budget: str, seed: int) -> Path:
+    return out_dir / str(method_name) / budget / f"seed-{seed}"
+
+
+def _score_base_pretrained(
+    *,
+    out_dir: Path,
+    budget: str,
+    seed: int,
+    base_path: str,
+    device,
+    dtype,
+    val_examples: list,
+    baseline_scores: dict[str, list[float]],
+    max_new: int,
+    run_prompts: list[str],
+) -> None:
+    from experiments.distill.stats import mean
+
+    ref_dir = out_dir / "base_pretrained" / budget / f"seed-{seed}"
+    scores_path = ref_dir / "scores.json"
+    if scores_path.exists():
+        print(f"resume skip base_pretrained seed-{seed}", flush=True)
+        return
+    ledger = PassLedger(max_seq_length=128)
+    base_model, base_tok = load_student(base_path, device, dtype)
+    try:
+        scores = score_examples(base_model, base_tok, val_examples, ledger, max_new)
+        scores["run_on"] = run_on_rate(base_model, base_tok, run_prompts, ledger, max_new)
+    finally:
+        _move(base_model, torch.device("cpu"))
+        del base_model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    per_skill: dict = {}
+    vs_instruct: dict = {}
+    for skill, vals in scores.items():
+        if not vals:
+            continue
+        floats = [float(v) for v in vals]
+        per_skill[skill] = {"mean": mean(floats), "n": len(floats)}
+        base_vals = baseline_scores.get(skill) or []
+        if len(base_vals) == len(floats):
+            vs_instruct[skill] = {
+                "delta": mean([b - a for b, a in zip(floats, [float(x) for x in base_vals])]),
+                "n": len(floats),
+            }
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    scores_path.write_text(
+        json.dumps(
+            {
+                "model": base_path,
+                "seed": seed,
+                "per_skill": per_skill,
+                "vs_instruct": vs_instruct,
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    if "facts" in per_skill:
+        print(
+            f"base_pretrained facts n={per_skill['facts']['n']} acc={per_skill['facts']['mean']:.3f}",
+            flush=True,
+        )
+
+
+def _method_complete(run_dir: Path, *, tradeoff: bool) -> bool:
+    if not (run_dir / "meta.json").exists() or not (run_dir / "eval.json").exists():
+        return False
+    if tradeoff and not (run_dir / "tradeoff.json").exists():
+        return False
+    return True
+
+
+def seed_complete(out_dir: Path, seed: int, methods: list[dict], budget: str, edit_cfg: dict) -> bool:
+    for method in methods:
+        op = dict(edit_cfg)
+        op.update(method.get("edit") or {})
+        run_dir = _method_run_dir(out_dir, str(method["name"]), budget, seed)
+        if not _method_complete(run_dir, tradeoff=guard_mode(op) == "tradeoff"):
+            return False
+    return bool(methods)
+
+
 def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool, limit: int, only: set[str] | None) -> dict:
     edit_cfg = dict(config.get("edit") or {})
     methods = [dict(method) for method in config.get("methods") or [] if str(method.get("kind", "edit")) == "edit"]
@@ -1164,7 +1277,13 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
             report = json.loads(report_path.read_text())
             print("skip localize; using cached importance map", flush=True)
         else:
-            report = {"skills": {}, "skipped_localize": True}
+            report = {
+                "skills": {
+                    skill: {"components": [], "baseline_logprob": 0.0}
+                    for skill in map_examples
+                },
+                "skipped_localize": True,
+            }
             report_path.write_text(json.dumps(report, indent=2) + "\n")
             print("skip localize (edit.skip_localize)", flush=True)
     elif report_path.exists() and not edit_cfg.get("relocalize"):
@@ -1186,18 +1305,24 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
     score_ledger = PassLedger(max_seq_length=max_length)
     max_new = int(edit_cfg.get("max_new") or edit_cfg.get("max_new_tokens") or 24)
     render_chat = use_chat_template(edit_cfg)
-    print("scoring baseline skills", flush=True)
-    baseline_scores = score_examples(
-        model, tokenizer, val_examples, score_ledger, max_new, use_chat_template=render_chat
-    )
-    run_prompts = [item.prompt for item in examples.get("procedural", []) if item.split == "val"]
-    baseline_scores["run_on"] = run_on_rate(
-        model, tokenizer, run_prompts, score_ledger, max_new, use_chat_template=render_chat
-    )
-    if "facts" in baseline_scores:
-        fact_vals = baseline_scores["facts"]
-        fact_acc = sum(fact_vals) / len(fact_vals) if fact_vals else 0.0
-        print(f"facts baseline n={len(fact_vals)} acc={fact_acc:.3f}", flush=True)
+    baseline_scores_path = cache / "baseline_scores.json"
+    if baseline_scores_path.exists() and not edit_cfg.get("rescore_baseline"):
+        print(f"resume skip baseline scoring seed-{seed} (cache present)", flush=True)
+        baseline_scores = json.loads(baseline_scores_path.read_text())
+    else:
+        print("scoring baseline skills", flush=True)
+        baseline_scores = score_examples(
+            model, tokenizer, val_examples, score_ledger, max_new, use_chat_template=render_chat
+        )
+        run_prompts = [item.prompt for item in examples.get("procedural", []) if item.split == "val"]
+        baseline_scores["run_on"] = run_on_rate(
+            model, tokenizer, run_prompts, score_ledger, max_new, use_chat_template=render_chat
+        )
+        baseline_scores_path.write_text(json.dumps(baseline_scores, indent=2) + "\n")
+        if "facts" in baseline_scores:
+            fact_vals = baseline_scores["facts"]
+            fact_acc = sum(fact_vals) / len(fact_vals) if fact_vals else 0.0
+            print(f"facts baseline n={len(fact_vals)} acc={fact_acc:.3f}", flush=True)
     higher = {skill: skill != "general_ppl" and skill != "run_on" for skill in baseline_scores}
     higher["general_ppl"] = False
     higher["run_on"] = False
@@ -1207,14 +1332,30 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
     eval_limit = int(limit or edit_cfg.get("eval_limit") or eval_cfg.get("limit") or 0)
     baseline_eval = out_dir / "baseline" / "eval.json"
     eval_seconds = 0.0
+    budget = str((config.get("budgets") or [{"name": "edit"}])[0].get("name", "edit"))
     if not skip_eval and not baseline_eval.exists():
         _move(model, torch.device("cpu"))
         eval_seconds += procedural_eval(model_path, baseline_eval, eval_cfg, data_cfg, eval_limit)
         _move(model, device)
 
+    base_cfg = dict(config.get("baselines") or {})
+    if base_cfg.get("include_base"):
+        base_path = str(base_cfg.get("base_model") or "HuggingFaceTB/SmolLM2-135M")
+        _score_base_pretrained(
+            out_dir=out_dir,
+            budget=budget,
+            seed=seed,
+            base_path=base_path,
+            device=device,
+            dtype=dtype,
+            val_examples=val_examples,
+            baseline_scores=baseline_scores,
+            max_new=max_new,
+            run_prompts=run_prompts,
+        )
+
     summaries = []
     saved_snaps: dict[str, dict] = {}
-    budget = str((config.get("budgets") or [{"name": "edit"}])[0].get("name", "edit"))
     for method in methods:
         op = dict(edit_cfg)
         op.update(method.get("edit") or {})
@@ -1243,8 +1384,12 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
                 directions = _fit_directions(model, tokenizer, examples, edit_cfg, ledger)
                 _save_packs(directions, pack_path)
                 (cache / "directions.json").write_text(json.dumps(_plain_directions(directions), indent=2) + "\n")
+        run_dir = _method_run_dir(out_dir, str(method["name"]), budget, seed)
+        if _method_complete(run_dir, tradeoff=guard_mode(op) == "tradeoff"):
+            print(f"resume skip {method['name']} seed-{seed} (outputs present)", flush=True)
+            summaries.append(json.loads((run_dir / "meta.json").read_text()))
+            continue
         print(f"edit {method['name']} op={op.get('op')}", flush=True)
-        run_dir = out_dir / str(method["name"]) / budget / f"seed-{seed}"
         if op.get("op") == "edit_proposer":
             op["card_dir"] = str(run_dir / "cards")
         if op.get("op") == "behaviour_targets":
@@ -1380,6 +1525,7 @@ def execute_seed(config: dict, out_dir: Path, *, dry_run: bool, skip_eval: bool,
 
         summary["facts"] = dict(getattr(load_facts, "stats", {}))
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out_dir / f".seed-{seed}-complete").write_text("ok\n")
     return summary
 
 
@@ -1493,10 +1639,19 @@ def main(argv: list[str] | None = None) -> None:
     out_dir = args.out_dir or Path("experiments/distill/runs") / str(config.get("name") or args.config.stem)
     only = {part.strip() for part in args.only.split(",") if part.strip()} if args.only else None
     seeds = list(config.get("seeds") or [0])
+    edit_cfg = dict(config.get("edit") or {})
+    methods = [dict(method) for method in config.get("methods") or [] if str(method.get("kind", "edit")) == "edit"]
+    if only:
+        methods = [method for method in methods if method["name"] in only]
+    budget = str((config.get("budgets") or [{"name": "edit"}])[0].get("name", "edit"))
     summary = {}
     for seed in seeds:
+        seed = int(seed)
+        if not args.dry_run and seed_complete(out_dir, seed, methods, budget, edit_cfg):
+            print(f"resume skip seed-{seed} (all methods complete)", flush=True)
+            continue
         one = dict(config)
-        one["seeds"] = [int(seed)]
+        one["seeds"] = [seed]
         summary = execute_seed(one, out_dir, dry_run=args.dry_run, skip_eval=args.skip_eval, limit=args.limit, only=only)
     print(json.dumps({key: summary[key] for key in summary if key != "highlights"}, indent=2, default=str))
 

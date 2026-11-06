@@ -166,12 +166,27 @@ def region_swap(model: nn.Module, donor: nn.Module, components: list[Component],
                 o_param.data[:, start:end].mul_(1.0 - alpha).add_(o_src[:, start:end].to(o_param.dtype), alpha=alpha)
                 changed.extend([q_name, o_name])
                 continue
+            if comp.kind == "attn":
+                attn_names = (
+                    f"layers.{comp.layer}.self_attn.q_proj.weight",
+                    f"layers.{comp.layer}.self_attn.k_proj.weight",
+                    f"layers.{comp.layer}.self_attn.v_proj.weight",
+                    f"layers.{comp.layer}.self_attn.o_proj.weight",
+                    f"layers.{comp.layer}.input_layernorm.weight",
+                )
+                for suffix in attn_names:
+                    name, param = _param(model, suffix)
+                    _mix(param.data, donor_params[name].data, alpha)
+                    changed.append(name)
+                continue
             needle = f"layers.{comp.layer}."
+            post_norm = f"layers.{comp.layer}.post_attention_layernorm.weight"
             for name, param in model.named_parameters():
                 if needle not in name:
                     continue
-                if comp.kind == "mlp" and ".mlp." not in name:
-                    continue
+                if comp.kind == "mlp":
+                    if ".mlp." not in name and not name.endswith(post_norm):
+                        continue
                 _mix(param.data, donor_params[name].data, alpha)
                 changed.append(name)
     return changed
