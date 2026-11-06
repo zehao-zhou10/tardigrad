@@ -39,7 +39,7 @@ from tardigrad.circuits.fine_stage_b import (  # noqa: E402
     train_fine_target_set,
     units_from_names,
 )
-from tardigrad.circuits.metrics import bootstrap_ci
+from tardigrad.circuits.metrics import bootstrap_ci, bootstrap_ci_clustered
 from tardigrad.edit.accounting import PassLedger
 from tardigrad.edit.components import restore_state, snapshot_state
 from tardigrad.primitives.step_metrics import (
@@ -308,15 +308,23 @@ def _step_metrics(records: list[dict[str, Any]], *, seed: int) -> dict[str, Any]
     by_type: dict[str, list[float]] = {}
     for row in step_rows:
         by_type.setdefault(str(row["primitive"]), []).append(float(row["correct"]))
+    step_clusters = [int(row.get("example", index)) for index, row in enumerate(step_rows)]
+    by_type_clusters: dict[str, list[int]] = {}
+    for index, row in enumerate(step_rows):
+        by_type_clusters.setdefault(str(row["primitive"]), []).append(int(row.get("example", index)))
     return {
         "step": step_values,
         "episode": episode_values,
         "by_type": by_type,
         "summary": {
-            "step_accuracy": bootstrap_ci(step_values, seed=seed),
+            "step_accuracy": bootstrap_ci_clustered(
+                step_values, step_clusters, seed=seed
+            ),
             "episode_accuracy": bootstrap_ci(episode_values, seed=seed + 1),
             "step_accuracy_by_type": {
-                kind: bootstrap_ci(values, seed=seed + 2 + index)
+                kind: bootstrap_ci_clustered(
+                    values, by_type_clusters.get(kind, []), seed=seed + 2 + index
+                )
                 for index, (kind, values) in enumerate(sorted(by_type.items()))
             },
             "n_step_tokens": len(step_values),

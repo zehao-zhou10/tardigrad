@@ -117,8 +117,37 @@ def build_label_free_splits(
         for item in items:
             if item.split == "held_out_eval":
                 forbidden.append(f"{item.prompt} {item.answer}")
-    cleaned: dict[str, list[SkillExample]] = {}
+
+    # Exact-prompt disjointness. The n-gram scrub below cannot see short
+    # synthetic prompts, and some generators draw from a handful of values:
+    # commitment/words produced only 8 distinct prompts, so 7 of 10 "held-out"
+    # items were prompts the model had already seen in discovery. Held-out rows
+    # are deduplicated by prompt, and any row whose prompt survives in another
+    # pool is dropped from that pool.
+    held_prompts = {
+        item.prompt
+        for items in rows.values()
+        for item in items
+        if item.split == "held_out_eval"
+    }
+    pruned: dict[str, list[SkillExample]] = {}
+    seen_held: set[str] = set()
     for skill, items in rows.items():
+        kept: list[SkillExample] = []
+        for item in items:
+            if item.split == "held_out_eval":
+                if item.prompt in seen_held:
+                    continue
+                seen_held.add(item.prompt)
+                kept.append(item)
+            elif item.prompt in held_prompts:
+                continue  # would leak a held-out prompt into discovery
+            else:
+                kept.append(item)
+        pruned[skill] = kept
+
+    cleaned: dict[str, list[SkillExample]] = {}
+    for skill, items in pruned.items():
         cleaned[skill] = decontaminate_skill_rows(items, forbidden, ngram=8)
     return cleaned
 

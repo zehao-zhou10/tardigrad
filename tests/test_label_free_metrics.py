@@ -254,3 +254,36 @@ def test_ari_differs_for_different_seeds():
     lb = assignments_from_clusters(b)
     assert 0.0 <= adjusted_rand_index(la, lb) <= 1.0
     assert 0.0 <= cluster_pair_jaccard(la, lb) <= 1.0
+
+
+def test_clustered_bootstrap_is_wider_than_row_bootstrap():
+    """Rows within an episode are correlated; resampling rows alone is too narrow."""
+    from tardigrad.circuits.metrics import bootstrap_ci, bootstrap_ci_clustered
+
+    # 10 episodes, 5 identical rows each: true variability is between episodes.
+    values: list[float] = []
+    clusters: list[int] = []
+    pattern = [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for episode in range(10):
+        hit = pattern[episode]
+        for _ in range(5):
+            values.append(hit)
+            clusters.append(episode)
+    row = bootstrap_ci(values, seed=3)
+    clustered = bootstrap_ci_clustered(values, clusters, seed=3)
+    assert clustered["mean"] == row["mean"]
+    assert clustered["n_clusters"] == 10
+    row_width = row["hi"] - row["lo"]
+    clustered_width = clustered["hi"] - clustered["lo"]
+    # Perfectly correlated rows: the row bootstrap acts as if n=50.
+    assert clustered_width > row_width
+
+
+def test_clustered_bootstrap_rejects_length_mismatch():
+    from tardigrad.circuits.metrics import bootstrap_ci_clustered
+
+    try:
+        bootstrap_ci_clustered([1.0, 0.0], [1], seed=0)
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError")
