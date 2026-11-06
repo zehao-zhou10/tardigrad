@@ -178,6 +178,26 @@ def run_steering_sweep(
         )
     emit("steering_acts_captured", n=len(act_cache))
 
+    # Reasoning accuracy per alpha (generation-based exact match). The Stage B
+    # reasoning block used n=12 and the base model scored 0.0, so it had no
+    # headroom; this measures the dial against a real reasoning readout.
+    reasoning_cfg = dict(cfg.get("reasoning") or {})
+    reasoning_examples = []
+    if int(reasoning_cfg.get("n_per_skill") or 0) > 0:
+        try:
+            from tardigrad.edit.data import load_skills
+
+            loaded = load_skills(
+                list(reasoning_cfg.get("skills") or ["procedural", "gsm8k", "arc"]),
+                n_train=0,
+                n_val=int(reasoning_cfg.get("n_per_skill") or 0),
+                seed=int(reasoning_cfg.get("seed") or 0),
+            )
+            reasoning_examples = [row for rows in loaded.values() for row in rows]
+            emit("steering_reasoning_ready", n=len(reasoning_examples))
+        except Exception as exc:
+            emit("steering_reasoning_skipped", error=f"{type(exc).__name__}: {exc}")
+
     alphas = _alphas(cfg.get("alphas"))
     rows: list[dict[str, Any]] = []
     guard_base = guard_metrics(model, tokenizer, cfg, ledger, max_length=max_length, device=device)
@@ -231,8 +251,33 @@ def run_steering_sweep(
             if preds_all
             else None
         )
+        reasoning_scores = None
+        if reasoning_examples:
+            try:
+                from experiments.distill.edit_factor import score_examples
+
+                was_r = model.training
+                model.eval()
+                try:
+                    with torch.no_grad(), patch_fine_units(model, guard_patches, units, bases):
+                        grouped = score_examples(
+                            model,
+                            tokenizer,
+                            reasoning_examples,
+                            ledger,
+                            int(reasoning_cfg.get("max_new") or 8),
+                        )
+                finally:
+                    model.train(was_r)
+                flat = [float(v) for values in grouped.values() for v in values]
+                if flat:
+                    reasoning_scores = bootstrap_ci(flat, seed=202)
+                    reasoning_scores["n"] = len(flat)
+            except Exception as exc:
+                reasoning_scores = {"error": f"{type(exc).__name__}: {exc}"}
         row = {
             "alpha": alpha,
+            "reasoning_accuracy": reasoning_scores,
             "step_accuracy": bootstrap_ci(accs, seed=101) if accs else None,
             "n_step_tokens": len(preds_all),
             "distinct_predictions": distinct_predictions,

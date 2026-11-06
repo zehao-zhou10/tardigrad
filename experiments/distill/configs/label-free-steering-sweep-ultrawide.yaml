@@ -22,3 +22,11 @@ guard:
   n_facts: 40
   n_ppl: 16
   max_new: 8
+
+# Generation-based reasoning readout per alpha; Stage B's was n=12 and scored
+# 0.0 at the base model, so it could not detect anything.
+reasoning:
+  n_per_skill: 12
+  skills: [procedural, gsm8k, arc]
+  max_new: 8
+  seed: 0
