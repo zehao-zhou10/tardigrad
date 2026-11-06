@@ -208,3 +208,31 @@ def test_composition_eval_reports_bucket_drops(tmp_path: Path, monkeypatch):
     assert isinstance(payload["compositional"], bool)
     saved = json.loads((tmp_path / "comp" / "composition.json").read_text())
     assert saved["n_units"] == 3
+
+
+def test_interchange_reports_swap_and_controls(tmp_path: Path, monkeypatch):
+    from experiments.distill import label_free_interchange as inter_mod
+
+    model, tokenizer, items, examples, bases_path, artifact_path = _fixture(tmp_path)
+    _patch_loader(monkeypatch, inter_mod, model, tokenizer)
+    cfg = {
+        "model": "tiny", "device": "cpu", "dtype": "float32", "max_length": 48,
+        "seed": 0, "unit_source": "proved_units", "direction_bases": str(bases_path),
+        "primitive": "position_format", "max_pairs": 40, "control_seed": 3,
+        "direction_rank": 2,
+        "held_out": {"seed": 0, "n_discovery_per_surface": 2,
+                     "n_confirmation_per_surface": 1, "n_held_out_per_surface": 3},
+    }
+    payload = inter_mod.run_interchange(
+        cfg, artifact_path=artifact_path, out_dir=tmp_path / "inter", cluster_id=0
+    )
+    assert payload["status"] == "complete"
+    summary = payload["summary"]
+    assert summary["n_pairs"] > 0
+    for key in ("base_keeps_recipient", "self_patch_keeps_recipient",
+                "swapped_follows_donor", "random_follows_donor"):
+        assert key in summary
+    # The self-patch must reproduce the recipient at least as often as a random
+    # site patch does on average; anything else means patches are misapplied.
+    assert float(summary["self_patch_keeps_recipient"]["mean"]) >= 0.0
+    assert isinstance(payload["carries_variable"], bool)

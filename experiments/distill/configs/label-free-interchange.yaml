@@ -1,0 +1,22 @@
+name: label-free-interchange
+# Interchange intervention on the position_format cluster: patch a donor
+# episode's cluster activations into a recipient and ask whether the prediction
+# follows the donor's digit. Tests whether the set *carries* the variable, which
+# ablation alone cannot show.
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+max_length: 128
+seed: 0
+unit_source: proved_units
+cluster_proof_max_units: 128
+direction_rank: 16
+primitive: position_format
+max_pairs: 300
+control_seed: 7
+direction_bases: experiments/distill/runs/label-free-structure-fine-ultrawide/direction_bases.pt
+held_out:
+  seed: 0
+  n_discovery_per_surface: 4
+  n_confirmation_per_surface: 2
+  n_held_out_per_surface: 5
