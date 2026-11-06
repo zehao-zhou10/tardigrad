@@ -46,12 +46,11 @@ VARIANTS = ("base", "three", "four", "spaced", "reversed")
 
 def _variant_episode(rng: random.Random, variant: str, split: str) -> SkillExample:
     if variant == "base":
-        value = rng.randint(10, 99)
-        steps = [
-            StepRecord("position_format", str(value % 10), str((value % 10 + 1) % 10)),
-            StepRecord("position_format", str(value // 10), str((value // 10 + 1) % 10)),
-        ]
-        prompt = f"Write {value} column by column. ones digit then tens digit."
+        # Use the exact generator the cluster was discovered on, otherwise the
+        # control silently becomes a different task (it scored 0.125 vs 0.35).
+        from tardigrad.primitives.suites import _episode_position_format
+
+        return _episode_position_format(rng, split, rng.choice(("digits", "words", "code")))
     elif variant in ("three", "four"):
         width = 3 if variant == "three" else 4
         value = rng.randint(10 ** (width - 1), 10**width - 1)

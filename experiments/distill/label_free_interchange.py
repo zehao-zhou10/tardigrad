@@ -146,11 +146,11 @@ def run_interchange(
                     don_prefix, donor_gold, _ = don_targets[index]
                     if len(rec_prefix) != len(don_prefix) or donor_gold == rec_gold:
                         continue
-                    donor_acts = capture_fine_activations(model, torch.tensor(don_prefix, dtype=torch.long), units, bases)
-                    donor_random = capture_fine_activations(
-                        model, torch.tensor(don_prefix, dtype=torch.long), random_units, bases
-                    )
-                    self_acts = capture_fine_activations(model, torch.tensor(rec_prefix, dtype=torch.long), units, bases)
+                    donor_ids = torch.tensor(don_prefix, dtype=torch.long, device=device)
+                    rec_ids = torch.tensor(rec_prefix, dtype=torch.long, device=device)
+                    donor_acts = capture_fine_activations(model, donor_ids, units, bases)
+                    donor_random = capture_fine_activations(model, donor_ids, random_units, bases)
+                    self_acts = capture_fine_activations(model, rec_ids, units, bases)
                     base_pred = _predict(model, rec_prefix, device)
                     donor_pred = _predict(model, don_prefix, device)
                     swapped = _predict(model, rec_prefix, device, donor_acts, units, bases)

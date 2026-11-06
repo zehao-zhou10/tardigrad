@@ -59,6 +59,25 @@ def _composed_steps(value: int, surface: str) -> list[StepRecord]:
     ]
 
 
+def neutral_episode(rng: random.Random, split: str, surface: str) -> SkillExample:
+    """Same shape and length as a composed episode, but with no format steps.
+
+    The ``post_format`` bucket sits at steps 3-4, while ``pre_format`` is step 0,
+    so comparing those two confounds adjacency with position. This variant puts
+    the same kinds of step at the same positions with the format steps replaced
+    by retrievals, giving a position-matched control.
+    """
+    value = rng.randint(10, 99)
+    steps = [
+        StepRecord("retrieval", str(value), str(value + 1)),
+        StepRecord("retrieval", str(value), str(value + 1)),
+        StepRecord("retrieval", str(value), str(value + 1)),
+        StepRecord("retrieval", str(value), str(value + 1)),
+        StepRecord("commitment", str(value), str(value + 1)),
+    ]
+    return episode_row("composed", surface, split, _prompt_for(value, surface), steps)
+
+
 def composed_episode(rng: random.Random, split: str, surface: str) -> SkillExample:
     value = rng.randint(10, 99)
     steps = _composed_steps(value, surface)

@@ -37,7 +37,11 @@ from tardigrad.circuits.fine_stage_b import load_direction_bases, units_from_nam
 from tardigrad.circuits.fine_units import fine_unit_means, patch_fine_units
 from tardigrad.circuits.metrics import bootstrap_ci
 from tardigrad.edit.accounting import PassLedger
-from tardigrad.primitives.composition import build_composed_examples, step_buckets
+from tardigrad.primitives.composition import (
+    build_composed_examples,
+    neutral_episode,
+    step_buckets,
+)
 from tardigrad.primitives.steps import join_targets, steps_from_meta
 
 from experiments.distill.eval_guard import guard_metrics
@@ -105,6 +109,15 @@ def run_composition_eval(
     discovery_examples, held_examples = build_composed_examples(
         seed=seed, n_discovery_per_surface=n_discovery, n_held_out_per_surface=n_held
     )
+    import random as _random
+    from tardigrad.primitives.composition import COMPOSED_SURFACES as _SURFACES
+
+    _rng = _random.Random(seed + 900)
+    neutral_examples = [
+        neutral_episode(_rng, "held_out_eval", surface)
+        for surface in _SURFACES
+        for _ in range(max(1, n_held))
+    ]
     if not held_examples:
         raise ValueError("no composed held-out episodes")
     if not discovery_examples:
@@ -150,6 +163,28 @@ def run_composition_eval(
         model.train(was)
     emit("composition_scored", n_steps=len(records))
 
+    # Position-matched control: same step positions, no format steps anywhere.
+    neutral_records: list[dict[str, Any]] = []
+    was2 = model.training
+    model.eval()
+    try:
+        for example in neutral_examples:
+            steps = steps_from_meta(example.meta)
+            for index, (prefix, gold) in enumerate(_targets(tokenizer, example, max_length)):
+                if index < 3:
+                    continue  # positions 3-4 match the post_format bucket
+                ids = torch.tensor(prefix, dtype=torch.long, device=device).unsqueeze(0)
+                with torch.no_grad():
+                    intact_n = int(model(input_ids=ids).logits[0, -1].argmax(dim=-1).item())
+                with torch.inference_mode(), patch_fine_units(model, patches, units, bases):
+                    ablated_n = int(model(input_ids=ids).logits[0, -1].argmax(dim=-1).item())
+                neutral_records.append(
+                    {"primitive": steps[index].primitive, "bucket": "neutral_matched",
+                     "intact": float(intact_n == gold), "ablated": float(ablated_n == gold)}
+                )
+    finally:
+        model.train(was2)
+
     def summarise(rows: list[dict[str, Any]], *, seed_value: int) -> dict[str, Any]:
         intact = [row["intact"] for row in rows]
         ablated = [row["ablated"] for row in rows]
@@ -161,8 +196,11 @@ def run_composition_eval(
             "drop": bootstrap_ci(deltas, seed=seed_value + 2),
         }
 
-    by_bucket = {bucket: summarise([row for row in records if row["bucket"] == bucket], seed_value=11)
-                 for bucket in ("format", "post_format", "pre_format")}
+    all_records = records + neutral_records
+    by_bucket = {
+        bucket: summarise([row for row in all_records if row["bucket"] == bucket], seed_value=11)
+        for bucket in ("format", "post_format", "pre_format", "neutral_matched")
+    }
     by_primitive: dict[str, Any] = {}
     for primitive in sorted({row["primitive"] for row in records}):
         by_primitive[primitive] = summarise(
@@ -181,9 +219,8 @@ def run_composition_eval(
         model.train(was)
 
     post = float(by_bucket["post_format"]["drop"]["mean"])
-    pre = float(by_bucket["pre_format"]["drop"]["mean"])
-    hit = abs(post) + abs(pre)
-    compositional = bool(hit > 0 and post > 2 * abs(pre) and post > 0.05)
+    neutral = float(by_bucket["neutral_matched"]["drop"]["mean"])
+    compositional = bool(post > 0.05 and post > neutral + 0.05)
 
     payload = {
         "ok": True,
@@ -198,11 +235,12 @@ def run_composition_eval(
         "by_primitive": by_primitive,
         "guard": {"baseline": guard_base, "cluster_ablated": guard_ablated},
         "post_format_drop": post,
-        "pre_format_drop": pre,
+        "pre_format_drop": float(by_bucket["pre_format"]["drop"]["mean"]),
+        "neutral_matched_drop": neutral,
         "compositional": compositional,
     }
     _write_json(path, payload)
-    emit("composition_done", post_drop=round(post, 4), pre_drop=round(pre, 4),
+    emit("composition_done", post_drop=round(post, 4), neutral_drop=round(neutral, 4),
          compositional=compositional)
     return payload
 
