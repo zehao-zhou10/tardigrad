@@ -525,22 +525,34 @@ def patch_fine_units(
 
     def mlp_post(layer):
         def post(module, args, output):
+            units = by_mlp.get(layer, [])
+            if not units:
+                return output
             hidden = _hidden(output)
-            updated = hidden.clone()
-            width = int(updated.shape[-2])
-            for unit in by_mlp.get(layer, []):
+            # Every coefficient is measured on the ORIGINAL hidden and the
+            # corrections are summed before a single write. Measuring against
+            # an already-patched tensor makes a two-unit site order dependent,
+            # and patching a unit with its own captured value then fails to
+            # reproduce the input (logit shift ~0.25).
+            base = hidden.float()
+            width = int(base.shape[-2])
+            delta = None
+            for unit in units:
                 basis = _basis_for(unit, bases)
                 if basis is None:
                     continue
                 direction = basis.directions[int(unit.index)].to(
-                    device=updated.device, dtype=updated.dtype
+                    device=base.device, dtype=base.dtype
                 )
-                coefficient = (updated * direction).sum(dim=-1)
+                coefficient = (base * direction).sum(dim=-1)
                 target = _as_positions(
-                    patches[unit.name], width, device=updated.device, dtype=updated.dtype
+                    patches[unit.name], width, device=base.device, dtype=base.dtype
                 )
-                updated = updated + (target - coefficient).unsqueeze(-1) * direction
-            return _replace_hidden(output, updated)
+                term = (target - coefficient).unsqueeze(-1) * direction
+                delta = term if delta is None else delta + term
+            if delta is None:
+                return output
+            return _replace_hidden(output, (base + delta).to(hidden.dtype))
 
         return post
 
@@ -559,20 +571,22 @@ def patch_fine_units(
                 return output
             source = hidden.float()
             original = source[..., start:end] @ weight.transpose(0, 1)
-            contribution = original.clone()
-            width = int(contribution.shape[-2])
+            width = int(original.shape[-2])
+            delta = None
             for unit in by_head.get((layer, head), []):
                 basis = _basis_for(unit, bases)
                 if basis is None:
                     continue
                 direction = basis.directions[int(unit.index)].to(
-                    device=contribution.device, dtype=contribution.dtype
+                    device=original.device, dtype=original.dtype
                 )
-                coefficient = (contribution * direction).sum(dim=-1)
+                coefficient = (original * direction).sum(dim=-1)
                 target = _as_positions(
-                    patches[unit.name], width, device=contribution.device, dtype=contribution.dtype
+                    patches[unit.name], width, device=original.device, dtype=original.dtype
                 )
-                contribution = contribution + (target - coefficient).unsqueeze(-1) * direction
+                term = (target - coefficient).unsqueeze(-1) * direction
+                delta = term if delta is None else delta + term
+            contribution = original if delta is None else original + delta
             hidden_out = _hidden(output)
             patched = hidden_out + (contribution - original).to(hidden_out.dtype)
             return _replace_hidden(output, patched)
