@@ -183,6 +183,8 @@ def run_steering_sweep(
     guard_base = guard_metrics(model, tokenizer, cfg, ledger, max_length=max_length, device=device)
     for alpha in alphas:
         accs: list[float] = []
+        preds_all: list[int] = []
+        golds_all: list[int] = []
         for entry in act_cache:
             batch = entry["batch"]
             clean = entry["clean"]
@@ -201,7 +203,10 @@ def run_steering_sweep(
                 for prefix, gold in entry["targets"]:
                     ids = torch.tensor(prefix, dtype=torch.long, device=device).unsqueeze(0)
                     logits = model(input_ids=ids).logits[0, -1]
-                    preds.append(float(int(logits.argmax(dim=-1).item()) == gold))
+                    predicted = int(logits.argmax(dim=-1).item())
+                    preds.append(float(predicted == gold))
+                    preds_all.append(predicted)
+                    golds_all.append(int(gold))
                 if preds:
                     accs.append(sum(preds) / len(preds))
             entry.setdefault("scores", {})[alpha] = score
@@ -220,9 +225,20 @@ def run_steering_sweep(
                 )
         finally:
             model.train(was_training)
+        distinct_predictions = len(set(preds_all))
+        top_prediction_share = (
+            max((preds_all.count(token) for token in set(preds_all)), default=0) / len(preds_all)
+            if preds_all
+            else None
+        )
         row = {
             "alpha": alpha,
             "step_accuracy": bootstrap_ci(accs, seed=101) if accs else None,
+            "n_step_tokens": len(preds_all),
+            "distinct_predictions": distinct_predictions,
+            "top_prediction_share": top_prediction_share,
+            "predictions": preds_all,
+            "golds": golds_all,
             "guard": guard,
             "n_episodes": len(accs),
         }
@@ -237,9 +253,15 @@ def run_steering_sweep(
         rows,
         key=lambda r: float((r.get("step_accuracy") or {}).get("mean") or 0.0),
     )
+    collapsed = [
+        r["alpha"]
+        for r in rows
+        if r.get("top_prediction_share") is not None and r["top_prediction_share"] >= 0.95
+    ]
     payload = {
         "ok": True,
         "status": "complete",
+        "collapsed_alphas": collapsed,
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "artifact": str(artifact_path),
         "cluster_id": int(cluster_id),
