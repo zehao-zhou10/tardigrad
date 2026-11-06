@@ -36,9 +36,6 @@ tar -C "$PWD" \
   | docker run --rm -i -v "$VOL":/work alpine \
       sh -c 'mkdir -p /work && tar -xf - -C /work'
 
-GIT_HASH="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-export TARDIGRAD_GIT_HASH="$GIT_HASH"
-
 TTY=()
 if [ -t 0 ]; then TTY=(-it); fi
 
@@ -51,17 +48,14 @@ docker run --rm "${TTY[@]}" \
   -w /work \
   -e HF_HOME=/work/.cache/huggingface \
   -e PYTHONUNBUFFERED=1 \
-  -e TARDIGRAD_GIT_HASH="${TARDIGRAD_GIT_HASH}" \
   "$IMAGE" "$@"
 rc=$?
 set -e
 
 # Results -> host.  Best-effort: a failed copy should not hide the run status.
-# TARDIGRAD_DISTILL_SYNC_RUNS limits the copy. The volume also holds older runs.
 mkdir -p experiments/distill
-SYNC_RUNS="${TARDIGRAD_DISTILL_SYNC_RUNS:-experiments/distill/runs}"
 docker run --rm -v "$VOL":/work alpine \
-  sh -c "cd /work && tar -cf - ${SYNC_RUNS} experiments/distill/data 2>/dev/null" 2>/dev/null \
+  sh -c 'cd /work && tar -cf - experiments/distill/runs experiments/distill/data 2>/dev/null' 2>/dev/null \
   | tar -C "$PWD" -xf - 2>/dev/null || true
 
 exit "$rc"

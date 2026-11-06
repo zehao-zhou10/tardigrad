@@ -15,10 +15,6 @@ distill = [
     "accelerate>=1.0",
     "safetensors>=0.4",
     "sentencepiece>=0.2",
-    "trl>=0.7.0",
-    "lm-eval>=0.4.4",
-    "langdetect>=1.0.9",
-    "immutabledict>=4.2.0",
 ]
 export = ["gguf>=0.10"]
 serve = ["fastapi>=0.115", "uvicorn>=0.32"]
