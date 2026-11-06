@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Overnight cross-architecture replication of the position_format cluster.
+# Overnight run: composition test first, then cross-architecture replication.
 #
-#   1. Pythia-160M   (GPTNeoX, plain decoder)  wide discovery, 1500 units
-#   2. Falcon-H1-90M (parallel Mamba2 hybrid)  wide discovery, 1500 units
-#   3. Pythia-160M   ultrawide discovery, 6000 units, if time remains
+#   1. composition  - does the format cluster reach the steps that follow it?
+#                     (composed episodes; the test the pipeline never had)
+#   2. pythia-wide  - replication on a different architecture (GPTNeoX, 160M)
+#   3. 360m-wide    - scale arm on the same tokenizer (SmolLM2-360M)
+#   4. pythia-ultra - depth pass if time remains, resumable from its checkpoint
 #
-# Wide is the right first depth: on SmolLM2-135M the wide run already found the
-# cluster with a necessity gap of 4.50 whose CI excluded zero, in about 90
-# minutes. Ultrawide is a later depth pass, and resumable from its checkpoint.
+# Falcon-H1 is deliberately not in this chain: its Mamba2 branch is outside the
+# unit vocabulary, so a null result there is ambiguous. It stays as a stress
+# test config for later.
 #
 # Every stage holds the repo-wide GPU lock and resumes from a fixed out-dir.
 set -euo pipefail
@@ -30,6 +32,7 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 RUNS="experiments/distill/runs"
 CONFIGS="experiments/distill/configs"
 LOG_DIR="$RUNS/label-free-chain-logs"
+REPORT="$RUNS/label-free-structure-fine-ultrawide/label_free_report.json"
 mkdir -p "$LOG_DIR"
 
 log() { echo "[$(date -Iseconds)] $*" | tee -a "$LOG_DIR/cross-arch.log"; }
@@ -47,18 +50,28 @@ run_discovery() {
   return 0
 }
 
-log "cross-arch chain start pid=$$ host=$(hostname)"
+log "overnight chain start pid=$$ host=$(hostname)"
 
+# 1. composition test on the existing SmolLM2-135M cluster
+mkdir -p "$RUNS/label-free-composition-eval"
+log "composition start out=$RUNS/label-free-composition-eval"
+timeout "${COMPOSITION_TIMEOUT:-45m}" "$PYTHON_BIN" -u -m experiments.distill.label_free_composition_eval \
+  --config "$CONFIGS/label-free-composition-eval.yaml" \
+  --artifact "$REPORT" --cluster-id 0 \
+  --out-dir "$RUNS/label-free-composition-eval" 2>&1 | tee -a "$LOG_DIR/composition.log" || true
+log "composition stage finished"
+
+# 2-4. model spread
 run_discovery pythia-wide "${PYTHIA_WIDE_TIMEOUT:-3h}" \
   "$CONFIGS/label-free-structure-fine-pythia-160m-wide.yaml" \
   "$RUNS/label-free-structure-fine-pythia-160m-wide"
 
-run_discovery falcon-wide "${FALCON_WIDE_TIMEOUT:-3h}" \
-  "$CONFIGS/label-free-structure-fine-falcon-h1-90m-wide.yaml" \
-  "$RUNS/label-free-structure-fine-falcon-h1-90m-wide"
+run_discovery smollm2-360m-wide "${SMOLLM360_WIDE_TIMEOUT:-3h}" \
+  "$CONFIGS/label-free-structure-fine-smollm2-360m-wide.yaml" \
+  "$RUNS/label-free-structure-fine-smollm2-360m-wide"
 
-run_discovery pythia-ultrawide "${PYTHIA_ULTRAWIDE_TIMEOUT:-4h}" \
+run_discovery pythia-ultrawide "${PYTHIA_ULTRAWIDE_TIMEOUT:-2h}" \
   "$CONFIGS/label-free-structure-fine-pythia-160m.yaml" \
   "$RUNS/label-free-structure-fine-pythia-160m"
 
-log "cross-arch chain done"
+log "overnight chain done"

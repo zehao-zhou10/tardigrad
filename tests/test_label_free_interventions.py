@@ -167,3 +167,44 @@ def test_guard_metrics_disabled_and_shape(tmp_path: Path):
     model, tokenizer = _tiny_model_and_tokenizer()
     off = guard_metrics(model, tokenizer, {"guard": {"enabled": False}})
     assert off == {"skipped": True}
+
+
+def test_composition_buckets_put_format_steps_between_controls():
+    from tardigrad.primitives.composition import build_composed_split, step_buckets
+    from tardigrad.primitives.steps import steps_from_meta
+
+    episodes = build_composed_split(seed=0, n_discovery_per_surface=1, n_held_out_per_surface=2)
+    assert episodes
+    for example in episodes:
+        steps = steps_from_meta(example.meta)
+        buckets = step_buckets(steps)
+        assert len(buckets) == len(steps)
+        # A non-format step must exist before the format steps and after them.
+        assert "pre_format" in buckets and "post_format" in buckets and "format" in buckets
+        first_format = buckets.index("format")
+        assert buckets[:first_format].count("format") == 0
+        assert any(step.primitive != "position_format" for step in steps[first_format:])
+
+
+def test_composition_eval_reports_bucket_drops(tmp_path: Path, monkeypatch):
+    from experiments.distill import label_free_composition_eval as comp_mod
+
+    model, tokenizer, items, examples, bases_path, artifact_path = _fixture(tmp_path)
+    _patch_loader(monkeypatch, comp_mod, model, tokenizer)
+    cfg = {
+        "model": "tiny", "device": "cpu", "dtype": "float32", "max_length": 48,
+        "seed": 0, "unit_source": "proved_units",
+        "direction_bases": str(bases_path),
+        "composition": {"seed": 0, "n_discovery_per_surface": 2, "n_held_out_per_surface": 2},
+        "guard": {"enabled": False},
+    }
+    payload = comp_mod.run_composition_eval(
+        cfg, artifact_path=artifact_path, out_dir=tmp_path / "comp", cluster_id=0
+    )
+    assert payload["status"] == "complete"
+    for bucket in ("format", "post_format", "pre_format"):
+        assert bucket in payload["by_bucket"]
+        assert payload["by_bucket"][bucket]["n"] > 0
+    assert isinstance(payload["compositional"], bool)
+    saved = json.loads((tmp_path / "comp" / "composition.json").read_text())
+    assert saved["n_units"] == 3

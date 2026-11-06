@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Does the format cluster reach other steps? The composition test.
+
+The published metric scores each step with a gold prefix, so a format error can
+never propagate, and every label-free episode is single-primitive, so no format
+step ever precedes another kind of step. Both facts make the "building block"
+hypothesis untestable - ``downstream_of_format`` came back empty.
+
+This driver uses composed episodes (``tardigrad.primitives.composition``) where
+the chain is ``retrieval -> format -> format -> retrieval -> commitment``. Every
+episode therefore contains a non-format step *before* any format step
+(``pre_format``, the within-episode control) and non-format steps *after* the
+format steps (``post_format``).
+
+For each scored step it compares the intact model with the cluster
+mean-ablated, and reports the drop per bucket:
+
+* a building block predicts a clear drop on ``post_format``,
+* a local formatter predicts a drop only on ``format`` and ~0 on both others.
+
+Guard metrics are recorded before and after ablation so a fluency regression
+cannot masquerade as a compositional effect.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+import yaml
+
+from tardigrad.circuits.fine_stage_b import load_direction_bases, units_from_names
+from tardigrad.circuits.fine_units import fine_unit_means, patch_fine_units
+from tardigrad.circuits.metrics import bootstrap_ci
+from tardigrad.edit.accounting import PassLedger
+from tardigrad.primitives.composition import build_composed_examples, step_buckets
+from tardigrad.primitives.steps import join_targets, steps_from_meta
+
+from experiments.distill.eval_guard import guard_metrics
+from experiments.distill.label_free_cluster_recheck import _load_model, _write_json
+
+
+def _targets(tokenizer, example, max_length: int) -> list[tuple[list[int], int]]:
+    from experiments.distill.edit_factor import _fit_pair
+
+    steps = steps_from_meta(example.meta)
+    out: list[tuple[list[int], int]] = []
+    for index in range(len(steps)):
+        full, _ = _fit_pair(tokenizer, example.prompt, join_targets(steps[: index + 1]), int(max_length))
+        if len(full) >= 2:
+            out.append((full[:-1], int(full[-1])))
+    return out
+
+
+def run_composition_eval(
+    cfg: dict,
+    *,
+    artifact_path: Path,
+    out_dir: Path,
+    cluster_id: int,
+    progress=None,
+) -> dict[str, Any]:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "composition.json"
+
+    def emit(stage: str, **fields: Any) -> None:
+        if progress is not None:
+            progress(stage, **fields)
+
+    artifact = json.loads(Path(artifact_path).read_text())
+    cluster = list(artifact.get("clusters") or [])[cluster_id]
+    unit_source = str(cfg.get("unit_source") or "proved_units")
+    limit = int(cfg.get("cluster_proof_max_units") or 0)
+    names = list(cluster.get(unit_source) or cluster.get("units") or [])
+    if limit > 0:
+        names = names[:limit]
+    units = units_from_names([str(name) for name in names])
+
+    device = torch.device(str(cfg.get("device") or "cuda"))
+    dtype = getattr(torch, str(cfg.get("dtype") or "bfloat16"), torch.bfloat16)
+    model_name = str(cfg.get("model") or "HuggingFaceTB/SmolLM2-135M")
+    emit("composition_model_load_start", model=model_name)
+    model, tokenizer = _load_model(model_name, device, dtype)
+    emit("composition_model_load_done")
+
+    bases = load_direction_bases(
+        Path(str(cfg.get("direction_bases") or (Path(artifact_path).parent / "direction_bases.pt")))
+    )
+    max_length = int(cfg.get("max_length") or 128)
+    data_cfg = dict(cfg.get("composition") or {})
+    seed = int(data_cfg.get("seed") or cfg.get("seed") or 0)
+    n_discovery = int(data_cfg.get("n_discovery_per_surface") or 8)
+    n_held = int(data_cfg.get("n_held_out_per_surface") or 10)
+
+    from tardigrad.edit.localize import TokenBatch  # noqa: F401  (typing only)
+    from tardigrad.primitives.tokenize import (  # noqa: F401
+        expand_batches_all_step_targets,
+    )
+
+    discovery_examples, held_examples = build_composed_examples(
+        seed=seed, n_discovery_per_surface=n_discovery, n_held_out_per_surface=n_held
+    )
+    if not held_examples:
+        raise ValueError("no composed held-out episodes")
+    if not discovery_examples:
+        raise ValueError("composed discovery episodes are needed for the mean anchor")
+    emit("composition_data_ready", discovery=len(discovery_examples), held_out=len(held_examples))
+
+    # Mean anchor from composed DISCOVERY episodes, i.e. the same distribution.
+    from experiments.distill.edit_factor import tokenize_example
+
+    discovery_batches = [
+        tokenize_example(tokenizer, example, max_length) for example in discovery_examples
+    ]
+    means = fine_unit_means(model, discovery_batches, units, bases)
+    patches = {unit.name: means[unit.name] for unit in units if unit.name in means}
+    emit("composition_means_done", n_units=len(patches))
+
+    ledger = PassLedger()
+    records: list[dict[str, Any]] = []
+    was = model.training
+    model.eval()
+    try:
+        for example in held_examples:
+            steps = steps_from_meta(example.meta)
+            buckets = step_buckets(steps)
+            for index, (prefix, gold) in enumerate(_targets(tokenizer, example, max_length)):
+                if index >= len(buckets):
+                    continue
+                ids = torch.tensor(prefix, dtype=torch.long, device=device).unsqueeze(0)
+                with torch.no_grad():
+                    intact = int(model(input_ids=ids).logits[0, -1].argmax(dim=-1).item())
+                with torch.inference_mode(), patch_fine_units(model, patches, units, bases):
+                    ablated = int(model(input_ids=ids).logits[0, -1].argmax(dim=-1).item())
+                ledger.note_forward(int(ids.numel()) * 2)
+                records.append(
+                    {
+                        "primitive": str(steps[index].primitive),
+                        "bucket": buckets[index],
+                        "intact": float(intact == gold),
+                        "ablated": float(ablated == gold),
+                    }
+                )
+    finally:
+        model.train(was)
+    emit("composition_scored", n_steps=len(records))
+
+    def summarise(rows: list[dict[str, Any]], *, seed_value: int) -> dict[str, Any]:
+        intact = [row["intact"] for row in rows]
+        ablated = [row["ablated"] for row in rows]
+        deltas = [a - b for a, b in zip(intact, ablated)]
+        return {
+            "n": len(rows),
+            "intact": bootstrap_ci(intact, seed=seed_value),
+            "ablated": bootstrap_ci(ablated, seed=seed_value + 1),
+            "drop": bootstrap_ci(deltas, seed=seed_value + 2),
+        }
+
+    by_bucket = {bucket: summarise([row for row in records if row["bucket"] == bucket], seed_value=11)
+                 for bucket in ("format", "post_format", "pre_format")}
+    by_primitive: dict[str, Any] = {}
+    for primitive in sorted({row["primitive"] for row in records}):
+        by_primitive[primitive] = summarise(
+            [row for row in records if row["primitive"] == primitive],
+            seed_value=hash(primitive) % 9973,
+        )
+
+    guard_base = guard_metrics(model, tokenizer, cfg, ledger, max_length=max_length, device=device)
+    model.eval()
+    try:
+        with patch_fine_units(model, patches, units, bases):
+            guard_ablated = guard_metrics(
+                model, tokenizer, cfg, ledger, max_length=max_length, device=device
+            )
+    finally:
+        model.train(was)
+
+    post = float(by_bucket["post_format"]["drop"]["mean"])
+    pre = float(by_bucket["pre_format"]["drop"]["mean"])
+    hit = abs(post) + abs(pre)
+    compositional = bool(hit > 0 and post > 2 * abs(pre) and post > 0.05)
+
+    payload = {
+        "ok": True,
+        "status": "complete",
+        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "artifact": str(artifact_path),
+        "cluster_id": int(cluster_id),
+        "model": model_name,
+        "config": cfg,
+        "n_units": len(units),
+        "by_bucket": by_bucket,
+        "by_primitive": by_primitive,
+        "guard": {"baseline": guard_base, "cluster_ablated": guard_ablated},
+        "post_format_drop": post,
+        "pre_format_drop": pre,
+        "compositional": compositional,
+    }
+    _write_json(path, payload)
+    emit("composition_done", post_drop=round(post, 4), pre_drop=round(pre, 4),
+         compositional=compositional)
+    return payload
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--artifact", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--cluster-id", type=int, default=0)
+    args = parser.parse_args()
+
+    cfg = yaml.safe_load(args.config.read_text())
+    progress_path = args.out_dir / "progress.jsonl"
+    progress_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def progress(stage: str, **fields: Any) -> None:
+        row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "stage": stage, **fields}
+        print(json.dumps(row), flush=True)
+        with progress_path.open("a") as handle:
+            handle.write(json.dumps(row) + "\n")
+
+    payload = run_composition_eval(
+        cfg,
+        artifact_path=args.artifact,
+        out_dir=args.out_dir,
+        cluster_id=int(args.cluster_id),
+        progress=progress,
+    )
+    print(json.dumps({"post_format_drop": payload["post_format_drop"],
+                      "pre_format_drop": payload["pre_format_drop"],
+                      "compositional": payload["compositional"]}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

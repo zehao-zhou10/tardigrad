@@ -1,0 +1,20 @@
+name: label-free-composition-eval
+# Does the position_format cluster reach the steps that follow it?
+# Composed episodes: retrieval -> format -> format -> retrieval -> commitment.
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+max_length: 128
+seed: 0
+unit_source: proved_units
+cluster_proof_max_units: 128
+direction_bases: experiments/distill/runs/label-free-structure-fine-ultrawide/direction_bases.pt
+composition:
+  seed: 0
+  n_discovery_per_surface: 8
+  n_held_out_per_surface: 10
+guard:
+  n_arc: 40
+  n_facts: 40
+  n_ppl: 16
+  max_new: 8
