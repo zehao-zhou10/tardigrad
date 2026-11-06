@@ -16,7 +16,7 @@ log() { echo "[$(date -Iseconds)] $*" | tee -a "$LOG_DIR/orchestrator.log"; }
 run_job2_probe() {
   log "Job2 probe start"
   mkdir -p "$JOB2_DIR/probe"
-  uv run --extra distill python -u -m experiments.distill.label_free_structure_search \
+  uv run --extra weight-edit python -u -m experiments.distill.label_free_structure_search \
     --config experiments/distill/configs/label-free-structure-probe.yaml \
     --out-dir "$JOB2_DIR/probe" 2>&1 | tee "$JOB2_DIR/probe/run.log" || {
       log "Job2 probe FAILED"; return 1; }
@@ -43,7 +43,7 @@ PY
   fi
   log "Job2 full start cfg=$cfg"
   mkdir -p "$JOB2_DIR/full"
-  uv run --extra distill python -u -m experiments.distill.label_free_structure_search \
+  uv run --extra weight-edit python -u -m experiments.distill.label_free_structure_search \
     --config "$cfg" \
     --out-dir "$JOB2_DIR/full" 2>&1 | tee "$JOB2_DIR/full/run.log" || {
       log "Job2 full FAILED"; return 1; }
@@ -57,7 +57,7 @@ wait_job1_probe() {
   fi
   log "Job1 probe start"
   mkdir -p "$JOB1_DIR/probe"
-  uv run --extra distill python -u -m experiments.distill.primitive_retrieval_calibration \
+  uv run --extra weight-edit python -u -m experiments.distill.primitive_retrieval_calibration \
     --config experiments/distill/configs/primitive-retrieval-calibration-probe.yaml \
     --out-dir "$JOB1_DIR/probe" 2>&1 | tee "$JOB1_DIR/probe/run.log" || {
       log "Job1 probe FAILED"; return 1; }
@@ -99,7 +99,7 @@ PY
   export TARDIGRAD_STAGE_B_SEEDS="$seeds"
   log "Job1 full start seeds=$seeds cfg=$cfg"
   mkdir -p "$JOB1_DIR/full"
-  uv run --extra distill python -u -m experiments.distill.primitive_retrieval_calibration \
+  uv run --extra weight-edit python -u -m experiments.distill.primitive_retrieval_calibration \
     --config "$cfg" \
     --out-dir "$JOB1_DIR/full" 2>&1 | tee "$JOB1_DIR/full/run.log" || {
       log "Job1 full FAILED"; return 1; }

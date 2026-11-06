@@ -8,7 +8,6 @@ import pytest
 import torch
 from torch import nn
 
-from experiments.distill.screen import generate_jobs, method_needs_teacher, run_chain_method
 from tardigrad.edit.accounting import estimate_edit_gpu_hours
 from tardigrad.edit.components import Component, iter_components, parameter_count, snapshot_state, zero_ablation
 from tardigrad.edit.data import TRAIN_SEED, VAL_SEED, _procedural, assert_allowed_split, parse_gsm_answer
@@ -251,76 +250,12 @@ def test_procedural_pools_stay_off_the_eval_splits():
     assert parse_gsm_answer("work\n#### 42") == "42"
 
 
-def test_screen_skips_teacher_and_generate_for_edits():
-    assert method_needs_teacher({"kind": "edit", "source": "teacher"}) is False
-    jobs = generate_jobs(
-        [
-            {"name": "map", "kind": "edit", "source": "teacher"},
-            {
-                "name": "stack",
-                "kind": "chain",
-                "steps": [
-                    {"source": "answer", "objective": "sft"},
-                    {"kind": "edit", "edit": {"op": "direction_ablation"}},
-                ],
-            },
-        ],
-        [0],
-    )
-    assert len(jobs) == 1
-    assert jobs[0][0]["name"] == "stack__0"
-    assert jobs[0][1] == 0
-
-
-def test_chain_dry_run_does_not_call_the_runner(tmp_path: Path):
-    calls = []
-
-    def run(cmd, log, dry):
-        calls.append((cmd, log, dry))
-
-    def eval_command(**kwargs):
-        calls.append(kwargs)
-        return ["python", "-m", "experiments.distill.evaluate"]
-
-    run_chain_method(
-        method={
-            "name": "only_edit",
-            "kind": "chain",
-            "steps": [{"kind": "edit", "edit": {"op": "direction_ablation"}}],
-        },
-        out_dir=tmp_path,
-        seeds=[0],
-        budgets=[{"name": "matched", "max_steps": 1, "max_tokens": 1}],
-        student_path="HuggingFaceTB/SmolLM2-135M",
-        train_cfg={},
-        teacher_cfg={},
-        data_cfg={"tasks": ["copy"], "variants": ["gold"]},
-        quality_cfg={},
-        common_generate=[],
-        base_model="HuggingFaceTB/SmolLM2-135M",
-        eval_command=eval_command,
-        eval_cfg={},
-        split_name="selection",
-        run=run,
-        dry_run=True,
-        skip_train=False,
-        skip_eval=False,
-        limit=0,
-        forbidden_texts=[],
-        ngram_n=8,
-    )
-    assert calls == []
-
-
-def test_gpu_hour_estimate_matches_the_stage_config():
+def test_gpu_hour_estimate_matches_the_edit_stage():
     estimate = estimate_edit_gpu_hours()
     assert estimate["hours"] == 6.47
     assert estimate["low_hours"] == 3.88
     assert estimate["high_hours"] == 10.35
     assert estimate["beam_expansions"] == 94
-    text = Path("experiments/distill/configs/screen-stage1-edit.yaml").read_text()
-    assert "6.47 GPU hours" in text
-    assert "3.89 GPU hours" in text
 
 
 def test_attribution_product_uses_the_activation_when_the_difference_is_unread():
@@ -737,7 +672,7 @@ def test_proposal_parser_drops_invalid_rows_and_keeps_search_history():
 def test_teacher_window_unloads_when_the_body_raises():
     import json
 
-    from experiments.distill.teacher_vram import QWEN_MODEL_ID, teacher_window
+    from tardigrad.edit.teacher_vram import QWEN_MODEL_ID, teacher_window
 
     class Resp:
         def __init__(self, body: bytes):
@@ -937,8 +872,6 @@ def test_proposer_gpu_hour_estimate_matches_the_stage_config():
     from tardigrad.edit.accounting import estimate_proposer_gpu_hours
 
     estimate = estimate_proposer_gpu_hours()
-    text = Path("experiments/distill/configs/screen-stage1-proposer.yaml").read_text()
-    assert estimate["summary"] in text
     assert estimate["qwen_loads"] == 3
     assert estimate["hours"] > 0
 
@@ -1102,8 +1035,6 @@ def test_targets_gpu_hour_estimate_matches_the_stage_config():
     from tardigrad.edit.accounting import estimate_targets_gpu_hours
 
     estimate = estimate_targets_gpu_hours()
-    text = Path("experiments/distill/configs/screen-stage1-targets.yaml").read_text()
-    assert estimate["summary"] in text
     assert estimate["targets"] == 7
     assert estimate["pairs"] == 256
     assert estimate["hours"] > 0

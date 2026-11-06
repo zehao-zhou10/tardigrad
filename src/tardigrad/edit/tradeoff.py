@@ -12,7 +12,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from experiments.distill.stats import bootstrap_ci, mean
+from tardigrad.stats import bootstrap_ci, mean
 from tardigrad.edit.data import FACTS_SKILLS, PPL_SKILLS, REASONING_SKILLS
 from tardigrad.edit.facts import item_flips
 

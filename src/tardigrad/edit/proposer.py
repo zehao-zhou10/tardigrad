@@ -476,7 +476,7 @@ def run_proposer(
     """
     import os
 
-    from experiments.distill.teacher_vram import model_status, teacher_window, unload_model
+    from tardigrad.edit.teacher_vram import model_status, teacher_window, unload_model
 
     device = next(model.parameters()).device
     cards = build_cards(

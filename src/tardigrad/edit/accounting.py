@@ -1,7 +1,7 @@
 """Forward and backward counts for localization and weight edits.
 
 FLOPs use the same 2-per-token inference and 6-per-token training factors
-as ``experiments.distill.compute``. Eval wall time stays outside the total.
+as ``tardigrad.compute``. Eval wall time stays outside the total.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ class PassLedger:
         self.backward_tokens += max(0, int(tokens))
 
     def to_record(self, num_params: int, *, objective: str, wall_seconds: float, gpu: bool) -> dict[str, Any]:
-        from experiments.distill.compute import build_compute_record, estimate_infer_flops
+        from tardigrad.compute import build_compute_record, estimate_infer_flops
 
         rec = build_compute_record(
             steps_done=self.optimizer_steps,

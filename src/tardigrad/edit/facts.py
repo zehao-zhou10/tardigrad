@@ -96,7 +96,7 @@ def _records(records: Sequence[dict] | None) -> list[dict]:
 def _drop(records: list[dict], forbidden: Sequence[str], ngram: int) -> tuple[list[dict], int]:
     if not records or not forbidden:
         return list(records), 0
-    from experiments.distill.readiness import contaminated_indexes
+    from tardigrad.readiness import contaminated_indexes
 
     texts = [item_text(row["question"], [row["answer"], *row["distractors"]]) for row in records]
     bad = contaminated_indexes(texts, list(forbidden), n=int(ngram))
@@ -163,7 +163,7 @@ def load_facts(
         "n": 0,
     }
     if benchmark_cache is not None:
-        from experiments.distill.readiness import load_benchmark_prompts
+        from tardigrad.readiness import load_benchmark_prompts
 
         prompts, bench_note = load_benchmark_prompts(Path(benchmark_cache), download=False)
         external.extend(prompts)

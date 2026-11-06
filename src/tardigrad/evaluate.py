@@ -2,21 +2,21 @@
 """Evaluate a local HF checkpoint or an OpenAI-compatible endpoint.
 
 The suite is the same procedural/context suite used elsewhere in the repo, so
-distillation runs are directly comparable with the base model and the teacher.
+edited checkpoints are directly comparable with the base model.
 
 Examples
 --------
-Local merged student::
+Local checkpoint::
 
-    python -m experiments.distill.evaluate \
-        --model runs/teacher-sft/merged \
-        --out runs/teacher-sft/eval.json
+    python -m tardigrad.evaluate \
+        --model runs/edited/merged \
+        --out runs/edited/eval.json
 
 Served model::
 
-    python -m experiments.distill.evaluate \
+    python -m tardigrad.evaluate \
         --base-url http://172.22.0.1:8081/v1 \
-        --model "my-student" \
+        --model "my-model" \
         --out runs/served/eval.json
 """
 
@@ -33,7 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from experiments.distill.metrics import format_diagnostics
+from tardigrad.eval_utils import format_diagnostics
 from tardigrad.eval import (  # noqa: E402
     DEFAULT_EVAL_N,
     DEFAULT_LENGTHS,
@@ -47,6 +47,55 @@ from tardigrad.eval import (  # noqa: E402
     prompt_hash,
     wilson_interval,
 )
+
+
+def command(
+    *,
+    out: Path,
+    eval_cfg: dict,
+    data_cfg: dict,
+    split: str,
+    model: str | None = None,
+    base_url: str | None = None,
+    served_model: str | None = None,
+    api: str = "chat",
+    chat_template: bool = False,
+    disable_thinking: bool = False,
+    limit: int = 0,
+) -> list[str]:
+    """Build the CLI for a procedural evaluation of a checkpoint or endpoint."""
+    tasks = eval_cfg.get("tasks") or data_cfg.get("tasks") or []
+    variants = eval_cfg.get("variants") or ["gold", "shuffled", "none", "counterfactual"]
+    default_n = 300 if split in ("selection", "test") else 20
+    cmd = [
+        sys.executable, "-m", "tardigrad.evaluate",
+        "--out", str(out),
+        "--tasks", ",".join(tasks),
+        "--variants", ",".join(variants),
+        "--n", str(eval_cfg.get("n", default_n)),
+        "--shots", str(eval_cfg.get("shots", 3)),
+        "--max-tokens", str(eval_cfg.get("max_tokens", 32)),
+        "--split", split,
+    ]
+    if eval_cfg.get("lengths"):
+        cmd += ["--lengths", ",".join(str(x) for x in eval_cfg["lengths"])]
+    if base_url:
+        cmd += ["--base-url", str(base_url), "--model", str(served_model or ""), "--api", api]
+    else:
+        cmd += ["--model", str(model)]
+    if chat_template:
+        cmd.append("--chat-template")
+    if disable_thinking:
+        cmd.append("--disable-thinking")
+    if limit:
+        cmd += ["--limit", str(limit)]
+    batch = int(eval_cfg.get("batch_size", 1) or 1)
+    if batch > 1 and not base_url:
+        cmd += ["--batch-size", str(batch)]
+    test_time = eval_cfg.get("test_time")
+    if test_time and not base_url:
+        cmd += ["--test-time", str(test_time), "--test-time-n", str(int(eval_cfg.get("test_time_n", 4)))]
+    return cmd
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -282,7 +331,7 @@ def rescore_answer_span(results) -> None:
     """When a reply has an Answer: line, grade that line."""
     from tardigrad.eval import TASK_MATCH, score
 
-    from experiments.distill.augment import graded_answer
+    from tardigrad.eval_utils import graded_answer
 
     for result in results:
         span = graded_answer(result.prediction or "")
@@ -333,7 +382,7 @@ def main(argv: list[str] | None = None) -> None:
     if getattr(args, "test_time", None) and not args.base_url and hasattr(complete, "samples"):
         from tardigrad.eval import TASK_MATCH, score
 
-        from experiments.distill.test_time import best_of_n, majority_vote
+        from tardigrad.eval_utils import best_of_n, majority_vote
 
         groups = complete.samples(
             [item.prompt for item in items],
@@ -346,7 +395,7 @@ def main(argv: list[str] | None = None) -> None:
             mode = (meta.get("match") if meta else None) or (
                 "refusal" if expect_refusal else TASK_MATCH.get(task, "contains")
             )
-            from experiments.distill.augment import graded_answer
+            from tardigrad.eval_utils import graded_answer
 
             grades = [bool(score(graded_answer(text), answers, mode)) for text in preds]
             if args.test_time == "majority":

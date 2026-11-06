@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Run a distillation command in the GPU container.
+# Run a GPU experiment command in the container (file name is legacy).
 #
 # The Docker daemon cannot bind-mount this checkout, so the repo is synced into
 # a named volume.  Generated data, caches, runs, and HF downloads live in that
 # volume between invocations; only code paths are re-synced each time.
 #
-#   scripts/run_distill.sh python -m experiments.distill.screen \
-#       --config experiments/distill/configs/screen-smoke.yaml
+#   scripts/run_distill.sh python -m experiments.distill.label_free_structure_search \
+#       --config experiments/distill/configs/label-free-structure-fine-ultrawide.yaml \
+#       --out-dir experiments/distill/runs/label-free-structure-fine-ultrawide
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

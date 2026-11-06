@@ -1,5 +1,5 @@
 # CPU smoke: circuit discovery on base SmolLM2-135M (tiny item counts).
-# Run: uv run --extra dev --extra distill pytest tests/test_circuits.py -q
+# Run: uv run --extra dev --extra weight-edit pytest tests/test_circuits.py -q
 name: screen-circuit-discovery-smoke
 free_teacher_vram: true
 allow_few_seeds: true

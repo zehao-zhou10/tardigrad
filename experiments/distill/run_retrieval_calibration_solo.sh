@@ -12,7 +12,7 @@ LOG="$ROOT/orchestrator.log"
 log() { echo "[$(date -Iseconds)] $*" | tee -a "$LOG"; }
 
 log "probe start"
-uv run --extra distill python -u -m experiments.distill.primitive_retrieval_calibration \
+uv run --extra weight-edit python -u -m experiments.distill.primitive_retrieval_calibration \
   --config experiments/distill/configs/primitive-retrieval-calibration-probe.yaml \
   --out-dir "$ROOT/probe" \
   --probe-only 2>&1 | tee "$ROOT/probe/run.log"
@@ -33,7 +33,7 @@ if [[ "$within" != "True" ]]; then
 fi
 export TARDIGRAD_STAGE_B_SEEDS="$seeds"
 log "full calibration start seeds=$seeds"
-uv run --extra distill python -u -m experiments.distill.primitive_retrieval_calibration \
+uv run --extra weight-edit python -u -m experiments.distill.primitive_retrieval_calibration \
   --config experiments/distill/configs/primitive-retrieval-calibration.yaml \
   --out-dir "$ROOT/full" 2>&1 | tee "$ROOT/full/run.log"
 log "done"

@@ -62,11 +62,10 @@ experiments/distill/       drivers, configs and generated runs
 scripts/                   GPU runner, evaluation and GGUF tooling
 ```
 
-## Legacy distillation pipeline
+## History
 
-`experiments/distill/` still contains the original distillation screen
-(`screen.py`, `generate.py`, `train.py`, `student_init.py`, `teacher_vram.py`,
-the `screen-*` configs and `distill`/`export` extras). That pipeline predates
-the weight-editing focus, is not part of the current line of work, and is kept
-only until a separate cleanup removes it. The label-free and primitive drivers
-in the same directory are current and should not be removed with it.
+The distillation screen/training pipeline (`screen.py`, `generate.py`,
+`train.py`, `student_init.py`, `teacher_vram.py` and the `screen-*` data
+configs) was removed in the weight-editing refocus. `experiments/distill/`
+keeps its historical name but now holds only circuit-discovery and
+weight-editing drivers. The old pipeline remains in git history.

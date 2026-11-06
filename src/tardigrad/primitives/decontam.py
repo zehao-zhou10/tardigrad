@@ -11,7 +11,7 @@ def decontaminate_examples(
     *,
     ngram: int = 8,
 ) -> list[SkillExample]:
-    from experiments.distill.readiness import contaminated_indexes
+    from tardigrad.readiness import contaminated_indexes
 
     if not forbidden_texts:
         return list(rows)

@@ -1,8 +1,8 @@
-# Distillation experiment image.
+# GPU experiment image for weight editing and circuit discovery.
 #
-# The teacher is served separately (llama.cpp, vLLM, or another
-# OpenAI-compatible endpoint).  This image only generates data, trains the
-# student, evaluates, and exports GGUF.
+# The file name is legacy; scripts/run_distill.sh builds this image. The
+# teacher is served separately (llama.cpp, vLLM, or another OpenAI-compatible
+# endpoint). This image runs discovery, edit jobs, evaluation, and GGUF export.
 FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \

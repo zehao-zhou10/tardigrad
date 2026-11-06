@@ -401,8 +401,8 @@ def run_on_rate(
 
 
 def procedural_eval(model_path: str, out: Path, eval_cfg: dict, data_cfg: dict, limit: int) -> float:
-    from experiments.distill.evaluate import main as eval_main
-    from experiments.distill.screen import eval_command
+    from tardigrad.evaluate import command as eval_command
+    from tardigrad.evaluate import main as eval_main
 
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = eval_command(
@@ -726,7 +726,7 @@ def _edit_beam(model, tokenizer, op: dict, examples, report, ledger, edit_cfg, f
 
 
 def _edit_proposer(model, tokenizer, op, examples, report, directions, ledger, edit_cfg, focus, max_length) -> dict:
-    from experiments.distill.teacher_vram import QWEN_MODEL_ID
+    from tardigrad.edit.teacher_vram import QWEN_MODEL_ID
     from tardigrad.edit.heal import excluded_layers
     from tardigrad.edit.proposer import run_proposer
 

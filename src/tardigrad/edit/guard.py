@@ -1,12 +1,12 @@
 """Across-the-board guard. An edit advances only when no skill regresses beyond its CI.
 
 Accuracy skills are higher-better. Perplexity is lower-better. The interval
-is a paired bootstrap of the per-item difference, from ``experiments.distill.stats``.
+is a paired bootstrap of the per-item difference, from ``tardigrad.stats``.
 """
 
 from __future__ import annotations
 
-from experiments.distill.stats import bootstrap_ci
+from tardigrad.stats import bootstrap_ci
 
 
 def regression_guard(
