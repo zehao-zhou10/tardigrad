@@ -1,0 +1,38 @@
+name: label-free-recheck-ultrawide-clean
+
+# Re-proof the ultrawide consensus cluster on the corrected splits (held-out
+# prompts are now guaranteed disjoint from discovery and deduplicated).
+label_free:
+  model: HuggingFaceTB/SmolLM2-135M
+  device: cuda
+  dtype: bfloat16
+  seed: 0
+  max_length: 128
+  frozen_clusters_path: experiments/distill/artifacts/ultrawide-c0-cluster.json
+  cluster_ids: [0]
+  unit_source: members
+  seeds: [101, 202]
+  # Discovery and held-out data use seed 0 + 7777 = 7777, i.e. fresh episodes
+  # relative to the wide discovery run.
+  held_out_seed_offset: 7777
+  cluster_proof_max_units: 128
+  direction_rank: 16
+  fine_unit_kinds: [mlp_neuron, head_direction, mlp_direction]
+  # Optional: reuse the discovery run's fitted bases instead of refitting.
+  # direction_bases: experiments/distill/runs/label-free-structure-fine-wide-20261105-0048/direction_bases.pt
+  sufficiency_min_gap: 0.2
+  sufficiency_min_items: 15
+  sufficiency_random_sets: 3
+  estimated_gpu_h: 1.0
+  data:
+    # Fresh primitive episodes for direction fitting / unit means.
+    n_discovery_per_surface: 8
+    n_confirmation_per_surface: 4
+    n_held_out_per_surface: 10
+    reasoning_n_train: 12
+    reasoning_n_val: 8
+  held_out:
+    # Held-out proof episodes: same size as the wide discovery run.
+    n_discovery_per_surface: 8
+    n_confirmation_per_surface: 4
+    n_held_out_per_surface: 10
