@@ -105,6 +105,18 @@ def _unit_scores(
     return {name: value / len(chosen) for name, value in scores.items()}
 
 
+def _patches_ready(units, means) -> bool:
+    """True when every unit actually has a mean to patch with.
+
+    A silent all-skip patch produced an identical `ppl_removed` at every
+    fraction in the first run, which looked like a safe removal and was really
+    no measurement at all.  Refuse the ppl arm unless patches will apply.
+    """
+    if not units:
+        return False
+    return all(unit.name in means for unit in units)
+
+
 def _ppl(
     model,
     rows,
@@ -124,6 +136,8 @@ def _ppl(
 
     if units:
         patches = {unit.name: means[unit.name] for unit in units if unit.name in means}
+        if not patches:
+            return float("nan")  # nothing to apply: never report a fake delta
         with patch_fine_units(model, patches, units, bases):
             return _score()
     return _score()
@@ -324,21 +338,33 @@ def run_prune(
             )
             row["kept_necessity"] = bootstrap_ci(drops[0], seed=301)
             row["removed_necessity"] = bootstrap_ci(drops[1], seed=302)
+            # A same-size control is only drawable while the kept set is at
+            # least as large as the removed set; past 50% keep there is nothing
+            # left to sample from, so record that instead of crashing.
             removed_names = {unit.name for unit in removed}
             candidates = [unit for unit in ranked if unit.name not in removed_names]
-            random_subset = random.Random(int(base_seed) + len(removed)).sample(
-                candidates, len(removed)
+            control_size = min(len(removed), len(candidates))
+            random_subset = (
+                random.Random(int(base_seed) + len(removed)).sample(candidates, control_size)
+                if control_size > 0
+                else []
             )
-            random_drops = fine_set_ablation_drops(
-                model, target_items, [random_subset], means, bases, ledger
-            )
-            row["random_necessity"] = bootstrap_ci(random_drops[0], seed=303)
-            if ppl_rows:
+            row["random_control_size"] = control_size
+            if not random_subset:
+                row["random_control_unavailable"] = True
+            if random_subset:
+                random_drops = fine_set_ablation_drops(
+                    model, target_items, [random_subset], means, bases, ledger
+                )
+                row["random_necessity"] = bootstrap_ci(random_drops[0], seed=303)
+            if ppl_rows and _patches_ready(removed, means):
                 row["ppl_removed"] = _ppl(
                     model, ppl_rows, device, units=removed, means=means, bases=bases
                 )
-                row["ppl_random"] = _ppl(
-                    model, ppl_rows, device, units=random_subset, means=means, bases=bases
+                row["ppl_random"] = (
+                    _ppl(model, ppl_rows, device, units=random_subset, means=means, bases=bases)
+                    if random_subset
+                    else None
                 )
                 row["ppl_delta_removed"] = float(row["ppl_removed"] - base_ppl)
                 row["ppl_delta_random"] = float(row["ppl_random"] - base_ppl)

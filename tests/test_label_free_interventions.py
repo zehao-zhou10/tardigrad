@@ -1,0 +1,166 @@
+"""CPU smokes for the purify, steering-sweep, format-gate and guard drivers."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import torch
+
+from experiments.distill import (
+    label_free_cluster_purify as purify_mod,
+    label_free_format_gate as gate_mod,
+    label_free_steering_sweep as steer_mod,
+)
+from experiments.distill.eval_guard import guard_metrics
+from tardigrad.circuits.fine_units import fit_direction_bases, save_direction_bases
+from tardigrad.edit.localize import TokenBatch
+from tardigrad.primitives.steps import StepRecord, episode_row
+
+
+def _fixture(tmp_path: Path):
+    """Tiny model, fitted bases, a 3-unit cluster, synthetic pairs."""
+    from experiments.distill.label_free_stage_b import _tiny_model_and_tokenizer
+
+    torch.manual_seed(7)
+    model, tokenizer = _tiny_model_and_tokenizer()
+    items = []
+    examples = []
+    for index in range(3):
+        ids = torch.randint(0, 128, (12,))
+        corrupt = ids.clone()
+        corrupt[5:7] = (corrupt[5:7] + 9) % 128
+        items.append(
+            TokenBatch(
+                skill="toy",
+                split="held_out_eval",
+                input_ids=ids,
+                prompt_len=4,
+                corrupted_ids=corrupt,
+                corrupted_prompt_len=4,
+                metric="logprob",
+            )
+        )
+        steps = [
+            StepRecord("position_format", "7", "8"),
+            StepRecord("position_format", "4", "5"),
+            StepRecord("position_format", "STOP", "GO"),
+        ]
+        examples.append(episode_row("position_format", "digits", "held_out_eval", "spell 47", steps))
+    bases = fit_direction_bases(model, items, kinds=("mlp_direction",), direction_rank=2)
+    bases_path = tmp_path / "direction_bases.pt"
+    save_direction_bases(bases, bases_path)
+    profiles = {
+        "L0.MLP.n1": {"step:position_format": 5.0, "step:retrieval": 1.0},
+        "L0.MLP.n2": {"step:position_format": 4.0, "step:retrieval": 0.5},
+        "L0.MLP.d0": {"step:retrieval": 6.0, "step:position_format": 0.2},
+    }
+    artifact = {
+        "clusters": [
+            {
+                "cluster_id": 0,
+                "post_hoc_dominant_label": "position_format",
+                "proved_units": ["L0.MLP.n1", "L0.MLP.n2", "L0.MLP.d0"],
+                "units": ["L0.MLP.n1", "L0.MLP.n2", "L0.MLP.d0"],
+            }
+        ],
+        "unit_profiles": profiles,
+    }
+    artifact_path = tmp_path / "report.json"
+    artifact_path.write_text(json.dumps(artifact))
+    return model, tokenizer, items, examples, bases_path, artifact_path
+
+
+def _patch_loader(monkeypatch, module, model, tokenizer):
+    monkeypatch.setattr(module, "_load_model", lambda *a, **k: (model, tokenizer))
+
+
+def test_purify_splits_core_from_passengers(tmp_path: Path, monkeypatch):
+    model, tokenizer, items, examples, bases_path, artifact_path = _fixture(tmp_path)
+    _patch_loader(monkeypatch, purify_mod, model, tokenizer)
+    cfg = {
+        "model": "tiny", "device": "cpu", "dtype": "float32", "max_length": 32,
+        "seed": 0, "unit_source": "proved_units",
+        "direction_bases": str(bases_path), "control_seed": 3,
+        "guard": {"enabled": False},
+    }
+    payload = purify_mod.run_purify(
+        cfg,
+        artifact_path=artifact_path,
+        out_dir=tmp_path / "purify",
+        cluster_id=0,
+        split_override={
+            "discovery_pairs": [(examples[0], item) for item in items],
+            "held_pairs": [(examples[i], items[i]) for i in range(len(items))],
+        },
+    )
+    assert payload["status"] == "complete"
+    assert payload["n_core"] == 2 and payload["n_rest"] == 1
+    assert payload["core_share"] > 0.5
+    for key in ("core", "rest", "all", "random_rest"):
+        assert "mean" in payload["ablation"][key]
+    assert isinstance(payload["tail_is_passenger"], bool)
+    saved = json.loads((tmp_path / "purify" / "purify.json").read_text())
+    assert saved["units"]["core"] == ["L0.MLP.n1", "L0.MLP.n2"]
+
+
+def test_steering_sweep_records_every_alpha(tmp_path: Path, monkeypatch):
+    model, tokenizer, items, examples, bases_path, artifact_path = _fixture(tmp_path)
+    _patch_loader(monkeypatch, steer_mod, model, tokenizer)
+    cfg = {
+        "model": "tiny", "device": "cpu", "dtype": "float32", "max_length": 32,
+        "seed": 0, "unit_source": "proved_units",
+        "direction_bases": str(bases_path),
+        "alphas": [0.0, 1.0, 2.0], "max_items": 3,
+        "guard": {"enabled": False},
+    }
+    payload = steer_mod.run_steering_sweep(
+        cfg,
+        artifact_path=artifact_path,
+        out_dir=tmp_path / "steer",
+        cluster_id=0,
+        split_override={"held_pairs": [(examples[i], items[i]) for i in range(len(items))]},
+    )
+    assert payload["status"] == "complete"
+    assert [row["alpha"] for row in payload["rows"]] == [0.0, 1.0, 2.0]
+    for row in payload["rows"]:
+        assert row["step_accuracy"] is not None
+        assert row["n_episodes"] == 3
+    # alpha=1 patches the clean activations back, so it must not be worse than
+    # the corrupted run (alpha=0) on the same items.
+    by_alpha = {row["alpha"]: row["step_accuracy"]["mean"] for row in payload["rows"]}
+    assert by_alpha[1.0] >= by_alpha[0.0]
+    assert payload["best_alpha"] in (0.0, 1.0, 2.0)
+
+
+def test_format_gate_arms_and_token_class(tmp_path: Path, monkeypatch):
+    model, tokenizer, items, examples, bases_path, artifact_path = _fixture(tmp_path)
+    _patch_loader(monkeypatch, gate_mod, model, tokenizer)
+    allowed = gate_mod._format_token_ids(tokenizer)
+    assert allowed, "format token class must not be empty"
+    cfg = {
+        "model": "tiny", "device": "cpu", "dtype": "float32", "max_length": 32,
+        "seed": 0, "guard": {"enabled": False},
+    }
+    payload = gate_mod.run_format_gate(
+        cfg,
+        out_dir=tmp_path / "gate",
+        split_override={"held_pairs": [(examples[i], items[i]) for i in range(len(items))]},
+    )
+    overall = payload["overall"]
+    assert overall["n"] > 0
+    for arm in ("free", "format", "gated"):
+        assert arm in overall
+    # Constraining to the token class can only help a step whose gold is inside
+    # that class, so it must never be below the free arm.
+    assert overall["format"]["mean"] >= overall["free"]["mean"] - 1e-9
+    assert 0.0 <= overall["deferral_rate"] <= 1.0
+    assert "position_format" in payload["by_primitive"]
+
+
+def test_guard_metrics_disabled_and_shape(tmp_path: Path):
+    from experiments.distill.label_free_stage_b import _tiny_model_and_tokenizer
+
+    model, tokenizer = _tiny_model_and_tokenizer()
+    off = guard_metrics(model, tokenizer, {"guard": {"enabled": False}})
+    assert off == {"skipped": True}

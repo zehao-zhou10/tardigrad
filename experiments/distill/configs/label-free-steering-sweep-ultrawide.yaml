@@ -1,0 +1,24 @@
+name: label-free-steering-sweep-ultrawide
+# alpha on (clean - corrupt) activation delta at the cluster sites.
+# alpha 0 = corrupted run, 1 = clean run, >1 over-drives.
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+max_length: 128
+seed: 0
+unit_source: proved_units
+cluster_proof_max_units: 128
+direction_bases: experiments/distill/runs/label-free-structure-fine-ultrawide/direction_bases.pt
+alphas: [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+# Cost control: episodes are cheaper than units here, 40 is ~10 min on GPU.
+max_items: 40
+held_out:
+  seed_offset: 1
+  n_discovery_per_surface: 4
+  n_confirmation_per_surface: 2
+  n_held_out_per_surface: 5
+guard:
+  n_arc: 40
+  n_facts: 40
+  n_ppl: 16
+  max_new: 8

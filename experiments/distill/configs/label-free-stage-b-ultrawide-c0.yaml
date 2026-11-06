@@ -20,6 +20,8 @@ train:
   batch_size: 8
   eval_every: 25
   early_stop_patience: 6
+  # Cheapest-adaptation question: full budgets saturate, so sweep the budget.
+  step_budgets: [25, 50, 100]
   weight_decay: 0.0
 data:
   seed_offset: 10000
@@ -42,6 +44,7 @@ eval:
   skills: [facts, arc, general_ppl, ifeval]
   n_facts: 40
   n_arc: 80
+  n_ppl: 16
 
 # Per-eval-step probe so arms keep a learning curve instead of only the
 # saturated end-of-run numbers (all arms memorise 231 train rows by ~400 steps).

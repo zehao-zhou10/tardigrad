@@ -1089,6 +1089,46 @@ def run_stage_b(
         _write_json(stage_b_path, payload)
         emit("stage_b_arm_done", arm="data_control", seed=seed)
 
+        # Optional budget sweep (seed 0 only): how cheaply can the same slices
+        # reach the task, and at which budget does fluency still hold?  Every
+        # full-budget arm saturates, so the informative axis is budget.
+        budgets = [int(value) for value in ((cfg.get("train") or {}).get("step_budgets") or [])]
+        if budgets and seed == seeds[0]:
+            from experiments.distill.eval_guard import guard_metrics
+
+            for budget in sorted({b for b in budgets if b > 0}):
+                for arm_name, target_set, do_reset in (
+                    ("budget_circuit", cluster_target, True),
+                    ("budget_random", random_target, True),
+                ):
+                    restore_state(model, base_state)
+                    budget_cfg = copy.deepcopy(cfg)
+                    budget_cfg.setdefault("train", {})["steps"] = int(budget)
+                    budget_cfg["train"]["early_stop_patience"] = 0
+                    budget_started = time.perf_counter()
+                    detail = _run_training(
+                        model,
+                        target_set,
+                        train_rows,
+                        val_rows,
+                        budget_cfg,
+                        seed=int(seed),
+                        progress=emit,
+                        reset=do_reset,
+                        reset_seed=int(seed),
+                        probe_fn=probe_fn,
+                    )
+                    metrics = evaluate_current(arm_name, full=True)
+                    metrics["guard"] = guard_metrics(
+                        model, tokenizer, cfg, ledger, max_length=max_length, device=device
+                    )
+                    metrics["budget"] = int(budget)
+                    metrics["training"] = detail
+                    metrics["seconds"] = round(time.perf_counter() - budget_started, 3)
+                    payload.setdefault("budget_runs", []).append(metrics)
+                    _write_json(stage_b_path, payload)
+                    emit("stage_b_budget_done", arm=arm_name, budget=budget)
+
     restore_state(model, base_state)
     elapsed = time.perf_counter() - started
     payload["timings"] = {

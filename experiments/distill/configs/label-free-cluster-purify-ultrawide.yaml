@@ -1,0 +1,29 @@
+name: label-free-cluster-purify-ultrawide
+# Which members of the ultrawide position_format cluster are the function?
+# Core = members whose strongest profile key is step:position_format.
+model: HuggingFaceTB/SmolLM2-135M
+device: cuda
+dtype: bfloat16
+max_length: 128
+seed: 0
+unit_source: proved_units
+cluster_proof_max_units: 128
+direction_bases: experiments/distill/runs/label-free-structure-fine-ultrawide/direction_bases.pt
+control_seed: 1234
+data:
+  n_discovery_per_surface: 8
+  n_confirmation_per_surface: 4
+  n_held_out_per_surface: 10
+  reasoning_n_train: 12
+  reasoning_n_val: 8
+  seed_offset: 1
+held_out:
+  seed_offset: 1
+  n_discovery_per_surface: 4
+  n_confirmation_per_surface: 2
+  n_held_out_per_surface: 5
+guard:
+  n_arc: 40
+  n_facts: 40
+  n_ppl: 16
+  max_new: 8

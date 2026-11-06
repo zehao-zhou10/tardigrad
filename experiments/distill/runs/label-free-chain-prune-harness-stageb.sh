@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Three follow-ups to the ultrawide position_format cluster, in one launch:
+# Intervention stack for the ultrawide position_format cluster, in one launch:
 #
-#   1. prune    - how much of the 250-member cluster is redundant
-#   2. harness  - what a format-fixing harness would recover (gold vs drift)
-#   3. stage-b  - reset/retrain with a per-eval probe curve (was blind before)
+#   1. prune    - how much of the cluster is redundant (needs + ppl control)
+#   2. purify   - which members are the function (core vs passenger tail)
+#   3. steering - alpha sweep on the clean-minus-corrupt delta (the dial)
+#   4. gate     - free argmax vs grammar-constrained argmax on step tokens
+#   5. stage-b  - reset/retrain with per-eval probe curves and a budget sweep
 #
-# All three run under the repo-wide GPU lock so they cannot overlap another GPU
-# job. Every stage resumes from its fixed out-dir, so re-running this script
-# continues instead of repeating work: prune skips finished fractions, harness
-# rewrites its single artifact, stage B restarts its arms.
+# Everything runs under the repo-wide GPU lock and resumes from fixed out-dirs:
+# prune skips finished fractions, the rest rewrite their single artifact.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,8 +26,11 @@ export TARDIGRAD_STALL_SECONDS="${TARDIGRAD_STALL_SECONDS:-900}"
 export TARDIGRAD_FORCE_EDIT=1
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
-ULTRAWIDE_RUN="experiments/distill/runs/label-free-structure-fine-ultrawide"
-LOG_DIR="experiments/distill/runs/label-free-chain-logs"
+RUNS="experiments/distill/runs"
+ULTRAWIDE="$RUNS/label-free-structure-fine-ultrawide"
+REPORT="$ULTRAWIDE/label_free_report.json"
+CONFIGS="experiments/distill/configs"
+LOG_DIR="$RUNS/label-free-chain-logs"
 mkdir -p "$LOG_DIR"
 
 log() { echo "[$(date -Iseconds)] $*" | tee -a "$LOG_DIR/followup.log"; }
@@ -45,31 +48,48 @@ run_stage() {
 
 log "follow-up chain start pid=$$ host=$(hostname)"
 
-prune_status=0
-run_stage prune "${PRUNE_TIMEOUT:-45m}" \
-  "experiments/distill/runs/label-free-cluster-prune-ultrawide" \
+statuses=()
+
+prune=0
+run_stage prune "${PRUNE_TIMEOUT:-45m}" "$RUNS/label-free-cluster-prune-ultrawide" \
   -m experiments.distill.label_free_cluster_prune \
-  --config experiments/distill/configs/label-free-cluster-prune-ultrawide.yaml \
-  --artifact "$ULTRAWIDE_RUN/label_free_report.json" \
-  --cluster-id 0 \
-  --out-dir experiments/distill/runs/label-free-cluster-prune-ultrawide \
-  --resume || prune_status=$?
+  --config "$CONFIGS/label-free-cluster-prune-ultrawide.yaml" \
+  --artifact "$REPORT" --cluster-id 0 \
+  --out-dir "$RUNS/label-free-cluster-prune-ultrawide" --resume || prune=$?
+statuses+=("prune=$prune")
 
-harness_status=0
-run_stage harness "${HARNESS_TIMEOUT:-20m}" \
-  "experiments/distill/runs/label-free-harness-eval" \
-  -m experiments.distill.label_free_harness_eval \
-  --config experiments/distill/configs/label-free-harness-eval.yaml \
-  --out-dir experiments/distill/runs/label-free-harness-eval || harness_status=$?
+purify=0
+run_stage purify "${PURIFY_TIMEOUT:-30m}" "$RUNS/label-free-cluster-purify-ultrawide" \
+  -m experiments.distill.label_free_cluster_purify \
+  --config "$CONFIGS/label-free-cluster-purify-ultrawide.yaml" \
+  --artifact "$REPORT" --cluster-id 0 \
+  --out-dir "$RUNS/label-free-cluster-purify-ultrawide" || purify=$?
+statuses+=("purify=$purify")
 
-stageb_status=0
-run_stage stageb "${STAGEB_TIMEOUT:-60m}" \
-  "experiments/distill/runs/label-free-stage-b-ultrawide-c0" \
+steering=0
+run_stage steering "${STEERING_TIMEOUT:-60m}" "$RUNS/label-free-steering-sweep-ultrawide" \
+  -m experiments.distill.label_free_steering_sweep \
+  --config "$CONFIGS/label-free-steering-sweep-ultrawide.yaml" \
+  --artifact "$REPORT" --cluster-id 0 \
+  --out-dir "$RUNS/label-free-steering-sweep-ultrawide" || steering=$?
+statuses+=("steering=$steering")
+
+gate=0
+run_stage gate "${GATE_TIMEOUT:-20m}" "$RUNS/label-free-format-gate" \
+  -m experiments.distill.label_free_format_gate \
+  --config "$CONFIGS/label-free-format-gate.yaml" \
+  --out-dir "$RUNS/label-free-format-gate" || gate=$?
+statuses+=("gate=$gate")
+
+stageb=0
+run_stage stageb "${STAGEB_TIMEOUT:-90m}" "$RUNS/label-free-stage-b-ultrawide-c0" \
   -m experiments.distill.label_free_stage_b \
-  --config experiments/distill/configs/label-free-stage-b-ultrawide-c0.yaml \
-  --out-dir experiments/distill/runs/label-free-stage-b-ultrawide-c0 || stageb_status=$?
+  --config "$CONFIGS/label-free-stage-b-ultrawide-c0.yaml" \
+  --out-dir "$RUNS/label-free-stage-b-ultrawide-c0" || stageb=$?
+statuses+=("stageb=$stageb")
 
-log "follow-up chain done prune=$prune_status harness=$harness_status stageb=$stageb_status"
-if [[ "$prune_status" -ne 0 || "$harness_status" -ne 0 || "$stageb_status" -ne 0 ]]; then
-  exit 1
-fi
+log "follow-up chain done ${statuses[*]}"
+for entry in "${statuses[@]}"; do
+  code="${entry#*=}"
+  if [[ "$code" -ne 0 ]]; then exit 1; fi
+done
