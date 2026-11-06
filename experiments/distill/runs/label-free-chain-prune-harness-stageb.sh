@@ -8,7 +8,9 @@
 #   5. stage-b  - reset/retrain with per-eval probe curves and a budget sweep
 #
 # Everything runs under the repo-wide GPU lock and resumes from fixed out-dirs:
-# prune skips finished fractions, the rest rewrite their single artifact.
+# prune starts fresh by default because the shipped artifact predates the
+# perplexity-control fix (set PRUNE_FLAGS=--resume to continue an interrupted
+# run instead), the rest rewrite their single artifact.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -55,7 +57,8 @@ run_stage prune "${PRUNE_TIMEOUT:-45m}" "$RUNS/label-free-cluster-prune-ultrawid
   -m experiments.distill.label_free_cluster_prune \
   --config "$CONFIGS/label-free-cluster-prune-ultrawide.yaml" \
   --artifact "$REPORT" --cluster-id 0 \
-  --out-dir "$RUNS/label-free-cluster-prune-ultrawide" --resume || prune=$?
+  --out-dir "$RUNS/label-free-cluster-prune-ultrawide" \
+  "${PRUNE_FLAGS:---fresh}" || prune=$?
 statuses+=("prune=$prune")
 
 purify=0

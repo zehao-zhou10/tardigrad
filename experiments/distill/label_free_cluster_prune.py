@@ -436,6 +436,11 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--cluster-id", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="recompute every fraction, ignoring rows left by an older build",
+    )
     args = parser.parse_args()
 
     cfg = yaml.safe_load(args.config.read_text())
@@ -453,7 +458,7 @@ def main() -> None:
         artifact_path=args.artifact,
         out_dir=args.out_dir,
         cluster_id=int(args.cluster_id),
-        resume=bool(args.resume),
+        resume=False if args.fresh else bool(args.resume),
         progress=progress,
     )
     print(json.dumps({"status": payload.get("status"), "summary": payload.get("summary")}, indent=2))
