@@ -46,29 +46,71 @@ class ModelDims:
 
 
 def decoder_layers(model: nn.Module) -> nn.ModuleList:
-    inner = getattr(model, "model", None)
-    if inner is not None and hasattr(inner, "layers"):
-        return inner.layers
+    for attr in ("model", "gpt_neox"):
+        inner = getattr(model, attr, None)
+        if inner is not None and hasattr(inner, "layers"):
+            return inner.layers
     if hasattr(model, "layers"):
         return model.layers
     raise TypeError(f"cannot find decoder layers on {type(model).__name__}")
 
 
+_MLP_ATTRS: tuple[str, ...] = ("mlp", "feed_forward")
+_ATTN_ATTRS: tuple[str, ...] = ("self_attn", "attention")
+_ATTN_OUT_ATTRS: tuple[str, ...] = ("o_proj", "dense")
+_MLP_DOWN_ATTRS: tuple[str, ...] = ("down_proj", "dense_4h_to_h")
+
+
+def _first_module(parent: nn.Module, attrs: tuple[str, ...], what: str) -> nn.Module:
+    for attr in attrs:
+        module = getattr(parent, attr, None)
+        if module is not None:
+            return module
+    raise TypeError(f"cannot find {what} on {type(parent).__name__}")
+
+
+def attn_module(layer: nn.Module) -> nn.Module:
+    """Return the attention block (``self_attn`` or GPT-NeoX ``attention``)."""
+    return _first_module(layer, _ATTN_ATTRS, "an attention block")
+
+
+def mlp_module(layer: nn.Module) -> nn.Module:
+    """Return the feed-forward block of one decoder layer.
+
+    Llama-style stacks expose ``mlp``; hybrid stacks such as Falcon-H1 expose
+    ``feed_forward`` with the same gate/up/down projection shape.  Keeping the
+    lookup here means discovery, patching and Stage B work on both without
+    architecture checks at every call site.
+    """
+    return _first_module(layer, _MLP_ATTRS, "an MLP block")
+
+
+def attn_out_proj(layer: nn.Module) -> nn.Module:
+    """Attention output projection: Llama ``o_proj`` or GPT-NeoX ``dense``."""
+    return _first_module(attn_module(layer), _ATTN_OUT_ATTRS, "an attention output projection")
+
+
+def mlp_down_proj(layer: nn.Module) -> nn.Module:
+    """MLP output projection: Llama ``down_proj`` or GPT-NeoX ``dense_4h_to_h``."""
+    return _first_module(mlp_module(layer), _MLP_DOWN_ATTRS, "an MLP output projection")
+
+
 def model_dims(model: nn.Module) -> ModelDims:
     layers = decoder_layers(model)
-    attn = layers[0].self_attn
+    attn = attn_module(layers[0])
     n_heads = int(model.config.num_attention_heads)
     n_kv = int(getattr(model.config, "num_key_value_heads", n_heads))
-    head_dim = int(attn.o_proj.in_features // n_heads)
-    if head_dim * n_heads != int(attn.o_proj.in_features):
-        raise ValueError("o_proj width is not a multiple of the head count")
+    out_proj = attn_out_proj(layers[0])
+    head_dim = int(out_proj.in_features // n_heads)
+    if head_dim * n_heads != int(out_proj.in_features):
+        raise ValueError("attention output width is not a multiple of the head count")
     return ModelDims(
         n_layers=len(layers),
         n_heads=n_heads,
         n_kv_heads=n_kv,
         hidden=int(model.config.hidden_size),
         head_dim=head_dim,
-        intermediate=int(layers[0].mlp.down_proj.in_features),
+        intermediate=int(mlp_down_proj(layers[0]).in_features),
     )
 
 
@@ -145,14 +187,14 @@ def _install(model: nn.Module, comp: Component, fn) -> HookSession:
             fn(updated, start, end)
             return (updated, *args[1:])
 
-        session.add(layer.self_attn.o_proj.register_forward_pre_hook(pre))
+        session.add(attn_out_proj(layer).register_forward_pre_hook(pre))
         return session
     if comp.kind == "mlp":
 
         def post(module, args, output):
             return fn(output)
 
-        session.add(layer.mlp.register_forward_hook(post))
+        session.add(mlp_module(layer).register_forward_hook(post))
         return session
 
     def layer_post(module, args, output):
@@ -302,9 +344,9 @@ def capture_means(model: nn.Module, input_ids: Tensor, comps: list[Component]) -
     for index in seen_layers:
         layer = layers[index]
         if any(comp.kind == "head" and comp.layer == index for comp in comps):
-            session.add(layer.self_attn.o_proj.register_forward_pre_hook(head_pre(index)))
+            session.add(attn_out_proj(layer).register_forward_pre_hook(head_pre(index)))
         if any(comp.kind == "mlp" and comp.layer == index for comp in comps):
-            session.add(layer.mlp.register_forward_hook(mlp_post(index)))
+            session.add(mlp_module(layer).register_forward_hook(mlp_post(index)))
         if any(comp.kind == "layer" and comp.layer == index for comp in comps):
             session.add(layer.register_forward_hook(layer_post(index)))
     try:
@@ -362,9 +404,9 @@ def capture_activations(model: nn.Module, input_ids: Tensor, comps: list[Compone
     for index in {comp.layer for comp in comps}:
         layer = layers[index]
         if any(comp.kind == "head" and comp.layer == index for comp in comps):
-            session.add(layer.self_attn.o_proj.register_forward_pre_hook(head_pre(index)))
+            session.add(attn_out_proj(layer).register_forward_pre_hook(head_pre(index)))
         if any(comp.kind == "mlp" and comp.layer == index for comp in comps):
-            session.add(layer.mlp.register_forward_hook(mlp_post(index)))
+            session.add(mlp_module(layer).register_forward_hook(mlp_post(index)))
         if any(comp.kind == "layer" and comp.layer == index for comp in comps):
             session.add(layer.register_forward_hook(layer_post(index)))
     try:

@@ -9,7 +9,14 @@ from typing import Iterator
 import torch
 from torch import Tensor, nn
 
-from tardigrad.edit.components import Component, _hidden, _replace_hidden, decoder_layers, model_dims
+from tardigrad.edit.components import (
+    Component,
+    _hidden,
+    _replace_hidden,
+    decoder_layers,
+    mlp_module,
+    model_dims,
+)
 
 
 FINE_UNIT_KINDS: tuple[str, ...] = ("mlp_neuron", "head_direction", "mlp_direction")
@@ -191,7 +198,9 @@ def patch_units(
     for unit, clean in patches:
         if unit.kind != "mlp_group":
             continue
-        handles.append(layers[unit.layer].mlp.register_forward_hook(make_post(unit, clean)))
+        handles.append(
+            mlp_module(layers[unit.layer]).register_forward_hook(make_post(unit, clean))
+        )
     try:
         yield
     finally:

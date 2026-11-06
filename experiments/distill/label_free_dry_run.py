@@ -20,6 +20,9 @@ CONFIGS = [
     "experiments/distill/configs/label-free-structure-fine-recheck-passers-smoke.yaml",
     "experiments/distill/configs/label-free-structure-fine-ultrawide.yaml",
     "experiments/distill/configs/label-free-structure-fine-ultrawide-smoke.yaml",
+    "experiments/distill/configs/label-free-structure-fine-pythia-160m.yaml",
+    "experiments/distill/configs/label-free-structure-fine-pythia-160m-smoke.yaml",
+    "experiments/distill/configs/label-free-structure-fine-falcon-h1-90m.yaml",
 ]
 
 

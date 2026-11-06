@@ -71,12 +71,28 @@ def _initializer_std(model: nn.Module) -> float:
     return std if std > 0 else INIT_STD_FALLBACK
 
 
-def _param_name(model: nn.Module, layer: int, suffix: str) -> str:
-    tail = f"layers.{int(layer)}.{suffix}"
-    for name, _ in model.named_parameters():
-        if name == tail or name.endswith("." + tail):
-            return name
-    raise KeyError(f"cannot find parameter {tail!r} on {type(model).__name__}")
+def _param_name(
+    model: nn.Module,
+    layer: int,
+    suffix: str | tuple[str, ...],
+    *,
+    required: bool = True,
+) -> str | None:
+    """Resolve a layer parameter, accepting architecture-specific suffixes.
+
+    GPT-NeoX spells the same matrices ``attention.dense`` and
+    ``mlp.dense_4h_to_h``; callers pass the alternatives in preference order.
+    """
+    suffixes = (suffix,) if isinstance(suffix, str) else tuple(suffix)
+    for candidate in suffixes:
+        tail = f"layers.{int(layer)}.{candidate}"
+        for name, _ in model.named_parameters():
+            if name == tail or name.endswith("." + tail):
+                return name
+    if required:
+        tails = " or ".join(f"layers.{int(layer)}.{candidate}" for candidate in suffixes)
+        raise KeyError(f"cannot find parameter {tails!r} on {type(model).__name__}")
+    return None
 
 
 def _orthonormal_rows(rows: Tensor) -> Tensor:
@@ -400,11 +416,19 @@ def build_fine_target_set(
 
     for layer, rows in neuron_rows.items():
         row_mask = _mask_from_indices(intermediate, rows)
-        for suffix, kind in (("mlp.gate_proj.weight", "mlp_rows"), ("mlp.up_proj.weight", "mlp_rows")):
-            name = _param_name(model, layer, suffix)
+        for suffix, kind in (
+            ("mlp.gate_proj.weight", "mlp_rows"),
+            ("mlp.up_proj.weight", "mlp_rows"),
+            ("mlp.dense_h_to_4h.weight", "mlp_rows"),
+        ):
+            name = _param_name(model, layer, suffix, required=False)
+            if name is None:
+                continue
             spec = matrix(name, layer, kind)
             spec.rows = row_mask.clone() if spec.rows is None else (spec.rows | row_mask)
-        down_name = _param_name(model, layer, "mlp.down_proj.weight")
+        down_name = _param_name(
+            model, layer, ("mlp.down_proj.weight", "mlp.dense_4h_to_h.weight")
+        )
         down = matrix(down_name, layer, "down")
         col_mask = _mask_from_indices(intermediate, neuron_cols.get(layer, ()))
         down.cols = col_mask if down.cols is None else (down.cols | col_mask)
@@ -414,7 +438,9 @@ def build_fine_target_set(
         if basis is None:
             raise KeyError(f"no MLP direction basis for layer {layer}")
         span = _orthonormal_rows(basis.directions[sorted(indices)])
-        down_name = _param_name(model, layer, "mlp.down_proj.weight")
+        down_name = _param_name(
+            model, layer, ("mlp.down_proj.weight", "mlp.dense_4h_to_h.weight")
+        )
         down = matrix(down_name, layer, "down")
         down.span = span if down.span is None else _orthonormal_rows(torch.cat([down.span, span], 0))
 
@@ -423,7 +449,9 @@ def build_fine_target_set(
         if basis is None:
             raise KeyError(f"no head direction basis for L{layer}.H{head}")
         span = _orthonormal_rows(basis.directions[sorted(indices)])
-        name = _param_name(model, layer, "self_attn.o_proj.weight")
+        name = _param_name(
+            model, layer, ("self_attn.o_proj.weight", "attention.dense.weight")
+        )
         spec = matrix(name, layer, "o_proj")
         start = int(head) * head_dim
         existing = spec.head_spans.get(start)

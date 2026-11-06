@@ -21,7 +21,15 @@ from torch import Tensor, nn
 from tardigrad.circuits.label_free_resume import select_mixed_rank_candidates
 from tardigrad.circuits.units import FINE_UNIT_KINDS, CircuitUnit
 from tardigrad.edit.accounting import PassLedger
-from tardigrad.edit.components import _hidden, _replace_hidden, decoder_layers, model_dims
+from tardigrad.edit.components import (
+    _hidden,
+    _replace_hidden,
+    attn_out_proj,
+    decoder_layers,
+    mlp_down_proj,
+    mlp_module,
+    model_dims,
+)
 from tardigrad.edit.localize import TokenBatch, sequence_score
 
 
@@ -55,7 +63,7 @@ def _device(model: nn.Module) -> torch.device:
 def _head_output_weight(model: nn.Module, layer: int, head: int) -> Tensor:
     """o_proj weight slice [d_model, head_dim] for one head (float32)."""
     dims = model_dims(model)
-    weight = decoder_layers(model)[layer].self_attn.o_proj.weight
+    weight = attn_out_proj(decoder_layers(model)[layer]).weight
     start, end = _head_slice(dims, head)
     return weight[:, start:end].detach().float()
 
@@ -170,7 +178,7 @@ def fit_direction_bases(
                 _accumulate(stats[key], values)
                 return output
 
-            handles.append(layers[layer].mlp.register_forward_hook(mlp_post))
+            handles.append(mlp_module(layers[layer]).register_forward_hook(mlp_post))
         if want_heads:
             def head_pre(module, args, layer=layer):
                 source = args[0].detach().float()[0]
@@ -181,7 +189,7 @@ def fit_direction_bases(
                     _accumulate(stats[key], contribution)
                 return None
 
-            handles.append(layers[layer].self_attn.o_proj.register_forward_pre_hook(head_pre))
+            handles.append(attn_out_proj(layers[layer]).register_forward_pre_hook(head_pre))
     heartbeat = max(1, int(progress_every))
     try:
         with torch.no_grad():
@@ -352,11 +360,11 @@ def capture_fine_activations(
 
     for layer in sorted(set(by_layer_mlp) | set(by_layer_neuron)):
         if layer in by_layer_mlp:
-            handles.append(layers[layer].mlp.register_forward_hook(mlp_post(layer)))
+            handles.append(mlp_module(layers[layer]).register_forward_hook(mlp_post(layer)))
         if layer in by_layer_neuron:
-            handles.append(layers[layer].mlp.down_proj.register_forward_pre_hook(down_pre(layer)))
+            handles.append(mlp_down_proj(layers[layer]).register_forward_pre_hook(down_pre(layer)))
     for layer in sorted({key[0] for key in by_head}):
-        handles.append(layers[layer].self_attn.o_proj.register_forward_pre_hook(head_pre(layer)))
+        handles.append(attn_out_proj(layers[layer]).register_forward_pre_hook(head_pre(layer)))
     try:
         ids = input_ids if input_ids.dim() == 2 else input_ids.unsqueeze(0)
         with torch.no_grad():
@@ -449,11 +457,11 @@ def fine_unit_means(
 
     for layer in sorted(set(by_neuron) | set(by_mlp)):
         if layer in by_mlp:
-            handles.append(layers[layer].mlp.register_forward_hook(mlp_post(layer)))
+            handles.append(mlp_module(layers[layer]).register_forward_hook(mlp_post(layer)))
         if layer in by_neuron:
-            handles.append(layers[layer].mlp.down_proj.register_forward_pre_hook(down_pre(layer)))
+            handles.append(mlp_down_proj(layers[layer]).register_forward_pre_hook(down_pre(layer)))
     for layer in sorted({key[0] for key in by_head}):
-        handles.append(layers[layer].self_attn.o_proj.register_forward_pre_hook(head_pre(layer)))
+        handles.append(attn_out_proj(layers[layer]).register_forward_pre_hook(head_pre(layer)))
     heartbeat = max(1, int(progress_every))
     try:
         with torch.no_grad():
@@ -573,13 +581,13 @@ def patch_fine_units(
 
     for layer in sorted(set(by_neuron) | set(by_mlp)):
         if layer in by_neuron:
-            handles.append(layers[layer].mlp.down_proj.register_forward_pre_hook(down_pre(layer)))
+            handles.append(mlp_down_proj(layers[layer]).register_forward_pre_hook(down_pre(layer)))
         if layer in by_mlp:
-            handles.append(layers[layer].mlp.register_forward_hook(mlp_post(layer)))
+            handles.append(mlp_module(layers[layer]).register_forward_hook(mlp_post(layer)))
     for layer, head in sorted(by_head):
         pre, post = head_pre(layer, head)
-        handles.append(layers[layer].self_attn.o_proj.register_forward_pre_hook(pre))
-        handles.append(layers[layer].self_attn.o_proj.register_forward_hook(post))
+        handles.append(attn_out_proj(layers[layer]).register_forward_pre_hook(pre))
+        handles.append(attn_out_proj(layers[layer]).register_forward_hook(post))
     try:
         yield
     finally:
@@ -604,7 +612,7 @@ def capture_mlp_inputs(
             saved[layer] = args[0].detach().float().cpu()
             return None
 
-        handles.append(layers[layer].mlp.down_proj.register_forward_pre_hook(down_pre))
+        handles.append(mlp_down_proj(layers[layer]).register_forward_pre_hook(down_pre))
     try:
         ids = input_ids if input_ids.dim() == 2 else input_ids.unsqueeze(0)
         with torch.no_grad():
@@ -677,10 +685,10 @@ def corrupt_component_inputs(
     for layer in sorted(set(by_layer_heads) | set(by_layer_mlp)):
         if layer in by_layer_heads:
             handles.append(
-                layers[layer].self_attn.o_proj.register_forward_pre_hook(head_pre(layer))
+                attn_out_proj(layers[layer]).register_forward_pre_hook(head_pre(layer))
             )
         if layer in by_layer_mlp:
-            handles.append(layers[layer].mlp.down_proj.register_forward_pre_hook(mlp_pre(layer)))
+            handles.append(mlp_down_proj(layers[layer]).register_forward_pre_hook(mlp_pre(layer)))
     try:
         yield
     finally:
@@ -908,21 +916,21 @@ def attribution_screen(
                         return None
 
                     handles.append(
-                        layers[layer].mlp.down_proj.register_forward_pre_hook(down_pre)
+                        mlp_down_proj(layers[layer]).register_forward_pre_hook(down_pre)
                     )
                 for layer in by_mlp:
                     def mlp_post(module, args, output, layer=layer):
                         saved[f"mlp:{layer}"] = _hidden(output)
                         return output
 
-                    handles.append(layers[layer].mlp.register_forward_hook(mlp_post))
+                    handles.append(mlp_module(layers[layer]).register_forward_hook(mlp_post))
                 for layer in sorted({key[0] for key in by_head}):
                     def head_out(module, args, output, layer=layer):
                         saved[f"headout:{layer}"] = _hidden(output)
                         return output
 
                     handles.append(
-                        layers[layer].self_attn.o_proj.register_forward_hook(head_out)
+                        attn_out_proj(layers[layer]).register_forward_hook(head_out)
                     )
                     for head in sorted(key[1] for key in by_head if key[0] == layer):
                         start, end = _head_slice(dims, head)
@@ -932,7 +940,7 @@ def attribution_screen(
                             return None
 
                         handles.append(
-                            layers[layer].self_attn.o_proj.register_forward_pre_hook(head_pre)
+                            attn_out_proj(layers[layer]).register_forward_pre_hook(head_pre)
                         )
                 try:
                     ids = item.input_ids if item.input_ids.dim() == 2 else item.input_ids.unsqueeze(0)
