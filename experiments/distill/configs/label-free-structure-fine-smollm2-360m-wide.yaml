@@ -29,6 +29,9 @@ label_free:
   screen_top_units: 1500
   screen_min_per_kind: 100
   n_clusters: 8
+  # The 135M run gates on 0.40; the 360M config was missing this, so its
+  # clusters were reported without ever facing the gate.
+  consensus_min_jaccard: 0.4
   k_range: [6, 16]
   cluster_n_init: 8
   profile_normalization: l2

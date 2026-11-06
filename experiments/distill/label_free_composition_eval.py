@@ -34,7 +34,12 @@ import torch
 import yaml
 
 from tardigrad.circuits.fine_stage_b import load_direction_bases, units_from_names
-from tardigrad.circuits.fine_units import fine_unit_means, patch_fine_units
+from tardigrad.circuits.fine_units import (
+    fine_unit_means,
+    fine_units_for_granularity,
+    matched_fine_random_sets,
+    patch_fine_units,
+)
 from tardigrad.circuits.metrics import bootstrap_ci
 from tardigrad.edit.accounting import PassLedger
 from tardigrad.primitives.composition import (
@@ -132,7 +137,32 @@ def run_composition_eval(
     ]
     means = fine_unit_means(model, discovery_batches, units, bases)
     patches = {unit.name: means[unit.name] for unit in units if unit.name in means}
-    emit("composition_means_done", n_units=len(patches))
+    # Matched-random control: same count, kinds and layer window, so the two
+    # arms differ only in *which* units are removed. This is the control the
+    # neutral episodes cannot provide - they sit at ceiling accuracy.
+    import random as _rng_mod
+
+    # Rank must match the loaded bases, not a config default: a fixture with
+    # rank-2 bases otherwise yields direction indices that do not exist.
+    basis_rank = max(
+        (int(basis.directions.shape[0]) for basis in bases.values()), default=16
+    )
+    pool = fine_units_for_granularity(
+        model, "mixed",
+        fine_unit_kinds=("mlp_neuron", "head_direction", "mlp_direction"),
+        direction_rank=basis_rank,
+    )
+    random_sets = matched_fine_random_sets(
+        units, pool, _rng_mod.Random(int(cfg.get("control_seed") or 5)), 1
+    )
+    random_units = random_sets[0] if random_sets else []
+    random_means = (
+        fine_unit_means(model, discovery_batches, random_units, bases) if random_units else {}
+    )
+    random_patches = {
+        unit.name: random_means[unit.name] for unit in random_units if unit.name in random_means
+    }
+    emit("composition_means_done", n_units=len(patches), n_random=len(random_patches))
 
     ledger = PassLedger()
     records: list[dict[str, Any]] = []
@@ -150,6 +180,14 @@ def run_composition_eval(
                     intact = int(model(input_ids=ids).logits[0, -1].argmax(dim=-1).item())
                 with torch.inference_mode(), patch_fine_units(model, patches, units, bases):
                     ablated = int(model(input_ids=ids).logits[0, -1].argmax(dim=-1).item())
+                random_ablated = None
+                if random_patches:
+                    with torch.inference_mode(), patch_fine_units(
+                        model, random_patches, random_units, bases
+                    ):
+                        random_ablated = int(
+                            model(input_ids=ids).logits[0, -1].argmax(dim=-1).item()
+                        )
                 ledger.note_forward(int(ids.numel()) * 2)
                 records.append(
                     {
@@ -157,6 +195,9 @@ def run_composition_eval(
                         "bucket": buckets[index],
                         "intact": float(intact == gold),
                         "ablated": float(ablated == gold),
+                        "random_ablated": (
+                            float(random_ablated == gold) if random_ablated is not None else None
+                        ),
                     }
                 )
     finally:
@@ -218,9 +259,32 @@ def run_composition_eval(
     finally:
         model.train(was)
 
+    # Random-set drops on the same rows, for the same buckets.
+    by_bucket_random: dict[str, Any] = {}
+    for bucket in ("format", "post_format", "pre_format"):
+        rows = [
+            row for row in records
+            if row["bucket"] == bucket and row.get("random_ablated") is not None
+        ]
+        if not rows:
+            continue
+        by_bucket_random[bucket] = {
+            "n": len(rows),
+            "random_ablated": bootstrap_ci([row["random_ablated"] for row in rows], seed=41),
+            "cluster_drop": bootstrap_ci(
+                [row["intact"] - row["ablated"] for row in rows], seed=42
+            ),
+            "random_drop": bootstrap_ci(
+                [row["intact"] - row["random_ablated"] for row in rows], seed=43
+            ),
+        }
+
     post = float(by_bucket["post_format"]["drop"]["mean"])
     neutral = float(by_bucket["neutral_matched"]["drop"]["mean"])
-    compositional = bool(post > 0.05 and post > neutral + 0.05)
+    random_post = float(
+        ((by_bucket_random.get("post_format") or {}).get("random_drop") or {}).get("mean") or 0.0
+    )
+    compositional = bool(post > 0.05 and post > random_post + 0.05)
 
     payload = {
         "ok": True,
@@ -237,6 +301,8 @@ def run_composition_eval(
         "post_format_drop": post,
         "pre_format_drop": float(by_bucket["pre_format"]["drop"]["mean"]),
         "neutral_matched_drop": neutral,
+        "random_matched_drop": random_post,
+        "by_bucket_random": by_bucket_random,
         "compositional": compositional,
     }
     _write_json(path, payload)
