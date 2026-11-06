@@ -44,9 +44,36 @@ is narrower than what they first appeared to show:
 - **Harness value** - the earlier 3.8-point number came from a run whose
   `downstream_of_format` cell was empty, because no episode ever places another
   primitive after a format step. Treat it as unmeasured, not as a small effect.
-- **Redundancy pruning** - the necessity side suggests the tail is weak, but
-  the perplexity control was broken and the run crashed before its last
-  fraction. Unproven.
+- **Redundancy pruning** - 10% of the units can go for free (91.7% of the
+  effect retained, perplexity flat), 25% costs about 11 points of retained
+  necessity, half about 14. Redundant at the edges, not hollow.
+- **Steering dial (the one positive result)** - patching
+  `mean + alpha*(clean - mean)` at the cluster sites and sweeping alpha beats
+  the intact model: format-step accuracy 0.246 -> 0.383 at alpha=1.25 on one
+  held-out split and 0.358 -> 0.475 on a second, with perplexity, ARC and facts
+  unchanged (alpha=2 degrades both). Replicated across two independent splits,
+  ~40 episodes each; weight-free and reversible.
+
+### Replication arms
+
+`label-free-structure-fine-pythia-160m.yaml` is the first cross-model arm.
+Pythia-160M shares the decoder shape assumptions but not the corpus, and its
+GPT-NeoX names (`model.gpt_neox.layers`, `attention.dense`,
+`mlp.dense_4h_to_h`) resolve through the shared lookups in
+`edit/components.py`. Replication is functional, not unit-name overlap: a
+consensus cluster whose necessity and specificity CIs exclude zero, with a
+matched-random control near 0.05. `...-pythia-160m-smoke.yaml` runs the real
+tokenizer and model on CPU with 16 profiled units.
+
+`label-free-structure-fine-falcon-h1-90m.yaml` is a **stress test**, not a
+replication. Falcon-H1-Tiny-90M is a parallel Mamba2/attention hybrid: the
+pipeline reaches its `feed_forward` block, but the SSM branch is unmodelled
+and can compensate for an ablated attention/MLP circuit, so a null result is
+ambiguous and only a surviving cluster is informative.
+
+The intervention stack (`label_free_cluster_prune`, `_purify`,
+`_steering_sweep`, `_format_gate`, Stage B budgets) turns the cluster into four
+tunable knobs; only steering moves the model on its own task.
 
 The building-block premise these experiments were meant to test (a primitive
 circuit generalising to composed tasks) is **still untested**: episodes in this

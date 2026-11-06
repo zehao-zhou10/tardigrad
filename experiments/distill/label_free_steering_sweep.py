@@ -5,10 +5,13 @@ Ablation asks "is the set necessary" and answers with a single number.  This
 driver asks the question you actually need for intervention: *how much of the
 cluster's signal should be injected?*  At every member site it patches
 
-    value(alpha) = corrupt_act + alpha * (clean_act - corrupt_act)
+    value(alpha) = mean_act + alpha * (clean_act - mean_act)
 
-and sweeps alpha.  alpha=0 reproduces the corrupted run, alpha=1 reproduces the
-clean run, alpha>1 over-drives.  Sufficiency was measured above 1.0, so there is
+and sweeps alpha.  alpha=0 is the standard mean-ablation baseline (the drop we
+already measure as necessity), alpha=1 is the intact model, alpha>1 over-drives.
+Both endpoints are captured on the same input, so sequence lengths always match;
+using the corrupted-run activations instead makes the delta undefined whenever
+the corrupt text tokenises to a different length.  Sufficiency was measured above 1.0, so there is
 real headroom past alpha=1 - but fluency is the constraint, so every point also
 records perplexity, arc and facts.
 
@@ -29,7 +32,11 @@ import torch
 import yaml
 
 from tardigrad.circuits.fine_stage_b import load_direction_bases, units_from_names
-from tardigrad.circuits.fine_units import capture_fine_activations, patch_fine_units
+from tardigrad.circuits.fine_units import (
+    capture_fine_activations,
+    fine_unit_means,
+    patch_fine_units,
+)
 from tardigrad.circuits.metrics import bootstrap_ci
 from tardigrad.circuits.patching import _score_start, sequence_score
 from tardigrad.edit.accounting import PassLedger
@@ -130,13 +137,43 @@ def run_steering_sweep(
         raise ValueError("no held-out episodes for the steering sweep")
     emit("steering_data_ready", n_episodes=len(picked))
 
-    # Per-episode activation pairs at the cluster sites: clean vs corrupted run.
+    # alpha=0 anchor: each unit's mean activation over DISCOVERY data (the same
+    # mean-ablation baseline the necessity numbers use).
+    if split_override:
+        discovery_pairs = list(split_override.get("discovery_pairs") or [])
+    else:
+        # Same discovery seed convention as the prune and recheck drivers, so
+        # the mean anchor comes from the data the cluster was actually found on.
+        _, discovery_pairs = _build_split(
+            tokenizer,
+            seed=int(dict(cfg.get("data") or {}).get("seed_offset") or (int(cfg.get("seed") or 0) + 1)),
+            counts=_data_counts(cfg, "data"),
+            max_length=max_length,
+            pools=("discovery",),
+        )
+    discovery_items = [batch for _, batch in discovery_pairs]
+    if not discovery_items:
+        raise ValueError("steering sweep needs discovery items for the mean anchor")
+    means = fine_unit_means(model, discovery_items, units, bases)
+    # Episode-independent clean statistics, used only for the guard: guard text
+    # is not one of the scored episodes, so it needs a constant patch.
+    clean_totals: dict[str, torch.Tensor] = {}
+    for item in discovery_items:
+        acts = capture_fine_activations(model, item.input_ids, units, bases)
+        for name, value in acts.items():
+            flat = value.detach().float().mean()
+            clean_totals[name] = clean_totals.get(name, torch.zeros_like(flat)) + flat
+    clean_mean = {
+        name: (total / max(1, len(discovery_items))) for name, total in clean_totals.items()
+    }
+    emit("steering_means_done", n_units=len(means))
+
+    # Clean activations at the cluster sites for each held-out episode.
     act_cache: list[dict[str, Any]] = []
     for example, batch in picked:
         clean = capture_fine_activations(model, batch.input_ids, units, bases)
-        corrupt = capture_fine_activations(model, batch.corrupted_ids, units, bases)
         act_cache.append(
-            {"clean": clean, "corrupt": corrupt, "batch": batch, "example": example,
+            {"clean": clean, "batch": batch, "example": example,
              "targets": _step_target_ids(tokenizer, example, max_length)}
         )
     emit("steering_acts_captured", n=len(act_cache))
@@ -148,12 +185,14 @@ def run_steering_sweep(
         accs: list[float] = []
         for entry in act_cache:
             batch = entry["batch"]
-            clean, corrupt = entry["clean"], entry["corrupt"]
-            patches = {
-                name: corrupt[name] + float(alpha) * (clean[name] - corrupt[name])
-                for name in clean
-                if name in corrupt
-            }
+            clean = entry["clean"]
+            patches = {}
+            for name, value in clean.items():
+                anchor = means.get(name)
+                if anchor is None:
+                    continue
+                anchor = anchor.to(device=value.device, dtype=value.dtype)
+                patches[name] = anchor + float(alpha) * (value - anchor)
             with torch.inference_mode(), patch_fine_units(model, patches, units, bases):
                 score = float(
                     sequence_score(model, batch.input_ids, _score_start(batch), ledger).detach()
@@ -166,10 +205,25 @@ def run_steering_sweep(
                 if preds:
                     accs.append(sum(preds) / len(preds))
             entry.setdefault("scores", {})[alpha] = score
+        guard_patches = {}
+        for name, anchor in means.items():
+            if name not in clean_mean:
+                continue
+            anchor_value = anchor.to(device=clean_mean[name].device, dtype=clean_mean[name].dtype)
+            guard_patches[name] = anchor_value + float(alpha) * (clean_mean[name] - anchor_value)
+        was_training = model.training
+        model.eval()
+        try:
+            with patch_fine_units(model, guard_patches, units, bases):
+                guard = guard_metrics(
+                    model, tokenizer, cfg, ledger, max_length=max_length, device=device
+                )
+        finally:
+            model.train(was_training)
         row = {
             "alpha": alpha,
             "step_accuracy": bootstrap_ci(accs, seed=101) if accs else None,
-            "guard": guard_metrics(model, tokenizer, cfg, ledger, max_length=max_length, device=device),
+            "guard": guard,
             "n_episodes": len(accs),
         }
         row["guard_delta"] = guard_delta(guard_base, row["guard"])
@@ -177,7 +231,7 @@ def run_steering_sweep(
         emit("steering_alpha_done", alpha=alpha,
              acc=round(float((row["step_accuracy"] or {}).get("mean", 0.0)), 4))
 
-    # alpha=1 is the clean run, so its accuracy is the ceiling reference.
+    # alpha=1 restores the intact model, so it is the ceiling reference.
     reference = next((r for r in rows if abs(float(r["alpha"]) - 1.0) < 1e-9), None)
     best = max(
         rows,
